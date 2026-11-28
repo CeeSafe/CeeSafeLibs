@@ -11,7 +11,10 @@ fn aPacketIsBuiltAndRead() -> Result<void, TestFailure> {
     Check.equalU64(0, b.sequence as u64)?;
     Check.isTrue(!isRtcp(p.view()), "RTP, not RTCP")?;
     let h = RtpHeader.read(p.view())!;
-    Check.isTrue(h.marker && h.payloadType == 111 && h.sequence == 65535 && h.timestamp == 960 && h.ssrc == 0xCAFEBABE, "fields")?;
+    Check.isTrue(
+        h.marker && h.payloadType == 111 && h.sequence == 65535 && h.timestamp == 960 && h.ssrc == 0xCAFEBABE,
+        "fields",
+    )?;
     Check.isTrue(p.view()[h.payloadStart..h.payloadEnd] == "opus".bytes(), "payload")?;
     Check.isTrue(h.extension(p.view(), 3)! == [1u8, 2, 3][..], "extension 3")?;
     Check.isTrue(h.extension(p.view(), 4) == null, "no extension 4")?;
@@ -36,16 +39,26 @@ fn reportsAreBuiltAndWalked() -> Result<void, TestFailure> {
         lastSenderReport: 0x11223344,
         delaySinceLast: 65536,
     };
-    var compound = senderReport(SenderInfo { ssrc: 9, ntp: ntpOf(1700000000500), rtpTimestamp: 4800, packets: 10, octets: 1000 }, [block][..]);
+    var compound = senderReport(
+        SenderInfo { ssrc: 9, ntp: ntpOf(1700000000500), rtpTimestamp: 4800, packets: 10, octets: 1000 },
+        [block][..],
+    );
     compound.extend(sourceDescription(9, "ceesafe").view())!;
     compound.extend(goodbye(9).view())!;
     Check.isTrue(isRtcp(compound.view()), "RTCP")?;
     let parts = rtcpParts(compound.view());
     Check.equalU64(3, parts.length as u64)?;
-    Check.isTrue(parts[0].packetType == SENDER_REPORT && parts[1].packetType == SOURCE_DESCRIPTION && parts[2].packetType == GOODBYE, "types")?;
+    Check.isTrue(
+        parts[0].packetType == SENDER_REPORT &&
+            parts[1].packetType == SOURCE_DESCRIPTION && parts[2].packetType == GOODBYE,
+        "types",
+    )?;
     Check.equalU64(compound.length as u64, (parts[2].start + parts[2].length) as u64)?;
     let info = readSenderInfo(compound.view(), parts[0])!;
-    Check.isTrue(info.ssrc == 9 && info.rtpTimestamp == 4800 && info.packets == 10 && info.octets == 1000, "sender info")?;
+    Check.isTrue(
+        info.ssrc == 9 && info.rtpTimestamp == 4800 && info.packets == 10 && info.octets == 1000,
+        "sender info",
+    )?;
     Check.equalU64(3908988800, info.ntp >> 32)?;
     Check.equalU64(0x80000000, info.ntp & 0xFFFFFFFF)?;
     let blocks = readBlocks(compound.view(), parts[0]);

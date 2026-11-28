@@ -293,7 +293,9 @@ public struct H264Assembler {
             if (!before.marker || before.fragments.length == 0) {
                 return false;
             }
-            return truncate<u16>(before.fragments[before.fragments.length - 1].sequence as u32 + 1) == p.fragments[0].sequence;
+            return truncate<u16>(
+                before.fragments[before.fragments.length - 1].sequence as u32 + 1,
+            ) == p.fragments[0].sequence;
         }
         return true;
     }

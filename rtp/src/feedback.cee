@@ -34,7 +34,8 @@ public fn nack(sender: u32, media: u32, lost: Slice<u16>) -> Vector<u8> {
 }
 
 /// A picture loss indication from `sender`: `media` should send a keyframe.
-public fn pli(sender: u32, media: u32) -> Vector<u8> => feedback(PAYLOAD_FEEDBACK, FMT_PLI, sender, media, Vector<u8>.create().view());
+public fn pli(sender: u32, media: u32) -> Vector<u8> =>
+    feedback(PAYLOAD_FEEDBACK, FMT_PLI, sender, media, Vector<u8>.create().view());
 
 /// A full intra request from `sender` to `media`, its command sequence number `sequence` (one more for each new
 /// request; a repeat keeps it).
@@ -195,7 +196,9 @@ public struct RtpHistory {
             if (p.sequence == sequence) {
                 var copy = Vector<u8>.create();
                 let _ = copy.extend(p.payload.view());
-                return Some(SentPacket { sequence: p.sequence, timestamp: p.timestamp, marker: p.marker, payload: copy });
+                return Some(
+                    SentPacket { sequence: p.sequence, timestamp: p.timestamp, marker: p.marker, payload: copy },
+                );
             }
         }
         return null;

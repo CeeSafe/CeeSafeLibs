@@ -23,7 +23,13 @@ fn stream(units: Slice<Vector<u8>>) -> Vector<u8> {
 fn feed(a: borrow mut H264Assembler, au: Slice<u8>, first: u16, timestamp: u32, now: u64) -> u16 {
     let payloads = h264Payloads(au, H264_MAX_PAYLOAD);
     for (k in 0usize..payloads.length) {
-        a.push(truncate<u16>(first as u32 + truncate<u32>(k)), timestamp, k + 1 == payloads.length, payloads[k].view(), now);
+        a.push(
+            truncate<u16>(first as u32 + truncate<u32>(k)),
+            timestamp,
+            k + 1 == payloads.length,
+            payloads[k].view(),
+            now,
+        );
     }
     return truncate<u16>(payloads.length);
 }
@@ -51,7 +57,10 @@ fn aKeyframeIsFragmentedAndPutBack() -> Result<void, TestFailure> {
         Check.isTrue(payloads[k].length <= H264_MAX_PAYLOAD, "fits")?;
         Check.isTrue((payloads[k][0] & 0x1F) == NAL_FU_A && (payloads[k][1] & 0x1F) == NAL_IDR, "FU-A of an IDR")?;
     }
-    Check.isTrue((payloads[2][1] & 0xC0) == 0x80 && (payloads[3][1] & 0xC0) == 0 && (payloads[4][1] & 0xC0) == 0x40, "start, middle, end")?;
+    Check.isTrue(
+        (payloads[2][1] & 0xC0) == 0x80 && (payloads[3][1] & 0xC0) == 0 && (payloads[4][1] & 0xC0) == 0x40,
+        "start, middle, end",
+    )?;
     var a = H264Assembler.create(200);
     let _ = feed(mut a, au.view(), 65534, 3000, 0);
     let frame = a.pop(0)!;
@@ -112,7 +121,10 @@ fn stapAIsUnpacked() -> Result<void, TestFailure> {
     a.push(1, 90, false, stap.view(), 0);
     a.push(2, 90, true, idr.view(), 0);
     let frame = a.pop(0)!;
-    return Check.isTrue(frame.keyframe && frame.data.view() == stream([sps, pps, idr][..]).view(), "STAP-A's units and the IDR");
+    return Check.isTrue(
+        frame.keyframe && frame.data.view() == stream([sps, pps, idr][..]).view(),
+        "STAP-A's units and the IDR",
+    );
 }
 
 @test
@@ -145,7 +157,10 @@ fn feedbackIsBuiltAndRead() -> Result<void, TestFailure> {
             return Err(TestFailure.create("not a REMB"));
         },
     }
-    return Check.isTrue(readFeedback(compound.view(), RtcpPart { packetType: RECEIVER_REPORT, count: 0, start: 0, length: 8 }) == null, "a report is not feedback");
+    return Check.isTrue(
+        readFeedback(compound.view(), RtcpPart { packetType: RECEIVER_REPORT, count: 0, start: 0, length: 8 }) == null,
+        "a report is not feedback",
+    );
 }
 
 @test

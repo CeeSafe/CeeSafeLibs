@@ -139,7 +139,8 @@ public struct RtpBuilder {
 }
 
 /// Whether a datagram on a muxed port is RTCP rather than RTP (RFC 5761 §4: packet types 192 to 223).
-public fn isRtcp(bytes: Slice<u8>) -> bool => bytes.length >= 8 && (bytes[0] >> 6) == 2 && bytes[1] >= 192 && bytes[1] <= 223;
+public fn isRtcp(bytes: Slice<u8>) -> bool =>
+    bytes.length >= 8 && (bytes[0] >> 6) == 2 && bytes[1] >= 192 && bytes[1] <= 223;
 
 // RTCP packet types.
 public const SENDER_REPORT: u8 = 200;
