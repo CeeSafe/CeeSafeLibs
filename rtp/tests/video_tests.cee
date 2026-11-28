@@ -1,0 +1,166 @@
+// H.264's packets made and put back together; RTCP feedback built and read; RTX, the history and abs-send-time.
+
+fn unit(kind: u8, length: usize, fill: u8) -> Vector<u8> {
+    var u = Vector<u8>.create();
+    let _ = u.push(0x60 | kind);
+    for (k in 1usize..length) {
+        let _ = u.push(truncate<u8>((k as u64 + fill as u64) % 251) | 1);
+    }
+    return u;
+}
+
+/// An access unit, Annex B with four-byte start codes, of `units`.
+fn stream(units: Slice<Vector<u8>>) -> Vector<u8> {
+    var s = Vector<u8>.create();
+    for (u in units) {
+        let _ = s.extend([0u8, 0, 0, 1][..]);
+        let _ = s.extend(u.view());
+    }
+    return s;
+}
+
+/// The packets of `au` from sequence `first`, through an assembler in order; their count.
+fn feed(a: borrow mut H264Assembler, au: Slice<u8>, first: u16, timestamp: u32, now: u64) -> u16 {
+    let payloads = h264Payloads(au, H264_MAX_PAYLOAD);
+    for (k in 0usize..payloads.length) {
+        a.push(truncate<u16>(first as u32 + truncate<u32>(k)), timestamp, k + 1 == payloads.length, payloads[k].view(), now);
+    }
+    return truncate<u16>(payloads.length);
+}
+
+@test
+fn annexBUnitsAreFound() -> Result<void, TestFailure> {
+    let bytes = [0u8, 0, 0, 1, 0x67, 1, 2, 0, 0, 1, 0x68, 3, 0, 0, 0, 0, 1, 0x65, 4, 5, 6];
+    let s = bytes[..];
+    let units = annexBUnits(s);
+    Check.equalU64(3, units.length as u64)?;
+    Check.isTrue(s[units[0].start..units[0].end] == [0x67u8, 1, 2][..], "SPS")?;
+    Check.isTrue(s[units[1].start..units[1].end] == [0x68u8, 3][..], "PPS, its trailing zero left out")?;
+    return Check.isTrue(s[units[2].start..units[2].end] == [0x65u8, 4, 5, 6][..], "IDR");
+}
+
+@test
+fn aKeyframeIsFragmentedAndPutBack() -> Result<void, TestFailure> {
+    let units = [unit(NAL_SPS, 10, 1), unit(NAL_PPS, 4, 2), unit(NAL_IDR, 3000, 3)];
+    let au = stream(units[..]);
+    let payloads = h264Payloads(au.view(), H264_MAX_PAYLOAD);
+    // SPS and PPS alone; the IDR in three FU-A fragments of at most 1200 bytes.
+    Check.equalU64(5, payloads.length as u64)?;
+    Check.isTrue(payloads[0].view() == units[0].view() && payloads[1].view() == units[1].view(), "single NAL units")?;
+    for (k in 2usize..5) {
+        Check.isTrue(payloads[k].length <= H264_MAX_PAYLOAD, "fits")?;
+        Check.isTrue((payloads[k][0] & 0x1F) == NAL_FU_A && (payloads[k][1] & 0x1F) == NAL_IDR, "FU-A of an IDR")?;
+    }
+    Check.isTrue((payloads[2][1] & 0xC0) == 0x80 && (payloads[3][1] & 0xC0) == 0 && (payloads[4][1] & 0xC0) == 0x40, "start, middle, end")?;
+    var a = H264Assembler.create(200);
+    let _ = feed(mut a, au.view(), 65534, 3000, 0);
+    let frame = a.pop(0)!;
+    Check.isTrue(frame.keyframe && frame.timestamp == 3000, "a keyframe")?;
+    Check.isTrue(frame.data.view() == au.view(), "the same access unit, across the sequence wrap")?;
+    return Check.isTrue(a.pop(0) == null, "nothing more");
+}
+
+@test
+fn framesWaitInOrderAndALossWaitsForAKeyframe() -> Result<void, TestFailure> {
+    let key = stream([unit(NAL_SPS, 8, 1), unit(NAL_PPS, 4, 2), unit(NAL_IDR, 1500, 3)][..]);
+    let delta = stream([unit(1, 2500, 4)][..]);
+    let small = stream([unit(1, 300, 5)][..]);
+    var a = H264Assembler.create(100);
+    let n = feed(mut a, key.view(), 10, 0, 0);
+    // The next frame's packets out of order, one missing.
+    let p = h264Payloads(delta.view(), H264_MAX_PAYLOAD);
+    Check.equalU64(3, p.length as u64)?;
+    let s = 10 + n;
+    a.push(s + 2, 3000, true, p[2].view(), 5);
+    a.push(s, 3000, false, p[0].view(), 6);
+    Check.isTrue(a.pop(10)!.keyframe, "the keyframe first")?;
+    Check.isTrue(a.pop(10) == null, "the next waits for its packet")?;
+    let missing = a.missing(16);
+    Check.isTrue(missing.length == 1 && missing[0] == s + 1, "its missing packet, to NACK")?;
+    // The retransmission comes in time: the frame is whole.
+    a.push(s + 1, 3000, false, p[1].view(), 50);
+    let second = a.pop(50)!;
+    Check.isTrue(!second.keyframe && second.data.view() == delta.view(), "the delta frame, put back")?;
+    // A frame that loses a packet for good is dropped after the hold, and the next delta frame waits for a key.
+    a.push(s + 3, 6000, false, p[0].view(), 60);
+    a.push(s + 5, 6000, true, p[2].view(), 60);
+    Check.isTrue(a.pop(100) == null && !a.wantsKeyframe, "held")?;
+    let _ = feed(mut a, small.view(), s + 6, 9000, 120);
+    Check.isTrue(a.pop(200) == null && a.wantsKeyframe, "dropped; the next delta frame too; a keyframe wanted")?;
+    Check.equalU64(2, a.dropped)?;
+    let _ = feed(mut a, key.view(), s + 7, 12000, 210);
+    let again = a.pop(210)!;
+    Check.isTrue(again.keyframe && !a.wantsKeyframe, "the keyframe ends the wait")?;
+    // A packet of a frame already given out is late, and ignored.
+    a.push(s + 4, 6000, false, p[1].view(), 220);
+    return Check.isTrue(a.pop(400) == null, "late packet ignored");
+}
+
+@test
+fn stapAIsUnpacked() -> Result<void, TestFailure> {
+    let sps = unit(NAL_SPS, 6, 1);
+    let pps = unit(NAL_PPS, 3, 2);
+    var stap = Vector<u8>.create();
+    stap.push(0x78)!;
+    for (u in [sps.view(), pps.view()]) {
+        stap.push(0)!;
+        stap.push(truncate<u8>(u.length))!;
+        stap.extend(u)!;
+    }
+    let idr = unit(NAL_IDR, 50, 3);
+    var a = H264Assembler.create(100);
+    a.push(1, 90, false, stap.view(), 0);
+    a.push(2, 90, true, idr.view(), 0);
+    let frame = a.pop(0)!;
+    return Check.isTrue(frame.keyframe && frame.data.view() == stream([sps, pps, idr][..]).view(), "STAP-A's units and the IDR");
+}
+
+@test
+fn feedbackIsBuiltAndRead() -> Result<void, TestFailure> {
+    var compound = nack(1, 2, [100u16, 101, 105, 116, 117, 200][..]);
+    compound.extend(pli(1, 2).view())!;
+    compound.extend(fir(1, 2, 7).view())!;
+    compound.extend(remb(1, 1800000, [2u32, 3][..]).view())!;
+    Check.isTrue(isRtcp(compound.view()), "RTCP")?;
+    let parts = rtcpParts(compound.view());
+    Check.equalU64(4, parts.length as u64)?;
+    let n = readFeedback(compound.view(), parts[0])!;
+    Check.isTrue(n.sender == 1 && n.media == 2, "NACK's sources")?;
+    match (n.kind) {
+        FeedbackKind.Nack(lost) => {
+            Check.isTrue(lost.view() == [100u16, 101, 105, 116, 117, 200][..], "NACK's lost packets")?;
+        },
+        _ => {
+            return Err(TestFailure.create("not a NACK"));
+        },
+    }
+    Check.isTrue(readFeedback(compound.view(), parts[1])!.kind is FeedbackKind.Keyframe, "PLI")?;
+    let f = readFeedback(compound.view(), parts[2])!;
+    Check.isTrue(f.kind is FeedbackKind.Keyframe && f.media == 2, "FIR names its source")?;
+    match (readFeedback(compound.view(), parts[3])!.kind) {
+        FeedbackKind.Remb(bps) => {
+            Check.equalU64(1800000, bps)?;
+        },
+        _ => {
+            return Err(TestFailure.create("not a REMB"));
+        },
+    }
+    return Check.isTrue(readFeedback(compound.view(), RtcpPart { packetType: RECEIVER_REPORT, count: 0, start: 0, length: 8 }) == null, "a report is not feedback");
+}
+
+@test
+fn retransmissionsAndSendTimes() -> Result<void, TestFailure> {
+    let r = rtxPayload(65000, [9u8, 8, 7][..]);
+    Check.isTrue(rtxOriginalSequence(r.view())! == 65000 && r.view()[2..] == [9u8, 8, 7][..], "RTX")?;
+    var h = RtpHistory.create(3);
+    for (k in 0u16..5) {
+        h.put(k, 90 * (k as u32), k == 4, [truncate<u8>(k)][..]);
+    }
+    Check.isTrue(h.get(0) == null && h.get(1) == null, "the oldest went")?;
+    let p = h.get(4)!;
+    Check.isTrue(p.marker && p.timestamp == 360 && p.payload.view() == [4u8][..], "kept")?;
+    // 1.5 s past a whole second: 0.5 s is 131072 in 1/262144 s, the second 262144.
+    let t = absSendTime(ntpOf(1700000001500));
+    let v = readAbsSendTime(t[..])!;
+    return Check.equalU64(((((1700000001u64 + 2208988800) % 64) << 18) + 131072), v as u64);
+}

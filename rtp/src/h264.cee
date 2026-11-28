@@ -1,0 +1,394 @@
+// H.264 over RTP (RFC 6184) in packetization mode 1, as WebRTC uses it. Sending: an access unit's NAL units, from
+// the encoder's Annex B stream, each in one packet when it fits and in FU-A fragments when it does not. Receiving:
+// single NAL units, STAP-A and FU-A put back together into access units (Annex B again, for the decoder), given out
+// in order; an access unit that stays incomplete past the hold is dropped, and the frames after it wait for a
+// keyframe.
+
+/// The most an RTP payload holds by default (the MAUI app's 1200 bytes, room for SRTP and a TURN relay's wrapping).
+public const H264_MAX_PAYLOAD: usize = 1200;
+
+/// NAL unit types (H.264 Table 7-1) and RFC 6184's aggregation and fragmentation types.
+public const NAL_IDR: u8 = 5;
+public const NAL_SPS: u8 = 7;
+public const NAL_PPS: u8 = 8;
+public const NAL_STAP_A: u8 = 24;
+public const NAL_FU_A: u8 = 28;
+
+/// Where one NAL unit is in a byte stream: `stream[start..end]`, its start code left out.
+public struct NalRange {
+    public start: usize;
+    public end: usize;
+}
+
+/// The NAL units of an Annex B byte stream (each after a 00 00 01 or 00 00 00 01 start code), in order; trailing
+/// zero bytes are left out of each.
+public fn annexBUnits(stream: Slice<u8>) -> Vector<NalRange> {
+    var units = Vector<NalRange>.create();
+    var start: usize? = null;
+    var k: usize = 0;
+    while (k + 3 <= stream.length) {
+        if (stream[k] == 0 && stream[k + 1] == 0 && stream[k + 2] == 1) {
+            if (start is Some(s)) {
+                pushUnit(mut units, stream, s, k);
+            }
+            start = Some(k + 3);
+            k += 3;
+        } else {
+            k += 1;
+        }
+    }
+    if (start is Some(s)) {
+        pushUnit(mut units, stream, s, stream.length);
+    }
+    return units;
+}
+
+fn pushUnit(units: borrow mut Vector<NalRange>, stream: Slice<u8>, start: usize, end: usize) {
+    var e = end;
+    while (e > start && stream[e - 1] == 0) {
+        e -= 1;
+    }
+    if (e > start) {
+        let _ = units.push(NalRange { start: start, end: e });
+    }
+}
+
+/// The RTP payloads of one access unit (the Annex B `stream` an encoder gave for a frame): a NAL unit of up to
+/// `maxPayload` bytes as it is, a larger one in FU-A fragments (RFC 6184 §5.8). The packet of the last payload takes
+/// the marker; all take the frame's timestamp.
+public fn h264Payloads(stream: Slice<u8>, maxPayload: usize) -> Vector<Vector<u8>> {
+    var payloads = Vector<Vector<u8>>.create();
+    let room = if (maxPayload > 2) maxPayload - 2 else 1;
+    for (u in annexBUnits(stream).view()) {
+        let nal = stream[u.start..u.end];
+        if (nal.length <= maxPayload) {
+            var p = Vector<u8>.create();
+            let _ = p.extend(nal);
+            let _ = payloads.push(p);
+            continue;
+        }
+        let indicator = (nal[0] & 0xE0) | NAL_FU_A;
+        let kind = nal[0] & 0x1F;
+        var at: usize = 1;
+        while (at < nal.length) {
+            let n = if (nal.length - at > room) room else nal.length - at;
+            var header = kind;
+            if (at == 1) {
+                header = header | 0x80;
+            }
+            if (at + n == nal.length) {
+                header = header | 0x40;
+            }
+            var p = Vector<u8>.create();
+            let _ = p.push(indicator);
+            let _ = p.push(header);
+            let _ = p.extend(nal[at..at + n]);
+            let _ = payloads.push(p);
+            at += n;
+        }
+    }
+    return payloads;
+}
+
+/// An access unit put back together: Annex B (00 00 00 01 before each NAL unit), for the decoder.
+public struct H264Frame {
+    public timestamp: u32;
+    public data: Vector<u8>;
+    /// It has an IDR slice (with its SPS and PPS when the sender sent them, as WebRTC senders do).
+    public keyframe: bool;
+}
+
+struct Fragment {
+    sequence: u16;
+    payload: Vector<u8>;
+}
+
+struct Pending {
+    timestamp: u32;
+    /// The packets, in sequence order.
+    fragments: Vector<Fragment>;
+    marker: bool;
+    /// When its first packet came.
+    since: u64;
+}
+
+/// Wrap-aware: whether sequence number `a` comes before `b`.
+public fn sequenceBefore(a: u16, b: u16) -> bool => a != b && truncate<u16>(b as u32 + 65536 - a as u32) < 0x8000;
+
+/// Puts RTP packets of H.264 back into access units, in order. `push` each packet's sequence number, timestamp,
+/// marker and payload; `pop` gives the frames ready. A frame missing a packet waits `holdMillis` (for a
+/// retransmission), then is dropped; `wantsKeyframe` is then true until a keyframe comes (send a PLI), and the frames
+/// before it are dropped, as they refer to what was lost.
+public struct H264Assembler {
+    public holdMillis: u64;
+    pending: Vector<Pending>;
+    /// The last packet of the last frame given out or dropped whole, when known: the next frame starts after it.
+    lastSequence: u16?;
+    /// The newest timestamp given out or dropped: a packet older than it is late and ignored.
+    lastTimestamp: u32?;
+    /// A frame was lost: everything waits for a keyframe.
+    public wantsKeyframe: bool;
+    /// Frames dropped (incomplete, or waiting for a keyframe).
+    public dropped: u64;
+
+    public fn create(holdMillis: u64) -> H264Assembler => H264Assembler {
+        holdMillis: holdMillis,
+        pending: Vector<Pending>.create(),
+        lastSequence: null,
+        lastTimestamp: null,
+        wantsKeyframe: false,
+        dropped: 0,
+    };
+
+    /// A packet of the stream (an RTX packet unwrapped first: its original sequence number and payload).
+    public fn push(borrow mut this, sequence: u16, timestamp: u32, marker: bool, payload: Slice<u8>, now: u64) {
+        if (payload.length == 0) {
+            return;
+        }
+        if (this.lastTimestamp is Some(t)) {
+            if (timestamp == t || timestampBefore(timestamp, t)) {
+                return;
+            }
+        }
+        var at: usize? = null;
+        for (k in 0usize..this.pending.length) {
+            if (this.pending[k].timestamp == timestamp) {
+                at = Some(k);
+            }
+        }
+        if (at == null) {
+            // A new frame, in timestamp order (at most 32 waiting).
+            var slot = this.pending.length;
+            for (k in 0usize..this.pending.length) {
+                if (slot == this.pending.length && timestampBefore(timestamp, this.pending[k].timestamp)) {
+                    slot = k;
+                }
+            }
+            let _ = this.pending.insert(slot, Pending {
+                timestamp: timestamp,
+                fragments: Vector<Fragment>.create(),
+                marker: false,
+                since: now,
+            });
+            at = Some(slot);
+            if (this.pending.length > 32) {
+                let _ = this.pending.remove(0);
+                this.lost();
+                if (slot == 0) {
+                    return;
+                }
+                at = Some(slot - 1);
+            }
+        }
+        let k = at ?? { return; };
+        if (marker) {
+            this.pending[k].marker = true;
+        }
+        // In sequence order; a duplicate is ignored.
+        var place = this.pending[k].fragments.length;
+        for (j in 0usize..this.pending[k].fragments.length) {
+            let s = this.pending[k].fragments[j].sequence;
+            if (s == sequence) {
+                return;
+            }
+            if (place == this.pending[k].fragments.length && sequenceBefore(sequence, s)) {
+                place = j;
+            }
+        }
+        var copy = Vector<u8>.create();
+        let _ = copy.extend(payload);
+        let _ = this.pending[k].fragments.insert(place, Fragment { sequence: sequence, payload: copy });
+    }
+
+    /// The next frame ready, in order, if any; frames that waited too long are dropped on the way.
+    public fn pop(borrow mut this, now: u64) -> H264Frame? {
+        while (this.pending.length > 0) {
+            if (this.complete(0)) {
+                let p = this.pending.remove(0);
+                this.passed(borrow p);
+                let frame = assemble(borrow p);
+                if (frame.keyframe) {
+                    this.wantsKeyframe = false;
+                }
+                if (this.wantsKeyframe || frame.data.length == 0) {
+                    this.dropped += 1;
+                    continue;
+                }
+                return Some(frame);
+            }
+            // The oldest is incomplete: wait for it, unless it waited too long or a later frame shows it never will
+            // be (a later keyframe is complete).
+            let waited = now >= this.pending[0].since + this.holdMillis;
+            var keyLater = false;
+            for (k in 1usize..this.pending.length) {
+                keyLater = keyLater || (this.complete(k) && hasIdr(borrow this.pending[k]));
+            }
+            if (!waited && !keyLater) {
+                return null;
+            }
+            let p = this.pending.remove(0);
+            this.passed(borrow p);
+            if (!p.marker) {
+                this.lastSequence = null;
+            }
+            this.lost();
+        }
+        return null;
+    }
+
+    /// The sequence numbers missing inside and between the frames waiting (for NACKs), at most `limit`.
+    public fn missing(borrow this, limit: usize) -> Vector<u16> {
+        var out = Vector<u16>.create();
+        var previous = this.lastSequence;
+        for (p in this.pending.view()) {
+            for (f in p.fragments.view()) {
+                if (previous is Some(last)) {
+                    var s = truncate<u16>(last as u32 + 1);
+                    while (sequenceBefore(s, f.sequence) && out.length < limit) {
+                        let _ = out.push(s);
+                        s = truncate<u16>(s as u32 + 1);
+                    }
+                }
+                previous = Some(f.sequence);
+            }
+        }
+        return out;
+    }
+
+    fn lost(borrow mut this) {
+        this.dropped += 1;
+        this.wantsKeyframe = true;
+    }
+
+    fn passed(borrow mut this, p: borrow Pending) {
+        this.lastTimestamp = Some(p.timestamp);
+        if (p.marker && p.fragments.length > 0) {
+            this.lastSequence = Some(p.fragments[p.fragments.length - 1].sequence);
+        }
+    }
+
+    /// Whether frame `k` has all its packets: its marker, no gap, a first packet that starts a NAL unit (and follows
+    /// the previous frame's last when that is known, for the first frame waiting).
+    fn complete(borrow this, k: usize) -> bool {
+        let p = borrow this.pending[k];
+        if (!p.marker || p.fragments.length == 0) {
+            return false;
+        }
+        for (j in 1usize..p.fragments.length) {
+            if (truncate<u16>(p.fragments[j - 1].sequence as u32 + 1) != p.fragments[j].sequence) {
+                return false;
+            }
+        }
+        let first = p.fragments[0].payload.view();
+        if ((first[0] & 0x1F) == NAL_FU_A && (first.length < 2 || (first[1] & 0x80) == 0)) {
+            return false;
+        }
+        if (k == 0) {
+            if (this.lastSequence is Some(last)) {
+                return truncate<u16>(last as u32 + 1) == p.fragments[0].sequence;
+            }
+        } else {
+            // After another frame waiting: right after its last packet.
+            let before = borrow this.pending[k - 1];
+            if (!before.marker || before.fragments.length == 0) {
+                return false;
+            }
+            return truncate<u16>(before.fragments[before.fragments.length - 1].sequence as u32 + 1) == p.fragments[0].sequence;
+        }
+        return true;
+    }
+}
+
+/// Wrap-aware: whether RTP timestamp `a` comes before `b`.
+fn timestampBefore(a: u32, b: u32) -> bool => a != b && truncate<u32>(b as u64 + 0x100000000 - a as u64) < 0x80000000;
+
+fn hasIdr(p: borrow Pending) -> bool {
+    for (f in p.fragments.view()) {
+        let b = f.payload.view();
+        let kind = b[0] & 0x1F;
+        if (kind == NAL_IDR || (kind == NAL_FU_A && b.length > 1 && (b[1] & 0x1F) == NAL_IDR)) {
+            return true;
+        }
+        if (kind == NAL_STAP_A) {
+            var at: usize = 1;
+            while (at + 3 <= b.length) {
+                let n = ((b[at] as usize) << 8) | (b[at + 1] as usize);
+                if (n > 0 && at + 2 + n <= b.length && (b[at + 2] & 0x1F) == NAL_IDR) {
+                    return true;
+                }
+                at += 2 + n;
+            }
+        }
+    }
+    return false;
+}
+
+/// A complete frame's NAL units, Annex B; a malformed packet leaves the frame empty.
+fn assemble(p: borrow Pending) -> H264Frame {
+    var data = Vector<u8>.create();
+    var keyframe = false;
+    var broken = false;
+    var inFragment = false;
+    for (f in p.fragments.view()) {
+        let b = f.payload.view();
+        let kind = b[0] & 0x1F;
+        if (kind == NAL_FU_A) {
+            if (b.length < 2) {
+                broken = true;
+                break;
+            }
+            let start = (b[1] & 0x80) != 0;
+            let end = (b[1] & 0x40) != 0;
+            if (start) {
+                if (inFragment) {
+                    broken = true;
+                    break;
+                }
+                startCode(mut data);
+                let _ = data.push((b[0] & 0xE0) | (b[1] & 0x1F));
+                inFragment = true;
+                keyframe = keyframe || (b[1] & 0x1F) == NAL_IDR;
+            } else if (!inFragment) {
+                broken = true;
+                break;
+            }
+            let _ = data.extend(b[2..]);
+            if (end) {
+                inFragment = false;
+            }
+        } else if (kind == NAL_STAP_A) {
+            var at: usize = 1;
+            while (at + 2 <= b.length) {
+                let n = ((b[at] as usize) << 8) | (b[at + 1] as usize);
+                if (n == 0 || at + 2 + n > b.length) {
+                    broken = true;
+                    break;
+                }
+                startCode(mut data);
+                let _ = data.extend(b[at + 2..at + 2 + n]);
+                keyframe = keyframe || (b[at + 2] & 0x1F) == NAL_IDR;
+                at += 2 + n;
+            }
+        } else if (kind >= 1 && kind <= 23) {
+            if (inFragment) {
+                broken = true;
+                break;
+            }
+            startCode(mut data);
+            let _ = data.extend(b);
+            keyframe = keyframe || kind == NAL_IDR;
+        } else {
+            broken = true;
+            break;
+        }
+    }
+    if (broken || inFragment) {
+        data.clear();
+        keyframe = false;
+    }
+    return H264Frame { timestamp: p.timestamp, data: data, keyframe: keyframe };
+}
+
+fn startCode(data: borrow mut Vector<u8>) {
+    let _ = data.extend([0u8, 0, 0, 1][..]);
+}

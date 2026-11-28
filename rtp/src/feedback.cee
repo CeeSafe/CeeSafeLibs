@@ -1,0 +1,218 @@
+// What video adds to RTP and RTCP: RTCP's feedback messages (RFC 4585's generic NACK and PLI, RFC 5104's FIR, and
+// REMB, draft-alvestrand-rmcat-remb) built and read; RTX's retransmissions (RFC 4588: the original sequence number
+// before the original payload); the sender's history the retransmissions come from; and the abs-send-time header
+// extension (http://www.webrtc.org/experiments/rtp-hdrext/abs-send-time), a 6.18 fixed-point send time.
+
+/// Feedback message types: in TRANSPORT_FEEDBACK (205), 1 is a generic NACK; in PAYLOAD_FEEDBACK (206), 1 is a PLI,
+/// 4 a FIR and 15 application-layer feedback (REMB).
+public const FMT_NACK: u8 = 1;
+public const FMT_PLI: u8 = 1;
+public const FMT_FIR: u8 = 4;
+public const FMT_REMB: u8 = 15;
+
+/// A generic NACK from `sender` about `media`: the sequence numbers `lost`, as RFC 4585 §6.2.1's PID and BLP pairs.
+public fn nack(sender: u32, media: u32, lost: Slice<u16>) -> Vector<u8> {
+    var fci = Vector<u8>.create();
+    var k: usize = 0;
+    while (k < lost.length) {
+        let pid = lost[k];
+        var blp: u16 = 0;
+        var j = k + 1;
+        while (j < lost.length) {
+            let d = truncate<u16>(lost[j] as u32 + 65536 - pid as u32);
+            if (d == 0 || d > 16) {
+                break;
+            }
+            blp = blp | (1u16 << (d - 1));
+            j += 1;
+        }
+        put16(mut fci, pid);
+        put16(mut fci, blp);
+        k = j;
+    }
+    return feedback(TRANSPORT_FEEDBACK, FMT_NACK, sender, media, fci.view());
+}
+
+/// A picture loss indication from `sender`: `media` should send a keyframe.
+public fn pli(sender: u32, media: u32) -> Vector<u8> => feedback(PAYLOAD_FEEDBACK, FMT_PLI, sender, media, Vector<u8>.create().view());
+
+/// A full intra request from `sender` to `media`, its command sequence number `sequence` (one more for each new
+/// request; a repeat keeps it).
+public fn fir(sender: u32, media: u32, sequence: u8) -> Vector<u8> {
+    var fci = Vector<u8>.create();
+    put32(mut fci, media);
+    let _ = fci.push(sequence);
+    let _ = fci.extend([0u8, 0, 0][..]);
+    // RFC 5104 §4.3.1.2: the media source field is 0; the FCI names the source.
+    return feedback(PAYLOAD_FEEDBACK, FMT_FIR, sender, 0, fci.view());
+}
+
+/// A receiver's estimate of the bitrate it can take, `bitsPerSecond`, for the sources `ssrcs`.
+public fn remb(sender: u32, bitsPerSecond: u64, ssrcs: Slice<u32>) -> Vector<u8> {
+    var exponent: u32 = 0;
+    var mantissa = bitsPerSecond;
+    while (mantissa > 0x3FFFF) {
+        mantissa = mantissa >> 1;
+        exponent += 1;
+    }
+    var fci = Vector<u8>.create();
+    let _ = fci.extend("REMB".bytes());
+    let _ = fci.push(truncate<u8>(ssrcs.length));
+    let m = truncate<u32>(mantissa);
+    let _ = fci.push(truncate<u8>((exponent << 2) | (m >> 16)));
+    put16(mut fci, truncate<u16>(m));
+    for (s in ssrcs) {
+        put32(mut fci, s);
+    }
+    return feedback(PAYLOAD_FEEDBACK, FMT_REMB, sender, 0, fci.view());
+}
+
+fn feedback(packetType: u8, format: u8, sender: u32, media: u32, fci: Slice<u8>) -> Vector<u8> {
+    var out = Vector<u8>.create();
+    let _ = out.push(0x80 | format);
+    let _ = out.push(packetType);
+    put16(mut out, truncate<u16>(2 + (fci.length + 3) / 4));
+    put32(mut out, sender);
+    put32(mut out, media);
+    let _ = out.extend(fci);
+    while (out.length % 4 != 0) {
+        let _ = out.push(0);
+    }
+    return out;
+}
+
+/// What a feedback message asks.
+public enum FeedbackKind {
+    /// Retransmit these sequence numbers.
+    Nack(Vector<u16>),
+    /// Send a keyframe (a PLI, or a FIR naming this source).
+    Keyframe,
+    /// The receiver's estimate, in bits per second.
+    Remb(u64),
+    Other,
+}
+
+public struct Feedback {
+    public sender: u32;
+    /// The source it is about (a FIR's FCI source; 0 for a REMB, which names its sources inside).
+    public media: u32;
+    public kind: FeedbackKind;
+}
+
+/// A feedback message's content, from its part of a compound packet; null when the part is not one.
+public fn readFeedback(bytes: Slice<u8>, part: RtcpPart) -> Feedback? {
+    if (!(part.packetType == TRANSPORT_FEEDBACK || part.packetType == PAYLOAD_FEEDBACK) || part.length < 12) {
+        return null;
+    }
+    let at = part.start;
+    let end = part.start + part.length;
+    let sender = read32(bytes, at + 4);
+    var media = read32(bytes, at + 8);
+    var kind = FeedbackKind.Other;
+    if (part.packetType == TRANSPORT_FEEDBACK && part.count == FMT_NACK) {
+        var lost = Vector<u16>.create();
+        var k = at + 12;
+        while (k + 4 <= end) {
+            let pid = read16(bytes, k);
+            let blp = read16(bytes, k + 2);
+            let _ = lost.push(pid);
+            for (b in 0u16..16) {
+                if ((blp & (1u16 << b)) != 0) {
+                    let _ = lost.push(truncate<u16>(pid as u32 + b as u32 + 1));
+                }
+            }
+            k += 4;
+        }
+        kind = FeedbackKind.Nack(lost);
+    } else if (part.packetType == PAYLOAD_FEEDBACK && part.count == FMT_PLI) {
+        kind = FeedbackKind.Keyframe;
+    } else if (part.packetType == PAYLOAD_FEEDBACK && part.count == FMT_FIR) {
+        if (at + 20 <= end) {
+            media = read32(bytes, at + 12);
+            kind = FeedbackKind.Keyframe;
+        }
+    } else if (part.packetType == PAYLOAD_FEEDBACK && part.count == FMT_REMB) {
+        if (at + 20 <= end && bytes[at + 12..at + 16] == "REMB".bytes()) {
+            let exponent = (bytes[at + 17] >> 2) as u64;
+            let mantissa = (((bytes[at + 17] & 0x03) as u64) << 16) | (read16(bytes, at + 18) as u64);
+            kind = FeedbackKind.Remb(if (exponent > 45) 0xFFFFFFFFFFFF else mantissa << exponent);
+        }
+    }
+    return Some(Feedback { sender: sender, media: media, kind: kind });
+}
+
+/// An RTX payload (RFC 4588 §4): the original packet's sequence number, then its payload.
+public fn rtxPayload(originalSequence: u16, payload: Slice<u8>) -> Vector<u8> {
+    var out = Vector<u8>.create();
+    put16(mut out, originalSequence);
+    let _ = out.extend(payload);
+    return out;
+}
+
+/// An RTX payload's original sequence number; the original payload is what follows its first two bytes.
+public fn rtxOriginalSequence(payload: Slice<u8>) -> u16? {
+    if (payload.length < 2) {
+        return null;
+    }
+    return Some(read16(payload, 0));
+}
+
+/// A packet the sender sent, kept for a retransmission.
+public struct SentPacket {
+    public sequence: u16;
+    public timestamp: u32;
+    public marker: bool;
+    public payload: Vector<u8>;
+}
+
+/// The last packets sent on a stream (its payloads, before SRTP), for NACKs: `capacity` of them, the oldest going.
+public struct RtpHistory {
+    capacity: usize;
+    packets: Vector<SentPacket>;
+    next: usize;
+
+    public fn create(capacity: usize) -> RtpHistory => RtpHistory {
+        capacity: if (capacity == 0) 1 else capacity,
+        packets: Vector<SentPacket>.create(),
+        next: 0,
+    };
+
+    public fn put(borrow mut this, sequence: u16, timestamp: u32, marker: bool, payload: Slice<u8>) {
+        var copy = Vector<u8>.create();
+        let _ = copy.extend(payload);
+        let packet = SentPacket { sequence: sequence, timestamp: timestamp, marker: marker, payload: copy };
+        if (this.packets.length < this.capacity) {
+            let _ = this.packets.push(packet);
+            return;
+        }
+        this.packets[this.next] = packet;
+        this.next = (this.next + 1) % this.capacity;
+    }
+
+    /// The packet sent with `sequence`, if it is still kept.
+    public fn get(borrow this, sequence: u16) -> SentPacket? {
+        for (p in this.packets.view()) {
+            if (p.sequence == sequence) {
+                var copy = Vector<u8>.create();
+                let _ = copy.extend(p.payload.view());
+                return Some(SentPacket { sequence: p.sequence, timestamp: p.timestamp, marker: p.marker, payload: copy });
+            }
+        }
+        return null;
+    }
+}
+
+/// The abs-send-time extension's three bytes for an NTP time (its 6 low bits of seconds and 18 high bits of
+/// fraction).
+public fn absSendTime(ntp: u64) -> [u8; 3] {
+    let v = truncate<u32>((ntp >> 14) & 0xFFFFFF);
+    return [truncate<u8>(v >> 16), truncate<u8>(v >> 8), truncate<u8>(v)];
+}
+
+/// The send time an abs-send-time element carries, in 1/262144 s (it wraps every 64 s).
+public fn readAbsSendTime(value: Slice<u8>) -> u32? {
+    if (value.length != 3) {
+        return null;
+    }
+    return Some(((value[0] as u32) << 16) | ((value[1] as u32) << 8) | (value[2] as u32));
+}
