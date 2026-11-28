@@ -1,7 +1,9 @@
-// A WebRTC peer for one audio stream (BUNDLE, rtcp-mux), without I/O: ICE (the `ice` package), then DTLS (`dtls`)
-// for the SRTP keys, then SRTP (`srtp`) around RTP (`rtp`), the offer and answer in SDP (`sdp`). The caller owns the
-// UDP sockets: it gives every datagram to `receive` and sends what `poll` gives, every 20 ms or so; it trickles the
-// candidates `takeCandidate` gives and adds the other side's with `addRemoteCandidate`.
+// A WebRTC peer for one audio stream and, if asked, one video stream (BUNDLE, rtcp-mux), without I/O: ICE (the `ice`
+// package), then DTLS (`dtls`) for the SRTP keys, then SRTP (`srtp`) around RTP and RTCP (`rtp`), the offer and
+// answer in SDP (`sdp`). Audio is Opus; video H.264 (RFC 6184), with RTX, NACK, PLI and FIR, REMB read, and
+// abs-send-time, as the MAUI app and browsers send it. The caller owns the UDP sockets: it gives every datagram to
+// `receive` and sends what `poll` gives, every 20 ms or so; it trickles the candidates `takeCandidate` gives and adds
+// the other side's with `addRemoteCandidate`.
 
 import stun;
 import ice;
@@ -30,6 +32,29 @@ public enum PeerError {
 
 /// The audio codec the MAUI app and browsers use: Opus at 48 kHz, payload type 111.
 public const OPUS: u8 = 111;
+/// H.264's payload type in an offer this side makes, and its retransmissions' (RFC 4588); an answer takes the
+/// offer's.
+public const H264: u8 = 96;
+public const H264_RTX: u8 = 97;
+/// The abs-send-time extension's id in an offer this side makes.
+const ABS_SEND_TIME_ID: u8 = 3;
+
+fn absSendTimeUri() -> StringView => "http://www.webrtc.org/experiments/rtp-hdrext/abs-send-time";
+
+/// How long a video frame missing a packet waits: for its retransmission when RTX is on, else a little reordering.
+const HOLD_WITH_RTX: u64 = 800;
+const HOLD_WITHOUT_RTX: u64 = 150;
+/// Receiver reports every second; a PLI at most every 2 s; a lost packet asked again after 100 ms, at most 5 times.
+const REPORT_EVERY: u64 = 1000;
+const PLI_EVERY: u64 = 2000;
+const NACK_AGAIN: u64 = 100;
+const NACK_TRIES: u32 = 5;
+
+struct NackMark {
+    sequence: u16;
+    at: u64;
+    tries: u32;
+}
 
 @noncopy
 public struct PeerSession {
@@ -52,17 +77,56 @@ public struct PeerSession {
     started: bool;
     public state: PeerState;
 
-    /// A session that will make the offer (`offerer`), or answer one.
-    public fn create(offerer: bool, now: u64) -> Result<PeerSession, PeerError> {
+    /// Whether the session carries video: asked at creation, and agreed by the other side's description.
+    public video: bool;
+    public videoSsrc: u32;
+    rtxSsrc: u32;
+    videoBuilder: RtpBuilder;
+    rtxBuilder: RtpBuilder;
+    /// The agreed payload types: H.264's, and its RTX's (0: no RTX; a NACK is answered with the packet as it was).
+    h264Pt: u8;
+    rtxPt: u8;
+    /// The abs-send-time extension's agreed id (0: not stamped).
+    absSendTimeId: u8;
+    /// The other side's video section: offered at all, its mid, protocol and first format (for a refusal).
+    remoteVideoOffered: bool;
+    remoteVideoMid: String;
+    remoteVideoProtocol: String;
+    remoteVideoFormat: u8;
+    remoteAudioSsrc: u32?;
+    remoteVideoSsrc: u32?;
+    audioStats: ReceptionStats?;
+    videoStats: ReceptionStats?;
+    history: RtpHistory;
+    assembler: H264Assembler;
+    /// Protected RTP and RTCP waiting for `poll`.
+    queued: Vector<Vector<u8>>;
+    lastReport: u64;
+    lastPli: u64;
+    sawVideo: bool;
+    nacked: Vector<NackMark>;
+    /// The other side asked for a keyframe (a PLI or a FIR): `takeKeyframeRequest` gives it once.
+    keyframeRequested: bool;
+    /// The other side's bitrate estimate for this side's video (REMB), in bits per second; 0 before one.
+    public remoteEstimate: u64;
+    /// The fraction of this side's video the other side reports lost (out of 256), from its last report.
+    public videoLoss: u8;
+
+    /// A session for audio that will make the offer (`offerer`), or answer one.
+    public fn create(offerer: bool, now: u64) -> Result<PeerSession, PeerError> =>
+        PeerSession.createWith(offerer, false, now);
+
+    /// A session for audio and, when `video`, H.264 video too (if the other side takes it).
+    public fn createWith(offerer: bool, video: bool, now: u64) -> Result<PeerSession, PeerError> {
         let certificate = match (DtlsCertificate.generate()) {
             Ok(c) => c,
             Err(e) => {
                 return Err(PeerError.Dtls(e));
             },
         };
-        var seed = [0u8; 12];
+        var seed = [0u8; 24];
         let _ = Random.fill(mut seed[..]);
-        let ssrc = ((seed[0] as u32) << 24) | ((seed[1] as u32) << 16) | ((seed[2] as u32) << 8) | (seed[3] as u32);
+        let ssrc = word(seed[..], 0);
         var sessionId: u64 = 0;
         for (k in 4usize..11) {
             sessionId = (sessionId << 8) | (seed[k] as u64);
@@ -70,6 +134,18 @@ public struct PeerSession {
         var builder = RtpBuilder.create(OPUS, ssrc);
         builder.sequence = ((seed[8] as u16) << 8) | (seed[9] as u16);
         builder.timestamp = ((seed[10] as u32) << 8) | (seed[11] as u32);
+        var videoSsrc = word(seed[..], 12);
+        if (videoSsrc == ssrc) {
+            videoSsrc = videoSsrc ^ 1;
+        }
+        var rtxSsrc = word(seed[..], 16);
+        if (rtxSsrc == ssrc || rtxSsrc == videoSsrc) {
+            rtxSsrc = videoSsrc ^ 0xFFFF;
+        }
+        var videoBuilder = RtpBuilder.create(H264, videoSsrc);
+        videoBuilder.sequence = ((seed[20] as u16) << 8) | (seed[21] as u16);
+        var rtxBuilder = RtpBuilder.create(H264_RTX, rtxSsrc);
+        rtxBuilder.sequence = ((seed[22] as u16) << 8) | (seed[23] as u16);
         var cname = String.create();
         let _ = cname.append("ceesafe-");
         let _ = cname.appendHex(ssrc as u64, 8, false);
@@ -91,27 +167,69 @@ public struct PeerSession {
             sessionId: sessionId,
             started: false,
             state: PeerState.Connecting,
+            video: video,
+            videoSsrc: videoSsrc,
+            rtxSsrc: rtxSsrc,
+            videoBuilder: videoBuilder,
+            rtxBuilder: rtxBuilder,
+            h264Pt: H264,
+            rtxPt: H264_RTX,
+            absSendTimeId: ABS_SEND_TIME_ID,
+            remoteVideoOffered: false,
+            remoteVideoMid: String.create(),
+            remoteVideoProtocol: String.create(),
+            remoteVideoFormat: H264,
+            remoteAudioSsrc: null,
+            remoteVideoSsrc: null,
+            audioStats: null,
+            videoStats: null,
+            history: RtpHistory.create(600),
+            assembler: H264Assembler.create(HOLD_WITH_RTX),
+            queued: Vector<Vector<u8>>.create(),
+            lastReport: now,
+            lastPli: 0,
+            sawVideo: false,
+            nacked: Vector<NackMark>.create(),
+            keyframeRequested: false,
+            remoteEstimate: 0,
+            videoLoss: 0,
         });
     }
 
-    /// The offer: an audio section, Opus, `setup:actpass`.
-    public fn offer(borrow this) -> String => this.description("actpass", "0", "UDP/TLS/RTP/SAVPF").format();
+    /// The offer: an audio section, Opus, and a video section, H.264 and its RTX, when the session has video;
+    /// `setup:actpass`.
+    public fn offer(borrow this) -> String =>
+        this.description("actpass", "0", "UDP/TLS/RTP/SAVPF", "1", "UDP/TLS/RTP/SAVPF").format();
 
     /// Takes the other side's offer and gives the answer (`setup:active`: this side is the DTLS client, as RFC 8842
-    /// recommends an answerer be).
+    /// recommends an answerer be). An offered video section is taken when this session has video and the offer has
+    /// H.264 in packetization mode 1, and refused (port 0) otherwise.
     public fn answer(borrow mut this, offer: StringView) -> Result<String, PeerError> {
         this.remote(offer)?;
+        this.video = this.video && this.remoteVideoOffered && this.h264Pt != 0;
+        this.agreeVideo();
         this.dtlsClient = true;
         this.startDtls()?;
-        return Ok(this.description("active", this.remoteMid.view(), this.remoteProtocol.view()).format());
+        return Ok(this.description(
+            "active", this.remoteMid.view(), this.remoteProtocol.view(),
+            this.remoteVideoMid.view(), this.remoteVideoProtocol.view(),
+        ).format());
     }
 
     /// Takes the other side's answer to this side's offer.
     public fn accept(borrow mut this, answer: StringView) -> Result<void, PeerError> {
         let setup = this.remote(answer)?;
+        this.video = this.video && this.remoteVideoOffered && this.h264Pt != 0;
+        this.agreeVideo();
         // The answerer chose: active makes it the client, passive this side.
         this.dtlsClient = setup == "passive";
         return this.startDtls();
+    }
+
+    fn agreeVideo(borrow mut this) {
+        this.videoBuilder.payloadType = this.h264Pt;
+        this.rtxBuilder.payloadType = this.rtxPt;
+        this.assembler.holdMillis = if (this.rtxPt != 0) HOLD_WITH_RTX else HOLD_WITHOUT_RTX;
     }
 
     /// One of the other side's candidates, trickled (with or without `candidate:`).
@@ -136,16 +254,16 @@ public struct PeerSession {
         match (this.agent.receive(socket, from, bytes, now)) {
             Received.Ice => {},
             Received.Application => {
-                this.media(bytes);
+                this.media(bytes, now);
             },
             Received.Relayed(r) => {
-                this.media(r.data.view());
+                this.media(r.data.view(), now);
             },
         }
     }
 
     /// DTLS, RTP or RTCP from the other side.
-    fn media(borrow mut this, bytes: Slice<u8>) {
+    fn media(borrow mut this, bytes: Slice<u8>, now: u64) {
         if (bytes.length == 0) {
             return;
         }
@@ -164,11 +282,15 @@ public struct PeerSession {
                 return;
             }
             if (isRtcp(bytes)) {
+                var good = false;
                 match (borrow mut this.receiveContext) {
                     Some(c) => {
-                        let _ = c.unprotectRtcp(mut packet);
+                        good = c.unprotectRtcp(mut packet);
                     },
                     null => {},
+                }
+                if (good) {
+                    this.control(packet.view(), now);
                 }
                 return;
             }
@@ -179,9 +301,162 @@ public struct PeerSession {
                 },
                 null => {},
             }
-            if (good) {
+            if (!good) {
+                return;
+            }
+            let h = RtpHeader.read(packet.view()) ?? { return; };
+            if (this.video && h.payloadType == this.h264Pt) {
+                this.videoArrived(borrow h, packet.view(), now);
+            } else if (this.video && this.rtxPt != 0 && h.payloadType == this.rtxPt) {
+                let payload = packet.view()[h.payloadStart..h.payloadEnd];
+                if (rtxOriginalSequence(payload) is Some(original)) {
+                    // Restored into the stream it repairs, as libwebrtc does: a loss repaired is not reported.
+                    match (borrow mut this.videoStats) {
+                        Some(s) => {
+                            s.arrived(original, h.timestamp, now);
+                        },
+                        null => {},
+                    }
+                    this.assembler.push(original, h.timestamp, h.marker, payload[2..], now);
+                }
+            } else if (h.payloadType == OPUS || !this.video) {
+                if (this.remoteAudioSsrc == null) {
+                    this.remoteAudioSsrc = Some(h.ssrc);
+                    this.audioStats = Some(ReceptionStats.create(h.ssrc, 48000));
+                }
+                match (borrow mut this.audioStats) {
+                    Some(s) => {
+                        if (s.ssrc == h.ssrc) {
+                            s.arrived(h.sequence, h.timestamp, now);
+                        }
+                    },
+                    null => {},
+                }
                 let _ = this.incoming.push(packet);
             }
+        }
+    }
+
+    fn videoArrived(borrow mut this, h: borrow RtpHeader, packet: Slice<u8>, now: u64) {
+        if (this.remoteVideoSsrc == null) {
+            this.remoteVideoSsrc = Some(h.ssrc);
+            this.videoStats = Some(ReceptionStats.create(h.ssrc, 90000));
+        }
+        match (borrow mut this.videoStats) {
+            Some(s) => {
+                if (s.ssrc == h.ssrc) {
+                    s.arrived(h.sequence, h.timestamp, now);
+                }
+            },
+            null => {},
+        }
+        if (!this.sawVideo) {
+            // A keyframe asked at once, as the MAUI app does: the stream may have begun before this side listened.
+            this.sawVideo = true;
+            this.lastPli = now;
+            this.queueRtcp(pli(this.videoSsrc, h.ssrc));
+        }
+        this.assembler.push(h.sequence, h.timestamp, h.marker, packet[h.payloadStart..h.payloadEnd], now);
+    }
+
+    /// RTCP from the other side: its reports (for this side's, and its loss of this side's video), and feedback.
+    fn control(borrow mut this, bytes: Slice<u8>, now: u64) {
+        let parts = rtcpParts(bytes);
+        for (part in parts.view()) {
+            if (part.packetType == SENDER_REPORT) {
+                if (readSenderInfo(bytes, part) is Some(info)) {
+                    match (borrow mut this.audioStats) {
+                        Some(s) => {
+                            if (s.ssrc == info.ssrc) {
+                                s.senderReport(info.ntp, now);
+                            }
+                        },
+                        null => {},
+                    }
+                    match (borrow mut this.videoStats) {
+                        Some(s) => {
+                            if (s.ssrc == info.ssrc) {
+                                s.senderReport(info.ntp, now);
+                            }
+                        },
+                        null => {},
+                    }
+                }
+            }
+            if (part.packetType == SENDER_REPORT || part.packetType == RECEIVER_REPORT) {
+                for (b in readBlocks(bytes, part).view()) {
+                    if (b.ssrc == this.videoSsrc) {
+                        this.videoLoss = b.fractionLost;
+                    }
+                }
+                continue;
+            }
+            let f = readFeedback(bytes, part) ?? { continue; };
+            match (f.kind) {
+                FeedbackKind.Nack(lost) => {
+                    if (f.media == this.videoSsrc) {
+                        for (s in lost.view()) {
+                            this.retransmit(s);
+                        }
+                    }
+                },
+                FeedbackKind.Keyframe => {
+                    if (f.media == this.videoSsrc) {
+                        this.keyframeRequested = true;
+                    }
+                },
+                FeedbackKind.Remb(bps) => {
+                    this.remoteEstimate = bps;
+                },
+                FeedbackKind.Other => {},
+            }
+        }
+    }
+
+    /// A video packet the other side lost, sent again: in RTX when agreed, else as it was.
+    fn retransmit(borrow mut this, sequence: u16) {
+        let p = this.history.get(sequence) ?? { return; };
+        var packet = Vector<u8>.create();
+        if (this.rtxPt != 0) {
+            this.rtxBuilder.timestamp = p.timestamp;
+            this.rtxBuilder.marker = p.marker;
+            let payload = rtxPayload(sequence, p.payload.view());
+            packet = this.rtxBuilder.build(payload.view());
+        } else {
+            var again = RtpBuilder.create(this.h264Pt, this.videoSsrc);
+            again.sequence = sequence;
+            again.timestamp = p.timestamp;
+            again.marker = p.marker;
+            packet = again.build(p.payload.view());
+        }
+        this.queueRtp(packet);
+    }
+
+    fn queueRtp(borrow mut this, packet: Vector<u8>) {
+        var p = packet;
+        var ok = false;
+        match (borrow mut this.sendContext) {
+            Some(c) => {
+                ok = c.protect(mut p);
+            },
+            null => {},
+        }
+        if (ok) {
+            let _ = this.queued.push(p);
+        }
+    }
+
+    fn queueRtcp(borrow mut this, packet: Vector<u8>) {
+        var p = packet;
+        var ok = false;
+        match (borrow mut this.sendContext) {
+            Some(c) => {
+                ok = c.protectRtcp(mut p);
+            },
+            null => {},
+        }
+        if (ok) {
+            let _ = this.queued.push(p);
         }
     }
 
@@ -217,8 +492,78 @@ public struct PeerSession {
             null => {},
         }
         this.started = true;
-        let d = datagram?;
-        return this.agent.send(d.view());
+        if (datagram is Some(d)) {
+            return this.agent.send(d.view());
+        }
+        if (this.state is PeerState.Connected) {
+            this.housekeeping(now);
+            if (this.queued.length > 0) {
+                let q = this.queued.remove(0);
+                return this.agent.send(q.view());
+            }
+        }
+        return null;
+    }
+
+    /// What is due: receiver reports, a PLI while the video waits for a keyframe, NACKs for its missing packets.
+    fn housekeeping(borrow mut this, now: u64) {
+        if (now >= this.lastReport + REPORT_EVERY) {
+            this.lastReport = now;
+            var audio = Vector<ReportBlock>.create();
+            match (borrow mut this.audioStats) {
+                Some(s) => {
+                    let _ = audio.push(s.block(now));
+                },
+                null => {},
+            }
+            var report = receiverReport(this.ssrc, audio.view());
+            let _ = report.extend(sourceDescription(this.ssrc, this.cname.view()).view());
+            this.queueRtcp(report);
+            if (this.video) {
+                var blocks = Vector<ReportBlock>.create();
+                match (borrow mut this.videoStats) {
+                    Some(s) => {
+                        let _ = blocks.push(s.block(now));
+                    },
+                    null => {},
+                }
+                var videoReport = receiverReport(this.videoSsrc, blocks.view());
+                let _ = videoReport.extend(sourceDescription(this.videoSsrc, this.cname.view()).view());
+                this.queueRtcp(videoReport);
+            }
+        }
+        if (!this.video) {
+            return;
+        }
+        let remote = this.remoteVideoSsrc ?? { return; };
+        if (this.assembler.wantsKeyframe && now >= this.lastPli + PLI_EVERY) {
+            this.lastPli = now;
+            this.queueRtcp(pli(this.videoSsrc, remote));
+        }
+        if (this.rtxPt == 0) {
+            return;
+        }
+        let missing = this.assembler.missing(64);
+        var ask = Vector<u16>.create();
+        var marks = Vector<NackMark>.create();
+        for (s in missing.view()) {
+            var mark = NackMark { sequence: s, at: 0, tries: 0 };
+            for (m in this.nacked.view()) {
+                if (m.sequence == s) {
+                    mark = NackMark { sequence: s, at: m.at, tries: m.tries };
+                }
+            }
+            if (mark.tries < NACK_TRIES && (mark.tries == 0 || now >= mark.at + NACK_AGAIN)) {
+                let _ = ask.push(s);
+                mark.at = now;
+                mark.tries += 1;
+            }
+            let _ = marks.push(mark);
+        }
+        this.nacked = marks;
+        if (ask.length > 0) {
+            this.queueRtcp(nack(this.videoSsrc, remote, ask.view()));
+        }
     }
 
     /// An RTP packet of `payload` (an Opus frame), its timestamp `timestamp` (48 kHz units), protected and routed;
@@ -242,12 +587,51 @@ public struct PeerSession {
         return this.agent.send(packet.view());
     }
 
-    /// An RTP packet that came, decrypted (read it with `RtpHeader.read`).
+    /// One frame of video: `accessUnit`, the encoder's Annex B stream for it (with SPS and PPS before an IDR), its
+    /// timestamp `timestamp` (90 kHz units), packetized, stamped with the send time, kept for NACKs, protected and
+    /// queued for `poll`; the packets queued (0 until media flows, or without video).
+    public fn sendVideo(borrow mut this, accessUnit: Slice<u8>, timestamp: u32, now: u64) -> usize {
+        if (!this.video || !(this.state is PeerState.Connected)) {
+            return 0;
+        }
+        let payloads = h264Payloads(accessUnit, H264_MAX_PAYLOAD);
+        let sendTime = absSendTime(ntpOf(now));
+        for (k in 0usize..payloads.length) {
+            let marker = k + 1 == payloads.length;
+            this.videoBuilder.timestamp = timestamp;
+            this.videoBuilder.marker = marker;
+            if (this.absSendTimeId != 0) {
+                this.videoBuilder.addExtension(this.absSendTimeId, sendTime[..]);
+            }
+            let sequence = this.videoBuilder.sequence;
+            let packet = this.videoBuilder.build(payloads[k].view());
+            this.history.put(sequence, timestamp, marker, payloads[k].view());
+            this.queueRtp(packet);
+        }
+        return payloads.length;
+    }
+
+    /// An RTP packet of audio that came, decrypted (read it with `RtpHeader.read`).
     public fn takeRtp(borrow mut this) -> Vector<u8>? {
         if (this.incoming.length == 0) {
             return null;
         }
         return Some(this.incoming.remove(0));
+    }
+
+    /// The next frame of the other side's video ready for the decoder, in order, if any.
+    public fn takeVideoFrame(borrow mut this, now: u64) -> H264Frame? {
+        if (!this.video) {
+            return null;
+        }
+        return this.assembler.pop(now);
+    }
+
+    /// Whether the other side asked for a keyframe since the last call (then make the next frame an IDR).
+    public fn takeKeyframeRequest(borrow mut this) -> bool {
+        let asked = this.keyframeRequested;
+        this.keyframeRequested = false;
+        return asked;
     }
 
     /// Ends the session: DTLS's close_notify goes in the next `poll`.
@@ -261,12 +645,17 @@ public struct PeerSession {
         this.state = PeerState.Closed;
     }
 
-    /// The other side's description: its ICE credentials and candidates, its fingerprint, mid and protocol; gives its
-    /// `setup`.
+    /// The other side's description: its ICE credentials and candidates, its fingerprint, mid and protocol (from its
+    /// audio section), and its video section's H.264, RTX and abs-send-time; gives its `setup`.
     fn remote(borrow mut this, text: StringView) -> Result<String, PeerError> {
         let d = SessionDescription.parse(text) ?? { return Err(PeerError.Description); };
+        var setup: String? = null;
         for (m in d.media.view()) {
-            if (m.kind.view() != "audio" || m.port == 0 || m.codecNamed("opus") == null) {
+            if (m.kind.view() == "video") {
+                this.remoteVideo(m);
+                continue;
+            }
+            if (setup != null || m.kind.view() != "audio" || m.port == 0 || m.codecNamed("opus") == null) {
                 continue;
             }
             if (m.ufrag.length == 0 || m.password.length == 0 || m.fingerprint.length == 0) {
@@ -282,11 +671,60 @@ public struct PeerSession {
             for (c in m.candidates.view()) {
                 this.addRemoteCandidate(c.view());
             }
-            var setup = String.create();
-            let _ = setup.append(m.setup.view());
-            return Ok(setup);
+            var s = String.create();
+            let _ = s.append(m.setup.view());
+            setup = Some(s);
         }
-        return Err(PeerError.Description);
+        match (setup) {
+            Some(s) => {
+                return Ok(s);
+            },
+            null => {
+                return Err(PeerError.Description);
+            },
+        }
+    }
+
+    fn remoteVideo(borrow mut this, m: borrow MediaSection) {
+        this.remoteVideoOffered = true;
+        this.remoteVideoMid.clear();
+        let _ = this.remoteVideoMid.append(m.mid.view());
+        this.remoteVideoProtocol.clear();
+        let _ = this.remoteVideoProtocol.append(m.protocol.view());
+        if (m.formats.length > 0) {
+            this.remoteVideoFormat = m.formats[0];
+        }
+        this.h264Pt = 0;
+        this.rtxPt = 0;
+        if (m.port == 0) {
+            this.remoteVideoOffered = false;
+            return;
+        }
+        // The first H.264 in packetization mode 1 (an absent mode is mode 0, which this side does not send).
+        for (c in m.codecs.view()) {
+            if (this.h264Pt == 0 && c.name.view().equalsIgnoreAsciiCase("H264") &&
+                c.parameters.view().contains("packetization-mode=1")) {
+                this.h264Pt = c.payloadType;
+            }
+        }
+        if (this.h264Pt == 0) {
+            return;
+        }
+        var apt = String.create();
+        let _ = apt.append("apt=");
+        let _ = apt.appendNumber(this.h264Pt as i64);
+        for (c in m.codecs.view()) {
+            if (this.rtxPt == 0 && c.name.view().equalsIgnoreAsciiCase(
+                "rtx",
+            ) && c.parameters.view().trim() == apt.view()) {
+                this.rtxPt = c.payloadType;
+            }
+        }
+        this.absSendTimeId = m.extensionId(absSendTimeUri()) ?? 0;
+        if (m.ssrcs.length > 0) {
+            this.remoteVideoSsrc = Some(m.ssrcs[0]);
+            this.videoStats = Some(ReceptionStats.create(m.ssrcs[0], 90000));
+        }
     }
 
     fn startDtls(borrow mut this) -> Result<void, PeerError> {
@@ -335,23 +773,78 @@ public struct PeerSession {
         this.state = PeerState.Connected;
     }
 
-    fn description(borrow this, setup: StringView, mid: StringView, protocol: StringView) -> SessionDescription {
+    fn description(
+        borrow this, setup: StringView, mid: StringView, protocol: StringView, videoMid: StringView,
+        videoProtocol: StringView,
+    ) -> SessionDescription {
         var d = SessionDescription.create(this.sessionId);
-        var bundle = String.create();
-        let _ = bundle.append(mid);
-        let _ = d.bundle.push(bundle);
-        var m = MediaSection.create("audio", mid);
+        let _ = d.bundle.push(textOf(mid));
+        var m = this.section("audio", setup, mid, protocol);
+        m.addCodec(OPUS, "opus", 48000, 2, "minptime=10;useinbandfec=1");
+        let _ = m.ssrcs.push(this.ssrc);
+        let _ = d.media.push(m);
+        let answering = setup != "actpass";
+        if (this.video) {
+            let _ = d.bundle.push(textOf(videoMid));
+            var v = this.section("video", setup, videoMid, videoProtocol);
+            v.addCodec(this.h264Pt, "H264", 90000, 1, "packetization-mode=1;profile-level-id=42e01f");
+            let h = v.codecs.length - 1;
+            for (f in ["nack", "nack pli", "ccm fir", "goog-remb"]) {
+                let _ = v.codecs[h].feedback.push(textOf(f));
+            }
+            if (this.rtxPt != 0) {
+                var apt = String.create();
+                let _ = apt.append("apt=");
+                let _ = apt.appendNumber(this.h264Pt as i64);
+                v.addCodec(this.rtxPt, "rtx", 90000, 1, apt.view());
+            }
+            if (this.absSendTimeId != 0) {
+                let _ = v.extensions.push(Extension { id: this.absSendTimeId, uri: textOf(absSendTimeUri()) });
+            }
+            let _ = v.ssrcs.push(this.videoSsrc);
+            if (this.rtxPt != 0) {
+                let _ = v.ssrcs.push(this.rtxSsrc);
+            }
+            let _ = d.media.push(v);
+        } else if (answering && this.remoteVideoOffered) {
+            // The offered video, refused: the same mid, port 0 (RFC 8843 §7.3.3: out of the bundle).
+            var v = MediaSection.create("video", videoMid);
+            v.port = 0;
+            v.protocol.clear();
+            let _ = v.protocol.append(if (videoProtocol.length > 0) videoProtocol else "UDP/TLS/RTP/SAVPF");
+            let _ = v.formats.push(this.remoteVideoFormat);
+            v.direction = Direction.Inactive;
+            let _ = d.media.push(v);
+        }
+        return d;
+    }
+
+    /// A section with this side's ICE credentials, fingerprint, `setup` and CNAME.
+    fn section(
+        borrow this,
+        kind: StringView,
+        setup: StringView,
+        mid: StringView,
+        protocol: StringView,
+    ) -> MediaSection {
+        var m = MediaSection.create(kind, mid);
         m.protocol.clear();
         let _ = m.protocol.append(if (protocol.length > 0) protocol else "UDP/TLS/RTP/SAVPF");
-        m.addCodec(OPUS, "opus", 48000, 2, "minptime=10;useinbandfec=1");
         let _ = m.ufrag.append(this.agent.localUfrag.view());
         let _ = m.password.append(this.agent.localPassword.view());
         let fingerprint = this.certificate.fingerprint();
         let _ = m.fingerprint.append(fingerprint.view());
         let _ = m.setup.append(setup);
-        let _ = m.ssrcs.push(this.ssrc);
         let _ = m.cname.append(this.cname.view());
-        let _ = d.media.push(m);
-        return d;
+        return m;
     }
+}
+
+fn word(b: Slice<u8>, at: usize) -> u32 =>
+    ((b[at] as u32) << 24) | ((b[at + 1] as u32) << 16) | ((b[at + 2] as u32) << 8) | (b[at + 3] as u32);
+
+fn textOf(s: StringView) -> String {
+    var t = String.create();
+    let _ = t.append(s);
+    return t;
 }

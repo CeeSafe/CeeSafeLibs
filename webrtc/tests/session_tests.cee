@@ -28,7 +28,10 @@ fn twoSessionsCarryAudio() -> Result<void, TestFailure> {
     a.agent.addHost(0, aAt);
     b.agent.addHost(0, bAt);
     let offer = a.offer();
-    Check.isTrue(offer.view().contains("a=setup:actpass") && offer.view().contains("a=rtpmap:111 opus/48000/2"), "the offer")?;
+    Check.isTrue(
+        offer.view().contains("a=setup:actpass") && offer.view().contains("a=rtpmap:111 opus/48000/2"),
+        "the offer",
+    )?;
     let answer = b.answer(offer.view())!;
     Check.isTrue(answer.view().contains("a=setup:active"), "the answerer is the DTLS client")?;
     a.accept(answer.view())!;
@@ -66,4 +69,144 @@ fn twoSessionsCarryAudio() -> Result<void, TestFailure> {
     let reply = a.takeRtp()!;
     let rh = RtpHeader.read(reply.view())!;
     return Check.isTrue(reply.view()[rh.payloadStart..rh.payloadEnd] == "frame-two".bytes(), "and back");
+}
+
+/// Two sessions with video, connected over the in-memory network (the addresses `aAt` and `bAt`).
+fn connected(a: borrow mut PeerSession, aAt: StunAddress, b: borrow mut PeerSession, bAt: StunAddress) -> u64 {
+    loop {
+        match (a.takeCandidate()) {
+            Some(c) => {
+                b.addRemoteCandidate(c.view());
+            },
+            null => { break; },
+        }
+    }
+    loop {
+        match (b.takeCandidate()) {
+            Some(c) => {
+                a.addRemoteCandidate(c.view());
+            },
+            null => { break; },
+        }
+    }
+    var now: u64 = 0;
+    while (now < 5000 && !(a.state is PeerState.Connected && b.state is PeerState.Connected)) {
+        deliver(mut a, aAt, mut b, bAt, now);
+        deliver(mut b, bAt, mut a, aAt, now);
+        now += 20;
+    }
+    return now;
+}
+
+/// What `from` sends, given to `to`, but for the datagrams whose RTP sequence number is `drop` (encrypted: the header
+/// is in the clear).
+fn deliverBut(
+    from: borrow mut PeerSession,
+    fromAt: StunAddress,
+    to: borrow mut PeerSession,
+    toAt: StunAddress,
+    now: u64,
+    lose: u16?,
+) {
+    for (k in 0..64) {
+        match (from.poll(now)) {
+            Some(t) => {
+                var lost = false;
+                if (lose is Some(d)) {
+                    if (!isRtcp(t.bytes.view()) && RtpHeader.read(t.bytes.view()) is Some(h)) {
+                        lost = h.sequence == d && h.ssrc == from.videoSsrc;
+                    }
+                }
+                if (!lost && t.to.same(toAt)) {
+                    to.receive(0, fromAt, t.bytes.view(), now);
+                }
+            },
+            null => {
+                break;
+            },
+        }
+    }
+}
+
+fn unitOf(kind: u8, length: usize) -> Vector<u8> {
+    var u = Vector<u8>.create();
+    let _ = u.extend([0u8, 0, 0, 1][..]);
+    let _ = u.push(0x60 | kind);
+    for (k in 1usize..length) {
+        let _ = u.push(truncate<u8>(k % 200) | 1);
+    }
+    return u;
+}
+
+@test
+fn twoSessionsCarryVideoWithRetransmissions() -> Result<void, TestFailure> {
+    var a = PeerSession.createWith(true, true, 0)!;
+    var b = PeerSession.createWith(false, true, 0)!;
+    let aAt = StunAddress.v4(10, 0, 0, 1, 5000);
+    let bAt = StunAddress.v4(10, 0, 0, 2, 6000);
+    a.agent.addHost(0, aAt);
+    b.agent.addHost(0, bAt);
+    let offer = a.offer();
+    Check.isTrue(
+        offer.view().contains("a=group:BUNDLE 0 1") && offer.view().contains("m=video 9 UDP/TLS/RTP/SAVPF 96 97"),
+        "video offered",
+    )?;
+    Check.isTrue(
+        offer.view().contains(
+            "a=fmtp:96 packetization-mode=1;profile-level-id=42e01f",
+        ) && offer.view().contains("a=fmtp:97 apt=96"),
+        "H.264 and RTX",
+    )?;
+    Check.isTrue(
+        offer.view().contains(
+            "a=rtcp-fb:96 nack pli",
+        ) && offer.view().contains("a=extmap:3 http://www.webrtc.org/experiments/rtp-hdrext/abs-send-time"),
+        "feedback and abs-send-time",
+    )?;
+    let answer = b.answer(offer.view())!;
+    Check.isTrue(b.video && answer.view().contains("m=video 9") && answer.view().contains("a=mid:1"), "video taken")?;
+    a.accept(answer.view())!;
+    Check.isTrue(a.video, "agreed")?;
+    var now = connected(mut a, aAt, mut b, bAt);
+    Check.isTrue(a.state is PeerState.Connected && b.state is PeerState.Connected, "both connected")?;
+    // A keyframe: SPS, PPS and a 3000-byte IDR (three FU-A packets).
+    var key = unitOf(7, 12);
+    key.extend(unitOf(8, 4).view())!;
+    key.extend(unitOf(5, 3000).view())!;
+    Check.equalU64(5, a.sendVideo(key.view(), 90000, now) as u64)?;
+    deliverBut(mut a, aAt, mut b, bAt, now, null);
+    let frame = b.takeVideoFrame(now)!;
+    Check.isTrue(frame.keyframe && frame.timestamp == 90000 && frame.data.view() == key.view(), "the keyframe, whole")?;
+    // The first video packet made b ask for a keyframe.
+    deliverBut(mut b, bAt, mut a, aAt, now, null);
+    Check.isTrue(a.takeKeyframeRequest() && !a.takeKeyframeRequest(), "a PLI, once")?;
+    // A delta frame loses its second packet; b's NACK brings it back in RTX.
+    let delta = unitOf(1, 2500);
+    let first = a.videoBuilder.sequence;
+    Check.equalU64(3, a.sendVideo(delta.view(), 93000, now) as u64)?;
+    deliverBut(mut a, aAt, mut b, bAt, now, Some(truncate<u16>(first as u32 + 1)));
+    Check.isTrue(b.takeVideoFrame(now) == null, "incomplete: waits")?;
+    now += 20;
+    deliverBut(mut b, bAt, mut a, aAt, now, null);
+    deliverBut(mut a, aAt, mut b, bAt, now, null);
+    let second = b.takeVideoFrame(now)!;
+    Check.isTrue(!second.keyframe && second.data.view() == delta.view(), "the delta frame, its packet retransmitted")?;
+    // Receiver reports go every second; REMB is read.
+    now += 1000;
+    deliverBut(mut b, bAt, mut a, aAt, now, null);
+    Check.equalU64(0, a.videoLoss as u64)?;
+    return Check.isTrue(a.remoteEstimate == 0, "no REMB from this peer");
+}
+
+@test
+fn anAudioSessionRefusesVideo() -> Result<void, TestFailure> {
+    var a = PeerSession.createWith(true, true, 0)!;
+    var b = PeerSession.create(false, 0)!;
+    let answer = b.answer(a.offer().view())!;
+    Check.isTrue(
+        answer.view().contains("m=video 0 UDP/TLS/RTP/SAVPF 96") && answer.view().contains("a=group:BUNDLE 0\r\n"),
+        "refused, out of the bundle",
+    )?;
+    a.accept(answer.view())!;
+    return Check.isTrue(!a.video && !b.video, "no video either side");
 }
