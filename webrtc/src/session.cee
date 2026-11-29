@@ -111,6 +111,10 @@ public struct PeerSession {
     public remoteEstimate: u64;
     /// The fraction of this side's video the other side reports lost (out of 256), from its last report.
     public videoLoss: u8;
+    /// DTLS that came before this side had the other's description (the answerer's ICE may finish, and its
+    /// ClientHello come, before the offerer has the answer): fed to the endpoint once it starts, rather than lost to
+    /// the other side's retransmission timer (a second, then two, then four).
+    early: Vector<Vector<u8>>;
 
     /// A session for audio that will make the offer (`offerer`), or answer one.
     public fn create(offerer: bool, now: u64) -> Result<PeerSession, PeerError> =>
@@ -193,6 +197,7 @@ public struct PeerSession {
             keyframeRequested: false,
             remoteEstimate: 0,
             videoLoss: 0,
+            early: Vector<Vector<u8>>.create(),
         });
     }
 
@@ -273,7 +278,14 @@ public struct PeerSession {
                 Some(e) => {
                     let _ = e.feed(bytes);
                 },
-                null => {},
+                null => {
+                    if (this.early.length < 8) {
+                        var copy = Vector<u8>.create();
+                        let _ = copy.extend(bytes);
+                        let _ = this.early.push(copy);
+                    }
+                    return;
+                },
             }
             this.afterDtls();
         } else if (first >= 128 && first <= 191) {
@@ -741,7 +753,14 @@ public struct PeerSession {
     fn startDtls(borrow mut this) -> Result<void, PeerError> {
         match (DtlsEndpoint.create(borrow this.certificate, this.dtlsClient)) {
             Ok(e) => {
-                this.endpoint = Some(e);
+                var endpoint = e;
+                // What came early, now.
+                while (this.early.length > 0) {
+                    let d = this.early.remove(0);
+                    let _ = endpoint.feed(d.view());
+                }
+                this.endpoint = Some(endpoint);
+                this.afterDtls();
                 return Ok();
             },
             Err(e) => {

@@ -210,3 +210,49 @@ fn anAudioSessionRefusesVideo() -> Result<void, TestFailure> {
     a.accept(answer.view())!;
     return Check.isTrue(!a.video && !b.video, "no video either side");
 }
+
+@test
+fn anEarlyClientHelloIsKept() -> Result<void, TestFailure> {
+    // The answerer's ICE finishes and its ClientHello goes before the offerer has the answer: the offerer keeps it.
+    var a = PeerSession.create(true, 0)!;
+    var b = PeerSession.create(false, 0)!;
+    let aAt = StunAddress.v4(10, 0, 0, 1, 5000);
+    let bAt = StunAddress.v4(10, 0, 0, 2, 6000);
+    a.agent.addHost(0, aAt);
+    b.agent.addHost(0, bAt);
+    let answer = b.answer(a.offer().view())!;
+    loop {
+        match (a.takeCandidate()) {
+            Some(c) => {
+                b.addRemoteCandidate(c.view());
+            },
+            null => { break; },
+        }
+    }
+    // a answers b's checks without the answer; b connects and sends its ClientHello first.
+    var now: u64 = 0;
+    while (now < 3000 && !(b.state is PeerState.Securing)) {
+        deliver(mut b, bAt, mut a, aAt, now);
+        deliver(mut a, aAt, mut b, bAt, now);
+        now += 20;
+    }
+    Check.isTrue(b.state is PeerState.Securing, "b's ICE done before a has the answer")?;
+    deliver(mut b, bAt, mut a, aAt, now);
+    a.accept(answer.view())!;
+    loop {
+        match (b.takeCandidate()) {
+            Some(c) => {
+                a.addRemoteCandidate(c.view());
+            },
+            null => { break; },
+        }
+    }
+    // No retransmission timer runs out: well within its first second.
+    let start = now;
+    while (now < start + 600 && !(a.state is PeerState.Connected && b.state is PeerState.Connected)) {
+        deliver(mut a, aAt, mut b, bAt, now);
+        deliver(mut b, bAt, mut a, aAt, now);
+        now += 20;
+    }
+    return Check.isTrue(a.state is PeerState.Connected && b.state is PeerState.Connected, "connected at once");
+}
