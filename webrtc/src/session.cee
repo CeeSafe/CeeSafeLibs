@@ -627,6 +627,17 @@ public struct PeerSession {
         return this.assembler.pop(now);
     }
 
+    /// Asks the other side for a keyframe (a PLI), at most twice a second: this side's decoder cannot go on (it
+    /// started, or restarted, after the last one).
+    public fn requestKeyframe(borrow mut this, now: u64) {
+        if (!this.video || !(this.state is PeerState.Connected) || now < this.lastPli + 500) {
+            return;
+        }
+        let remote = this.remoteVideoSsrc ?? { return; };
+        this.lastPli = now;
+        this.queueRtcp(pli(this.videoSsrc, remote));
+    }
+
     /// Whether the other side asked for a keyframe since the last call (then make the next frame an IDR).
     public fn takeKeyframeRequest(borrow mut this) -> bool {
         let asked = this.keyframeRequested;
