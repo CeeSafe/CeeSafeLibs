@@ -13,6 +13,7 @@ public const FMT_REMB: u8 = 15;
 /// A generic NACK from `sender` about `media`: the sequence numbers `lost`, as RFC 4585 §6.2.1's PID and BLP pairs.
 public fn nack(sender: u32, media: u32, lost: Slice<u16>) -> Vector<u8> {
     var fci = Vector<u8>.create();
+    var ok = true; // false once a write had no memory: then no bytes
     var k: usize = 0;
     while (k < lost.length) {
         let pid = lost[k];
@@ -26,9 +27,12 @@ public fn nack(sender: u32, media: u32, lost: Slice<u16>) -> Vector<u8> {
             blp = blp | (1u16 << (d - 1));
             j += 1;
         }
-        put16(mut fci, pid);
-        put16(mut fci, blp);
+        ok = put16(mut fci, pid) && ok;
+        ok = put16(mut fci, blp) && ok;
         k = j;
+    }
+    if (!ok) {
+        return Vector<u8>.create();
     }
     return feedback(TRANSPORT_FEEDBACK, FMT_NACK, sender, media, fci.view());
 }
@@ -41,9 +45,13 @@ public fn pli(sender: u32, media: u32) -> Vector<u8> =>
 /// request; a repeat keeps it).
 public fn fir(sender: u32, media: u32, sequence: u8) -> Vector<u8> {
     var fci = Vector<u8>.create();
-    put32(mut fci, media);
-    let _ = fci.push(sequence);
-    let _ = fci.extend([0u8, 0, 0][..]);
+    var ok = true; // false once a write had no memory: then no bytes
+    ok = put32(mut fci, media) && ok;
+    ok = fci.push(sequence).isOk() && ok;
+    ok = fci.extend([0u8, 0, 0][..]).isOk() && ok;
+    if (!ok) {
+        return Vector<u8>.create();
+    }
     // RFC 5104 §4.3.1.2: the media source field is 0; the FCI names the source.
     return feedback(PAYLOAD_FEEDBACK, FMT_FIR, sender, 0, fci.view());
 }
@@ -57,29 +65,34 @@ public fn remb(sender: u32, bitsPerSecond: u64, ssrcs: Slice<u32>) -> Vector<u8>
         exponent += 1;
     }
     var fci = Vector<u8>.create();
-    let _ = fci.extend("REMB".bytes());
-    let _ = fci.push(truncate<u8>(ssrcs.length));
+    var ok = true; // false once a write had no memory: then no bytes
+    ok = fci.extend("REMB".bytes()).isOk() && ok;
+    ok = fci.push(truncate<u8>(ssrcs.length)).isOk() && ok;
     let m = truncate<u32>(mantissa);
-    let _ = fci.push(truncate<u8>((exponent << 2) | (m >> 16)));
-    put16(mut fci, truncate<u16>(m));
+    ok = fci.push(truncate<u8>((exponent << 2) | (m >> 16))).isOk() && ok;
+    ok = put16(mut fci, truncate<u16>(m)) && ok;
     for (s in ssrcs) {
-        put32(mut fci, s);
+        ok = put32(mut fci, s) && ok;
+    }
+    if (!ok) {
+        return Vector<u8>.create();
     }
     return feedback(PAYLOAD_FEEDBACK, FMT_REMB, sender, 0, fci.view());
 }
 
 fn feedback(packetType: u8, format: u8, sender: u32, media: u32, fci: Slice<u8>) -> Vector<u8> {
     var out = Vector<u8>.create();
-    let _ = out.push(0x80 | format);
-    let _ = out.push(packetType);
-    put16(mut out, truncate<u16>(2 + (fci.length + 3) / 4));
-    put32(mut out, sender);
-    put32(mut out, media);
-    let _ = out.extend(fci);
-    while (out.length % 4 != 0) {
-        let _ = out.push(0);
+    var ok = true; // false once a write had no memory: then no bytes
+    ok = out.push(0x80 | format).isOk() && ok;
+    ok = out.push(packetType).isOk() && ok;
+    ok = put16(mut out, truncate<u16>(2 + (fci.length + 3) / 4)) && ok;
+    ok = put32(mut out, sender) && ok;
+    ok = put32(mut out, media) && ok;
+    ok = out.extend(fci).isOk() && ok;
+    while (ok && out.length % 4 != 0) {
+        ok = out.push(0).isOk() && ok;
     }
-    return out;
+    return if (ok) out else Vector<u8>.create();
 }
 
 /// What a feedback message asks.
@@ -100,7 +113,7 @@ public struct Feedback {
     public kind: FeedbackKind;
 }
 
-/// A feedback message's content, from its part of a compound packet; null when the part is not one.
+/// A feedback message's content, from its part of a compound packet; null when the part is not one, or without memory.
 public fn readFeedback(bytes: Slice<u8>, part: RtcpPart) -> Feedback? {
     if (!(part.packetType == TRANSPORT_FEEDBACK || part.packetType == PAYLOAD_FEEDBACK) || part.length < 12) {
         return null;
@@ -116,10 +129,12 @@ public fn readFeedback(bytes: Slice<u8>, part: RtcpPart) -> Feedback? {
         while (k + 4 <= end) {
             let pid = read16(bytes, k);
             let blp = read16(bytes, k + 2);
-            let _ = lost.push(pid);
+            if (lost.push(pid) is Err(_)) {
+                return null;
+            }
             for (b in 0u16..16) {
-                if ((blp & (1u16 << b)) != 0) {
-                    let _ = lost.push(truncate<u16>(pid as u32 + b as u32 + 1));
+                if ((blp & (1u16 << b)) != 0 && lost.push(truncate<u16>(pid as u32 + b as u32 + 1)) is Err(_)) {
+                    return null;
                 }
             }
             k += 4;
@@ -145,9 +160,10 @@ public fn readFeedback(bytes: Slice<u8>, part: RtcpPart) -> Feedback? {
 /// An RTX payload (RFC 4588 §4): the original packet's sequence number, then its payload.
 public fn rtxPayload(originalSequence: u16, payload: Slice<u8>) -> Vector<u8> {
     var out = Vector<u8>.create();
-    put16(mut out, originalSequence);
-    let _ = out.extend(payload);
-    return out;
+    var ok = true; // false once a write had no memory: then no bytes
+    ok = put16(mut out, originalSequence) && ok;
+    ok = out.extend(payload).isOk() && ok;
+    return if (ok) out else Vector<u8>.create();
 }
 
 /// An RTX payload's original sequence number; the original payload is what follows its first two bytes.
@@ -179,8 +195,11 @@ public struct RtpHistory {
     };
 
     public fn put(borrow mut this, sequence: u16, timestamp: u32, marker: bool, payload: Slice<u8>) {
+        // Without memory the packet is not kept, as if it had aged out.
         var copy = Vector<u8>.create();
-        let _ = copy.extend(payload);
+        if (copy.extend(payload) is Err(_)) {
+            return;
+        }
         let packet = SentPacket { sequence: sequence, timestamp: timestamp, marker: marker, payload: copy };
         if (this.packets.length < this.capacity) {
             let _ = this.packets.push(packet);
@@ -190,12 +209,14 @@ public struct RtpHistory {
         this.next = (this.next + 1) % this.capacity;
     }
 
-    /// The packet sent with `sequence`, if it is still kept.
+    /// The packet sent with `sequence`, if it is still kept (null without memory for its copy).
     public fn get(borrow this, sequence: u16) -> SentPacket? {
         for (p in this.packets.view()) {
             if (p.sequence == sequence) {
                 var copy = Vector<u8>.create();
-                let _ = copy.extend(p.payload.view());
+                if (copy.extend(p.payload.view()) is Err(_)) {
+                    return null;
+                }
                 return Some(
                     SentPacket { sequence: p.sequence, timestamp: p.timestamp, marker: p.marker, payload: copy },
                 );

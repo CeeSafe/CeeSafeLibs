@@ -38,18 +38,18 @@ fn sessionLevelAttributesReachEverySection() -> Result<void, TestFailure> {
 @test
 fn aDescriptionWrittenIsReadBack() -> Result<void, TestFailure> {
     var d = SessionDescription.create(123456789);
-    let _ = d.bundle.push(String.from("0")!);
-    var m = MediaSection.create("audio", "0");
-    m.addCodec(111, "opus", 48000, 2, "minptime=10;useinbandfec=1");
+    d.bundle.push(String.from("0")!)!;
+    var m = MediaSection.create("audio", "0")!;
+    Check.isTrue(m.addCodec(111, "opus", 48000, 2, "minptime=10;useinbandfec=1"), "addCodec")?;
     m.ufrag = String.from("u1x2")!;
     m.password = String.from("p1p2p3p4p5p6p7p8p9p0p1p2")!;
     m.fingerprint = String.from("01:02:03")!;
     m.setup = String.from("actpass")!;
-    let _ = m.ssrcs.push(42);
+    m.ssrcs.push(42)!;
     m.cname = String.from("ceesafe")!;
-    let _ = m.candidates.push(String.from("1 1 udp 2130706431 192.168.1.2 50000 typ host")!);
-    let _ = d.media.push(m);
-    let text = d.format();
+    m.candidates.push(String.from("1 1 udp 2130706431 192.168.1.2 50000 typ host")!)!;
+    d.media.push(m)!;
+    let text = d.format()!;
     Check.isTrue(text.view().contains("\r\na=rtpmap:111 opus/48000/2\r\na=fmtp:111 minptime=10;useinbandfec=1\r\n"), "Opus lines")?;
     Check.isTrue(text.view().contains("m=audio 9 UDP/TLS/RTP/SAVPF 111\r\n"), "m= line")?;
     let back = SessionDescription.parse(text.view())!;

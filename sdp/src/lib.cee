@@ -55,16 +55,16 @@ public struct MediaSection {
     /// The lines this reader does not know, kept as they were (without `a=`).
     public others: Vector<String>;
 
-    /// An empty section of `kind`, sending and receiving, with rtcp-mux.
-    public fn create(kind: StringView, mid: StringView) -> MediaSection => MediaSection {
-        kind: textOf(kind),
+    /// An empty section of `kind`, sending and receiving, with rtcp-mux; null without memory.
+    public fn create(kind: StringView, mid: StringView) -> MediaSection? => Some(MediaSection {
+        kind: textOf(kind)?,
         port: 9,
-        protocol: textOf("UDP/TLS/RTP/SAVPF"),
+        protocol: textOf("UDP/TLS/RTP/SAVPF")?,
         formats: Vector<u8>.create(),
-        mid: textOf(mid),
+        mid: textOf(mid)?,
         ufrag: String.create(),
         password: String.create(),
-        fingerprintHash: textOf("sha-256"),
+        fingerprintHash: textOf("sha-256")?,
         fingerprint: String.create(),
         setup: String.create(),
         candidates: Vector<String>.create(),
@@ -76,20 +76,22 @@ public struct MediaSection {
         ssrcs: Vector<u32>.create(),
         cname: String.create(),
         others: Vector<String>.create(),
-    };
+    });
 
-    /// Adds a codec (and its payload type to the `m=` line's formats).
-    /// Adds a codec to the section: false, and the section unchanged, without memory.
+    /// Adds a codec (and its payload type to the `m=` line's formats): false, and the section unchanged, without
+    /// memory.
     public fn addCodec(borrow mut this, payloadType: u8, name: StringView, clockRate: u32, channels: u32, parameters: StringView) -> bool {
+        let named = textOf(name) ?? { return false; };
+        let given = textOf(parameters) ?? { return false; };
         if (this.formats.push(payloadType) is Err(_)) {
             return false;
         }
         let added = this.codecs.push(Codec {
             payloadType: payloadType,
-            name: textOf(name),
+            name: named,
             clockRate: clockRate,
             channels: channels,
-            parameters: textOf(parameters),
+            parameters: given,
             feedback: Vector<String>.create(),
         });
         if (added is Err(_)) {
@@ -135,11 +137,11 @@ public struct SessionDescription {
         media: Vector<MediaSection>.create(),
     };
 
-    /// A description read from `text`; null when it has no `v=0` or a malformed `m=` line.
+    /// A description read from `text`; null when it has no `v=0` or a malformed `m=` line, or without memory.
     public fn parse(text: StringView) -> SessionDescription? {
         var description = SessionDescription.create(0);
         // Session-level ICE and DTLS attributes, which every section without its own takes.
-        var defaults = MediaSection.create("", "");
+        var defaults = MediaSection.create("", "")?;
         var sawVersion = false;
         var inMedia = false;
         for (raw in text.split("\n")) {
@@ -162,11 +164,11 @@ public struct SessionDescription {
                     k += 1;
                 }
             } else if (kind == "m") {
-                var section = MediaSection.create("", "");
+                var section = MediaSection.create("", "")?;
                 var k = 0;
                 for (field in value.split(" ")) {
                     if (k == 0) {
-                        section.kind = textOf(field);
+                        section.kind = textOf(field)?;
                     } else if (k == 1) {
                         let port = field.splitOnce("/");
                         section.port = NumberParsing.parseU16(match (port) {
@@ -174,10 +176,12 @@ public struct SessionDescription {
                             null => field.bytes(),
                         }) ?? { return null; };
                     } else if (k == 2) {
-                        section.protocol = textOf(field);
+                        section.protocol = textOf(field)?;
                     } else if (field.length > 0) {
                         if (NumberParsing.parseU8(field.bytes()) is Some(pt)) {
-                            let _ = section.formats.push(pt);
+                            if (section.formats.push(pt) is Err(_)) {
+                                return null;
+                            }
                         }
                     }
                     k += 1;
@@ -193,15 +197,17 @@ public struct SessionDescription {
             } else if (kind == "a") {
                 if (inMedia) {
                     let last = description.media.length - 1;
-                    attribute(mut description.media[last], value, false);
+                    if (!attribute(mut description.media[last], value, false)) {
+                        return null;
+                    }
                 } else if (value.startsWith("group:BUNDLE")) {
                     for (mid in value[12..].split(" ")) {
-                        if (mid.length > 0) {
-                            let _ = description.bundle.push(textOf(mid));
+                        if (mid.length > 0 && description.bundle.push(textOf(mid)?) is Err(_)) {
+                            return null;
                         }
                     }
-                } else {
-                    attribute(mut defaults, value, true);
+                } else if (!attribute(mut defaults, value, true)) {
+                    return null;
                 }
             }
         }
@@ -209,128 +215,133 @@ public struct SessionDescription {
             return null;
         }
         for (k in 0usize..description.media.length) {
+            var ok = true;
             if (description.media[k].ufrag.length == 0) {
-                let _ = description.media[k].ufrag.append(defaults.ufrag.view());
+                ok = set(mut description.media[k].ufrag, defaults.ufrag.view()) && ok;
             }
             if (description.media[k].password.length == 0) {
-                let _ = description.media[k].password.append(defaults.password.view());
+                ok = set(mut description.media[k].password, defaults.password.view()) && ok;
             }
             if (description.media[k].fingerprint.length == 0) {
-                description.media[k].fingerprintHash.clear();
-                let _ = description.media[k].fingerprintHash.append(defaults.fingerprintHash.view());
-                let _ = description.media[k].fingerprint.append(defaults.fingerprint.view());
+                ok = set(mut description.media[k].fingerprintHash, defaults.fingerprintHash.view()) && ok;
+                ok = set(mut description.media[k].fingerprint, defaults.fingerprint.view()) && ok;
             }
             if (description.media[k].setup.length == 0) {
-                let _ = description.media[k].setup.append(defaults.setup.view());
+                ok = set(mut description.media[k].setup, defaults.setup.view()) && ok;
+            }
+            if (!ok) {
+                return null;
             }
         }
         return Some(description);
     }
 
-    /// The description as text, CRLF after every line.
-    public fn format(borrow this) -> String {
+    /// The description as text, CRLF after every line; null without memory.
+    public fn format(borrow this) -> String? {
         var out = String.create();
-        line(mut out, "v=0");
-        let _ = out.append("o=- ");
-        let _ = out.appendNumber(truncate<i64>(this.sessionId & 0x7FFFFFFFFFFFFFFF));
-        let _ = out.append(" ");
-        let _ = out.appendNumber(truncate<i64>(this.version));
-        line(mut out, " IN IP4 127.0.0.1");
-        line(mut out, "s=-");
-        line(mut out, "t=0 0");
+        var ok = true; // false once a write had no memory
+        ok = line(mut out, "v=0") && ok;
+        ok = out.append("o=- ").isOk() && ok;
+        ok = out.appendNumber(truncate<i64>(this.sessionId & 0x7FFFFFFFFFFFFFFF)).isOk() && ok;
+        ok = out.append(" ").isOk() && ok;
+        ok = out.appendNumber(truncate<i64>(this.version)).isOk() && ok;
+        ok = line(mut out, " IN IP4 127.0.0.1") && ok;
+        ok = line(mut out, "s=-") && ok;
+        ok = line(mut out, "t=0 0") && ok;
         if (this.bundle.length > 0) {
-            let _ = out.append("a=group:BUNDLE");
+            ok = out.append("a=group:BUNDLE").isOk() && ok;
             for (mid in this.bundle.view()) {
-                let _ = out.append(" ");
-                let _ = out.append(mid.view());
+                ok = out.append(" ").isOk() && ok;
+                ok = out.append(mid.view()).isOk() && ok;
             }
-            line(mut out, "");
+            ok = line(mut out, "") && ok;
         }
-        line(mut out, "a=msid-semantic: WMS *");
+        ok = line(mut out, "a=msid-semantic: WMS *") && ok;
         for (m in this.media.view()) {
-            let _ = out.append("m=");
-            let _ = out.append(m.kind.view());
-            let _ = out.append(" ");
-            let _ = out.appendNumber(m.port as i64);
-            let _ = out.append(" ");
-            let _ = out.append(m.protocol.view());
+            ok = out.append("m=").isOk() && ok;
+            ok = out.append(m.kind.view()).isOk() && ok;
+            ok = out.append(" ").isOk() && ok;
+            ok = out.appendNumber(m.port as i64).isOk() && ok;
+            ok = out.append(" ").isOk() && ok;
+            ok = out.append(m.protocol.view()).isOk() && ok;
             for (pt in m.formats.view()) {
-                let _ = out.append(" ");
-                let _ = out.appendNumber(pt as i64);
+                ok = out.append(" ").isOk() && ok;
+                ok = out.appendNumber(pt as i64).isOk() && ok;
             }
-            line(mut out, "");
-            line(mut out, "c=IN IP4 0.0.0.0");
-            line(mut out, "a=rtcp:9 IN IP4 0.0.0.0");
-            attr(mut out, "ice-ufrag:", m.ufrag.view());
-            attr(mut out, "ice-pwd:", m.password.view());
-            line(mut out, "a=ice-options:trickle");
+            ok = line(mut out, "") && ok;
+            ok = line(mut out, "c=IN IP4 0.0.0.0") && ok;
+            ok = line(mut out, "a=rtcp:9 IN IP4 0.0.0.0") && ok;
+            ok = attr(mut out, "ice-ufrag:", m.ufrag.view()) && ok;
+            ok = attr(mut out, "ice-pwd:", m.password.view()) && ok;
+            ok = line(mut out, "a=ice-options:trickle") && ok;
             if (m.fingerprint.length > 0) {
-                let _ = out.append("a=fingerprint:");
-                let _ = out.append(m.fingerprintHash.view());
-                let _ = out.append(" ");
-                line(mut out, m.fingerprint.view());
+                ok = out.append("a=fingerprint:").isOk() && ok;
+                ok = out.append(m.fingerprintHash.view()).isOk() && ok;
+                ok = out.append(" ").isOk() && ok;
+                ok = line(mut out, m.fingerprint.view()) && ok;
             }
-            attr(mut out, "setup:", m.setup.view());
-            attr(mut out, "mid:", m.mid.view());
+            ok = attr(mut out, "setup:", m.setup.view()) && ok;
+            ok = attr(mut out, "mid:", m.mid.view()) && ok;
             for (e in m.extensions.view()) {
-                let _ = out.append("a=extmap:");
-                let _ = out.appendNumber(e.id as i64);
-                let _ = out.append(" ");
-                line(mut out, e.uri.view());
+                ok = out.append("a=extmap:").isOk() && ok;
+                ok = out.appendNumber(e.id as i64).isOk() && ok;
+                ok = out.append(" ").isOk() && ok;
+                ok = line(mut out, e.uri.view()) && ok;
             }
-            line(mut out, match (m.direction) {
+            ok = line(mut out, match (m.direction) {
                 Direction.SendRecv => "a=sendrecv",
                 Direction.SendOnly => "a=sendonly",
                 Direction.RecvOnly => "a=recvonly",
                 Direction.Inactive => "a=inactive",
-            });
+            }) && ok;
             if (m.rtcpMux) {
-                line(mut out, "a=rtcp-mux");
+                ok = line(mut out, "a=rtcp-mux") && ok;
             }
             for (c in m.codecs.view()) {
-                let _ = out.append("a=rtpmap:");
-                let _ = out.appendNumber(c.payloadType as i64);
-                let _ = out.append(" ");
-                let _ = out.append(c.name.view());
-                let _ = out.append("/");
-                let _ = out.appendNumber(c.clockRate as i64);
+                ok = out.append("a=rtpmap:").isOk() && ok;
+                ok = out.appendNumber(c.payloadType as i64).isOk() && ok;
+                ok = out.append(" ").isOk() && ok;
+                ok = out.append(c.name.view()).isOk() && ok;
+                ok = out.append("/").isOk() && ok;
+                ok = out.appendNumber(c.clockRate as i64).isOk() && ok;
                 if (c.channels > 1) {
-                    let _ = out.append("/");
-                    let _ = out.appendNumber(c.channels as i64);
+                    ok = out.append("/").isOk() && ok;
+                    ok = out.appendNumber(c.channels as i64).isOk() && ok;
                 }
-                line(mut out, "");
+                ok = line(mut out, "") && ok;
                 for (f in c.feedback.view()) {
-                    let _ = out.append("a=rtcp-fb:");
-                    let _ = out.appendNumber(c.payloadType as i64);
-                    let _ = out.append(" ");
-                    line(mut out, f.view());
+                    ok = out.append("a=rtcp-fb:").isOk() && ok;
+                    ok = out.appendNumber(c.payloadType as i64).isOk() && ok;
+                    ok = out.append(" ").isOk() && ok;
+                    ok = line(mut out, f.view()) && ok;
                 }
                 if (c.parameters.length > 0) {
-                    let _ = out.append("a=fmtp:");
-                    let _ = out.appendNumber(c.payloadType as i64);
-                    let _ = out.append(" ");
-                    line(mut out, c.parameters.view());
+                    ok = out.append("a=fmtp:").isOk() && ok;
+                    ok = out.appendNumber(c.payloadType as i64).isOk() && ok;
+                    ok = out.append(" ").isOk() && ok;
+                    ok = line(mut out, c.parameters.view()) && ok;
                 }
             }
             for (s in m.ssrcs.view()) {
-                let _ = out.append("a=ssrc:");
-                let _ = out.appendNumber(s as i64);
-                let _ = out.append(" cname:");
-                line(mut out, m.cname.view());
+                ok = out.append("a=ssrc:").isOk() && ok;
+                ok = out.appendNumber(s as i64).isOk() && ok;
+                ok = out.append(" cname:").isOk() && ok;
+                ok = line(mut out, m.cname.view()) && ok;
             }
             for (c in m.candidates.view()) {
-                attr(mut out, "candidate:", c.view());
+                ok = attr(mut out, "candidate:", c.view()) && ok;
             }
             if (m.endOfCandidates) {
-                line(mut out, "a=end-of-candidates");
+                ok = line(mut out, "a=end-of-candidates") && ok;
             }
         }
-        return out;
+        return if (ok) Some(out) else null;
     }
 }
 
-/// One `a=` line's value into `m` (`session`: a session-level line, of which only ICE and DTLS ones count).
-fn attribute(m: borrow mut MediaSection, value: StringView, session: bool) {
+/// One `a=` line's value into `m` (`session`: a session-level line, of which only ICE and DTLS ones count); false
+/// without memory (a line it does not take is not a failure).
+fn attribute(m: borrow mut MediaSection, value: StringView, session: bool) -> bool {
     let halves = value.splitOnce(":");
     let name = match (halves) {
         Some(h) => h.left,
@@ -341,22 +352,21 @@ fn attribute(m: borrow mut MediaSection, value: StringView, session: bool) {
         null => "",
     };
     if (name == "ice-ufrag") {
-        set(mut m.ufrag, rest);
+        return set(mut m.ufrag, rest);
     } else if (name == "ice-pwd") {
-        set(mut m.password, rest);
+        return set(mut m.password, rest);
     } else if (name == "fingerprint") {
         if (rest.splitOnce(" ") is Some(f)) {
-            set(mut m.fingerprintHash, f.left);
-            set(mut m.fingerprint, f.right.trim());
+            return set(mut m.fingerprintHash, f.left) && set(mut m.fingerprint, f.right.trim());
         }
     } else if (name == "setup") {
-        set(mut m.setup, rest);
+        return set(mut m.setup, rest);
     } else if (session) {
-        return;
+        return true;
     } else if (name == "mid") {
-        set(mut m.mid, rest);
+        return set(mut m.mid, rest);
     } else if (name == "candidate") {
-        let _ = m.candidates.push(textOf(rest));
+        return pushText(mut m.candidates, rest);
     } else if (name == "end-of-candidates") {
         m.endOfCandidates = true;
     } else if (name == "rtcp-mux") {
@@ -371,8 +381,8 @@ fn attribute(m: borrow mut MediaSection, value: StringView, session: bool) {
         m.direction = Direction.Inactive;
     } else if (name == "rtpmap") {
         // "<pt> <name>/<rate>[/<channels>]"
-        let parts = rest.splitOnce(" ") ?? { return; };
-        let pt = NumberParsing.parseU8(parts.left.bytes()) ?? { return; };
+        let parts = rest.splitOnce(" ") ?? { return true; };
+        let pt = NumberParsing.parseU8(parts.left.bytes()) ?? { return true; };
         var codec = Codec {
             payloadType: pt,
             name: String.create(),
@@ -384,7 +394,9 @@ fn attribute(m: borrow mut MediaSection, value: StringView, session: bool) {
         var k = 0;
         for (field in parts.right.split("/")) {
             if (k == 0) {
-                set(mut codec.name, field);
+                if (!set(mut codec.name, field)) {
+                    return false;
+                }
             } else if (k == 1) {
                 codec.clockRate = NumberParsing.parseU32(field.bytes()) ?? 0;
             } else if (k == 2) {
@@ -392,38 +404,42 @@ fn attribute(m: borrow mut MediaSection, value: StringView, session: bool) {
             }
             k += 1;
         }
-        let at = codecAt(m, pt);
-        match (at) {
+        match (codecAt(m, pt)) {
             Some(i) => {
                 m.codecs[i].name = codec.name;
                 m.codecs[i].clockRate = codec.clockRate;
                 m.codecs[i].channels = codec.channels;
             },
             null => {
-                let _ = m.codecs.push(codec);
+                return m.codecs.push(codec).isOk();
             },
         }
     } else if (name == "fmtp" || name == "rtcp-fb") {
-        let parts = rest.splitOnce(" ") ?? { return; };
-        let pt = NumberParsing.parseU8(parts.left.bytes()) ?? { return; };
-        let i = codecAt(m, pt) ?? {
-            let _ = m.codecs.push(Codec {
-                payloadType: pt,
-                name: String.create(),
-                clockRate: 0,
-                channels: 1,
-                parameters: String.create(),
-                feedback: Vector<String>.create(),
-            });
-            m.codecs.length - 1
-        };
-        if (name == "fmtp") {
-            set(mut m.codecs[i].parameters, parts.right);
-        } else {
-            let _ = m.codecs[i].feedback.push(textOf(parts.right));
+        let parts = rest.splitOnce(" ") ?? { return true; };
+        let pt = NumberParsing.parseU8(parts.left.bytes()) ?? { return true; };
+        var i = m.codecs.length;
+        match (codecAt(m, pt)) {
+            Some(found) => { i = found; }
+            null => {
+                let added = m.codecs.push(Codec {
+                    payloadType: pt,
+                    name: String.create(),
+                    clockRate: 0,
+                    channels: 1,
+                    parameters: String.create(),
+                    feedback: Vector<String>.create(),
+                });
+                if (added is Err(_)) {
+                    return false;
+                }
+            }
         }
+        if (name == "fmtp") {
+            return set(mut m.codecs[i].parameters, parts.right);
+        }
+        return pushText(mut m.codecs[i].feedback, parts.right);
     } else if (name == "extmap") {
-        let parts = rest.splitOnce(" ") ?? { return; };
+        let parts = rest.splitOnce(" ") ?? { return true; };
         let id = match (parts.left.splitOnce("/")) {
             Some(h) => h.left,
             null => parts.left,
@@ -433,26 +449,28 @@ fn attribute(m: borrow mut MediaSection, value: StringView, session: bool) {
                 Some(h) => h.left,
                 null => parts.right,
             };
-            let _ = m.extensions.push(Extension { id: n, uri: textOf(uri) });
+            let text = textOf(uri) ?? { return false; };
+            return m.extensions.push(Extension { id: n, uri: text }).isOk();
         }
     } else if (name == "ssrc") {
-        let parts = rest.splitOnce(" ") ?? { return; };
-        let ssrc = NumberParsing.parseU32(parts.left.bytes()) ?? { return; };
+        let parts = rest.splitOnce(" ") ?? { return true; };
+        let ssrc = NumberParsing.parseU32(parts.left.bytes()) ?? { return true; };
         var known = false;
         for (s in m.ssrcs.view()) {
             if (s == ssrc) {
                 known = true;
             }
         }
-        if (!known) {
-            let _ = m.ssrcs.push(ssrc);
+        if (!known && m.ssrcs.push(ssrc) is Err(_)) {
+            return false;
         }
         if (parts.right.startsWith("cname:") && m.cname.length == 0) {
-            set(mut m.cname, parts.right[6..]);
+            return set(mut m.cname, parts.right[6..]);
         }
     } else {
-        let _ = m.others.push(textOf(value));
+        return pushText(mut m.others, value);
     }
+    return true;
 }
 
 fn codecAt(m: borrow MediaSection, pt: u8) -> usize? {
@@ -464,27 +482,34 @@ fn codecAt(m: borrow MediaSection, pt: u8) -> usize? {
     return null;
 }
 
-fn textOf(text: StringView) -> String {
+/// A copy of `text`; null without memory.
+fn textOf(text: StringView) -> String? {
     var s = String.create();
-    let _ = s.append(text);
-    return s;
-}
-
-fn set(target: borrow mut String, text: StringView) {
-    target.clear();
-    let _ = target.append(text);
-}
-
-fn line(out: borrow mut String, text: StringView) {
-    let _ = out.append(text);
-    let _ = out.append("\r\n");
-}
-
-fn attr(out: borrow mut String, name: StringView, value: StringView) {
-    if (value.length == 0) {
-        return;
+    if (s.append(text) is Err(_)) {
+        return null;
     }
-    let _ = out.append("a=");
-    let _ = out.append(name);
-    line(mut out, value);
+    return Some(s);
+}
+
+/// `target` made `text`; false without memory.
+fn set(target: borrow mut String, text: StringView) -> bool {
+    target.clear();
+    return target.append(text).isOk();
+}
+
+/// A copy of `text` pushed onto `list`; false without memory.
+fn pushText(list: borrow mut Vector<String>, text: StringView) -> bool {
+    let copy = textOf(text) ?? { return false; };
+    return list.push(copy).isOk();
+}
+
+/// `text` and CRLF appended; false without memory.
+fn line(out: borrow mut String, text: StringView) -> bool => out.append(text).isOk() && out.append("\r\n").isOk();
+
+/// `a=<name><value>` appended when `value` is not empty; false without memory.
+fn attr(out: borrow mut String, name: StringView, value: StringView) -> bool {
+    if (value.length == 0) {
+        return true;
+    }
+    return out.append("a=").isOk() && out.append(name).isOk() && line(mut out, value);
 }

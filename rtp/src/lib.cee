@@ -104,37 +104,41 @@ public struct RtpBuilder {
         elements: Vector<u8>.create(),
     };
 
-    /// Adds a one-byte extension element to the next packet.
+    /// Adds a one-byte extension element to the next packet (none without memory).
     public fn addExtension(borrow mut this, id: u8, value: Slice<u8>) {
         if (id == 0 || id > 14 || value.length == 0 || value.length > 16) {
             return;
         }
-        let _ = this.elements.push((id << 4) | truncate<u8>(value.length - 1));
-        let _ = this.elements.extend(value);
+        let before = this.elements.length;
+        if (this.elements.push((id << 4) | truncate<u8>(value.length - 1)) is Err(_) ||
+            this.elements.extend(value) is Err(_)) {
+            this.elements.truncate(before);
+        }
     }
 
     /// The next packet with `payload`; the sequence number then moves on by one. The extensions are used up.
     public fn build(borrow mut this, payload: Slice<u8>) -> Vector<u8> {
         var out = Vector<u8>.create();
+        var ok = true; // false once a write had no memory: then no bytes
         let x: u8 = if (this.elements.length > 0) 0x10 else 0;
-        let _ = out.push(0x80 | x);
-        let _ = out.push((if (this.marker) 0x80u8 else 0u8) | (this.payloadType & 0x7F));
-        put16(mut out, this.sequence);
-        put32(mut out, this.timestamp);
-        put32(mut out, this.ssrc);
+        ok = out.push(0x80 | x).isOk() && ok;
+        ok = out.push((if (this.marker) 0x80u8 else 0u8) | (this.payloadType & 0x7F)).isOk() && ok;
+        ok = put16(mut out, this.sequence) && ok;
+        ok = put32(mut out, this.timestamp) && ok;
+        ok = put32(mut out, this.ssrc) && ok;
         if (this.elements.length > 0) {
             let words = (this.elements.length + 3) / 4;
-            put16(mut out, 0xBEDE);
-            put16(mut out, truncate<u16>(words));
-            let _ = out.extend(this.elements.view());
-            while ((out.length - 16) < words * 4) {
-                let _ = out.push(0);
+            ok = put16(mut out, 0xBEDE) && ok;
+            ok = put16(mut out, truncate<u16>(words)) && ok;
+            ok = out.extend(this.elements.view()).isOk() && ok;
+            while (ok && (out.length - 16) < words * 4) {
+                ok = out.push(0).isOk() && ok;
             }
             this.elements.clear();
         }
-        let _ = out.extend(payload);
+        ok = out.extend(payload).isOk() && ok;
         this.sequence = truncate<u16>(this.sequence as u32 + 1);
-        return out;
+        return if (ok) out else Vector<u8>.create();
     }
 }
 
@@ -159,7 +163,8 @@ public struct RtcpPart {
     public length: usize;
 }
 
-/// The packets of an RTCP compound packet, in order; empty when the first is malformed (a later malformed one ends it).
+/// The packets of an RTCP compound packet, in order; empty when the first is malformed (a later malformed one ends it),
+/// or without memory.
 public fn rtcpParts(bytes: Slice<u8>) -> Vector<RtcpPart> {
     var parts = Vector<RtcpPart>.create();
     var at: usize = 0;
@@ -168,7 +173,9 @@ public fn rtcpParts(bytes: Slice<u8>) -> Vector<RtcpPart> {
         if (at + length > bytes.length) {
             break;
         }
-        let _ = parts.push(RtcpPart { packetType: bytes[at + 1], count: bytes[at] & 0x1F, start: at, length: length });
+        if (parts.push(RtcpPart { packetType: bytes[at + 1], count: bytes[at] & 0x1F, start: at, length: length }) is Err(_)) {
+            return Vector<RtcpPart>.create();
+        }
         at += length;
     }
     return parts;
@@ -197,63 +204,70 @@ public struct SenderInfo {
 /// A sender report: the sender's information and `blocks`.
 public fn senderReport(info: SenderInfo, blocks: Slice<ReportBlock>) -> Vector<u8> {
     var out = Vector<u8>.create();
-    let _ = out.push(0x80 | truncate<u8>(blocks.length & 0x1F));
-    let _ = out.push(SENDER_REPORT);
-    put16(mut out, truncate<u16>(6 + 6 * blocks.length));
-    put32(mut out, info.ssrc);
-    put32(mut out, truncate<u32>(info.ntp >> 32));
-    put32(mut out, truncate<u32>(info.ntp));
-    put32(mut out, info.rtpTimestamp);
-    put32(mut out, info.packets);
-    put32(mut out, info.octets);
+    var ok = true; // false once a write had no memory: then no bytes
+    ok = out.push(0x80 | truncate<u8>(blocks.length & 0x1F)).isOk() && ok;
+    ok = out.push(SENDER_REPORT).isOk() && ok;
+    ok = put16(mut out, truncate<u16>(6 + 6 * blocks.length)) && ok;
+    ok = put32(mut out, info.ssrc) && ok;
+    ok = put32(mut out, truncate<u32>(info.ntp >> 32)) && ok;
+    ok = put32(mut out, truncate<u32>(info.ntp)) && ok;
+    ok = put32(mut out, info.rtpTimestamp) && ok;
+    ok = put32(mut out, info.packets) && ok;
+    ok = put32(mut out, info.octets) && ok;
     for (b in blocks) {
-        putBlock(mut out, b);
+        ok = putBlock(mut out, b) && ok;
     }
-    return out;
+    return if (ok) out else Vector<u8>.create();
 }
 
 /// A receiver report from `ssrc` with `blocks`.
 public fn receiverReport(ssrc: u32, blocks: Slice<ReportBlock>) -> Vector<u8> {
     var out = Vector<u8>.create();
-    let _ = out.push(0x80 | truncate<u8>(blocks.length & 0x1F));
-    let _ = out.push(RECEIVER_REPORT);
-    put16(mut out, truncate<u16>(1 + 6 * blocks.length));
-    put32(mut out, ssrc);
+    var ok = true; // false once a write had no memory: then no bytes
+    ok = out.push(0x80 | truncate<u8>(blocks.length & 0x1F)).isOk() && ok;
+    ok = out.push(RECEIVER_REPORT).isOk() && ok;
+    ok = put16(mut out, truncate<u16>(1 + 6 * blocks.length)) && ok;
+    ok = put32(mut out, ssrc) && ok;
     for (b in blocks) {
-        putBlock(mut out, b);
+        ok = putBlock(mut out, b) && ok;
     }
-    return out;
+    return if (ok) out else Vector<u8>.create();
 }
 
 /// A source description with one CNAME chunk (RFC 3550 §6.5), which a compound packet should carry.
 public fn sourceDescription(ssrc: u32, cname: StringView) -> Vector<u8> {
     var out = Vector<u8>.create();
-    let _ = out.push(0x81);
-    let _ = out.push(SOURCE_DESCRIPTION);
-    put16(mut out, 0);
-    put32(mut out, ssrc);
-    let _ = out.push(1);
+    var ok = true; // false once a write had no memory: then no bytes
+    ok = out.push(0x81).isOk() && ok;
+    ok = out.push(SOURCE_DESCRIPTION).isOk() && ok;
+    ok = put16(mut out, 0) && ok;
+    ok = put32(mut out, ssrc) && ok;
+    ok = out.push(1).isOk() && ok;
     let n = if (cname.length > 255) 255usize else cname.length;
-    let _ = out.push(truncate<u8>(n));
-    let _ = out.extend(cname.bytes()[0..n]);
-    let _ = out.push(0);
-    while (out.length % 4 != 0) {
-        let _ = out.push(0);
+    ok = out.push(truncate<u8>(n)).isOk() && ok;
+    ok = out.extend(cname.bytes()[0..n]).isOk() && ok;
+    ok = out.push(0).isOk() && ok;
+    while (ok && out.length % 4 != 0) {
+        ok = out.push(0).isOk() && ok;
+    }
+    if (!ok) {
+        return Vector<u8>.create();
     }
     let words = out.length / 4 - 1;
     out[2] = truncate<u8>(words >> 8);
     out[3] = truncate<u8>(words);
-    return out;
+    return if (ok) out else Vector<u8>.create();
 }
 
 /// A goodbye from `ssrc`.
 public fn goodbye(ssrc: u32) -> Vector<u8> {
     var out = Vector<u8>.create();
-    let _ = out.push(0x81);
-    let _ = out.push(GOODBYE);
-    put16(mut out, 1);
-    put32(mut out, ssrc);
-    return out;
+    var ok = true; // false once a write had no memory: then no bytes
+    ok = out.push(0x81).isOk() && ok;
+    ok = out.push(GOODBYE).isOk() && ok;
+    ok = put16(mut out, 1) && ok;
+    ok = put32(mut out, ssrc) && ok;
+    return if (ok) out else Vector<u8>.create();
 }
 
 /// A sender report's information, from its part.
@@ -271,7 +285,7 @@ public fn readSenderInfo(bytes: Slice<u8>, part: RtcpPart) -> SenderInfo? {
     });
 }
 
-/// A sender or receiver report's blocks.
+/// A sender or receiver report's blocks; none without memory.
 public fn readBlocks(bytes: Slice<u8>, part: RtcpPart) -> Vector<ReportBlock> {
     var blocks = Vector<ReportBlock>.create();
     let first: usize = if (part.packetType == SENDER_REPORT) 28 else if (part.packetType == RECEIVER_REPORT) 8 else {
@@ -282,7 +296,7 @@ public fn readBlocks(bytes: Slice<u8>, part: RtcpPart) -> Vector<ReportBlock> {
         if (at + 24 > part.start + part.length) {
             break;
         }
-        let _ = blocks.push(ReportBlock {
+        let added = blocks.push(ReportBlock {
             ssrc: read32(bytes, at),
             fractionLost: bytes[at + 4],
             cumulativeLost: read32(bytes, at + 4) & 0xFFFFFF,
@@ -291,6 +305,9 @@ public fn readBlocks(bytes: Slice<u8>, part: RtcpPart) -> Vector<ReportBlock> {
             lastSenderReport: read32(bytes, at + 16),
             delaySinceLast: read32(bytes, at + 20),
         });
+        if (added is Err(_)) {
+            return Vector<ReportBlock>.create();
+        }
     }
     return blocks;
 }
@@ -397,13 +414,11 @@ public fn ntpOf(unixMillis: u64) -> u64 {
     return (seconds << 32) | fraction;
 }
 
-fn putBlock(out: borrow mut Vector<u8>, b: ReportBlock) {
-    put32(mut out, b.ssrc);
-    put32(mut out, ((b.fractionLost as u32) << 24) | (b.cumulativeLost & 0xFFFFFF));
-    put32(mut out, b.highestSequence);
-    put32(mut out, b.jitter);
-    put32(mut out, b.lastSenderReport);
-    put32(mut out, b.delaySinceLast);
+/// Appends a report block; false without memory.
+fn putBlock(out: borrow mut Vector<u8>, b: ReportBlock) -> bool {
+    return put32(mut out, b.ssrc) && put32(mut out, ((b.fractionLost as u32) << 24) | (b.cumulativeLost & 0xFFFFFF)) &&
+        put32(mut out, b.highestSequence) && put32(mut out, b.jitter) && put32(mut out, b.lastSenderReport) &&
+        put32(mut out, b.delaySinceLast);
 }
 
 fn read16(b: Slice<u8>, at: usize) -> u16 => ((b[at] as u16) << 8) | (b[at + 1] as u16);
@@ -411,12 +426,8 @@ fn read16(b: Slice<u8>, at: usize) -> u16 => ((b[at] as u16) << 8) | (b[at + 1] 
 fn read32(b: Slice<u8>, at: usize) -> u32 =>
     ((b[at] as u32) << 24) | ((b[at + 1] as u32) << 16) | ((b[at + 2] as u32) << 8) | (b[at + 3] as u32);
 
-fn put16(out: borrow mut Vector<u8>, v: u16) {
-    let _ = out.push(truncate<u8>(v >> 8));
-    let _ = out.push(truncate<u8>(v));
-}
+/// Appends `v`, big-endian; false without memory.
+fn put16(out: borrow mut Vector<u8>, v: u16) -> bool => out.push(truncate<u8>(v >> 8)).isOk() && out.push(truncate<u8>(v)).isOk();
 
-fn put32(out: borrow mut Vector<u8>, v: u32) {
-    put16(mut out, truncate<u16>(v >> 16));
-    put16(mut out, truncate<u16>(v));
-}
+/// Appends `v`, big-endian; false without memory.
+fn put32(out: borrow mut Vector<u8>, v: u32) -> bool => put16(mut out, truncate<u16>(v >> 16)) && put16(mut out, truncate<u16>(v));

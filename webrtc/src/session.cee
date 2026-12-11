@@ -28,6 +28,8 @@ public enum PeerError {
     Dtls(DtlsError),
     /// The other side's description has no audio this session can take, no ICE credentials or no fingerprint.
     Description,
+    /// There was no memory to write this side's description.
+    OutOfMemory,
 }
 
 /// The audio codec the MAUI app and browsers use: Opus at 48 kHz, payload type 111.
@@ -202,9 +204,9 @@ public struct PeerSession {
     }
 
     /// The offer: an audio section, Opus, and a video section, H.264 and its RTX, when the session has video;
-    /// `setup:actpass`.
-    public fn offer(borrow this) -> String =>
-        this.description("actpass", "0", "UDP/TLS/RTP/SAVPF", "1", "UDP/TLS/RTP/SAVPF").format();
+    /// `setup:actpass`. Null without memory.
+    public fn offer(borrow this) -> String? =>
+        this.description("actpass", "0", "UDP/TLS/RTP/SAVPF", "1", "UDP/TLS/RTP/SAVPF")?.format();
 
     /// Takes the other side's offer and gives the answer (`setup:active`: this side is the DTLS client, as RFC 8842
     /// recommends an answerer be). An offered video section is taken when this session has video and the offer has
@@ -215,10 +217,11 @@ public struct PeerSession {
         this.agreeVideo();
         this.dtlsClient = true;
         this.startDtls()?;
-        return Ok(this.description(
+        let d = this.description(
             "active", this.remoteMid.view(), this.remoteProtocol.view(),
             this.remoteVideoMid.view(), this.remoteVideoProtocol.view(),
-        ).format());
+        ) ?? { return Err(PeerError.OutOfMemory); };
+        return d.format().okOr(PeerError.OutOfMemory);
     }
 
     /// Takes the other side's answer to this side's offer.
@@ -803,51 +806,67 @@ public struct PeerSession {
         this.state = PeerState.Connected;
     }
 
+    /// This side's description; null without memory.
     fn description(
         borrow this, setup: StringView, mid: StringView, protocol: StringView, videoMid: StringView,
         videoProtocol: StringView,
-    ) -> SessionDescription {
+    ) -> SessionDescription? {
         var d = SessionDescription.create(this.sessionId);
-        let _ = d.bundle.push(textOf(mid));
-        var m = this.section("audio", setup, mid, protocol);
-        let _ = m.addCodec(OPUS, "opus", 48000, 2, "minptime=10;useinbandfec=1");
-        let _ = m.ssrcs.push(this.ssrc);
-        let _ = d.media.push(m);
+        if (d.bundle.push(textOf(mid)?) is Err(_)) {
+            return null;
+        }
+        var m = this.section("audio", setup, mid, protocol)?;
+        if (!m.addCodec(OPUS, "opus", 48000, 2, "minptime=10;useinbandfec=1") || m.ssrcs.push(this.ssrc) is Err(_) ||
+            d.media.push(m) is Err(_)) {
+            return null;
+        }
         let answering = setup != "actpass";
         if (this.video) {
-            let _ = d.bundle.push(textOf(videoMid));
-            var v = this.section("video", setup, videoMid, videoProtocol);
-            if (v.addCodec(this.h264Pt, "H264", 90000, 1, "packetization-mode=1;profile-level-id=42e01f")) {
-                let h = v.codecs.length - 1;
-                for (f in ["nack", "nack pli", "ccm fir", "goog-remb"]) {
-                    let _ = v.codecs[h].feedback.push(textOf(f));
+            if (d.bundle.push(textOf(videoMid)?) is Err(_)) {
+                return null;
+            }
+            var v = this.section("video", setup, videoMid, videoProtocol)?;
+            if (!v.addCodec(this.h264Pt, "H264", 90000, 1, "packetization-mode=1;profile-level-id=42e01f")) {
+                return null;
+            }
+            let h = v.codecs.length - 1;
+            for (f in ["nack", "nack pli", "ccm fir", "goog-remb"]) {
+                if (v.codecs[h].feedback.push(textOf(f)?) is Err(_)) {
+                    return null;
                 }
             }
             if (this.rtxPt != 0) {
                 var apt = String.create();
-                let _ = apt.append("apt=");
-                let _ = apt.appendNumber(this.h264Pt as i64);
-                let _ = v.addCodec(this.rtxPt, "rtx", 90000, 1, apt.view());
+                if (apt.append("apt=") is Err(_) || apt.appendNumber(this.h264Pt as i64) is Err(_) ||
+                    !v.addCodec(this.rtxPt, "rtx", 90000, 1, apt.view())) {
+                    return null;
+                }
             }
             if (this.absSendTimeId != 0) {
-                let _ = v.extensions.push(Extension { id: this.absSendTimeId, uri: textOf(absSendTimeUri()) });
+                let uri = textOf(absSendTimeUri())?;
+                if (v.extensions.push(Extension { id: this.absSendTimeId, uri: uri }) is Err(_)) {
+                    return null;
+                }
             }
-            let _ = v.ssrcs.push(this.videoSsrc);
-            if (this.rtxPt != 0) {
-                let _ = v.ssrcs.push(this.rtxSsrc);
+            if (v.ssrcs.push(this.videoSsrc) is Err(_) || (this.rtxPt != 0 && v.ssrcs.push(this.rtxSsrc) is Err(_)) ||
+                d.media.push(v) is Err(_)) {
+                return null;
             }
-            let _ = d.media.push(v);
         } else if (answering && this.remoteVideoOffered) {
             // The offered video, refused: the same mid, port 0 (RFC 8843 §7.3.3: out of the bundle).
-            var v = MediaSection.create("video", videoMid);
+            var v = MediaSection.create("video", videoMid)?;
             v.port = 0;
             v.protocol.clear();
-            let _ = v.protocol.append(if (videoProtocol.length > 0) videoProtocol else "UDP/TLS/RTP/SAVPF");
-            let _ = v.formats.push(this.remoteVideoFormat);
+            if (v.protocol.append(if (videoProtocol.length > 0) videoProtocol else "UDP/TLS/RTP/SAVPF") is Err(_) ||
+                v.formats.push(this.remoteVideoFormat) is Err(_)) {
+                return null;
+            }
             v.direction = Direction.Inactive;
-            let _ = d.media.push(v);
+            if (d.media.push(v) is Err(_)) {
+                return null;
+            }
         }
-        return d;
+        return Some(d);
     }
 
     /// A section with this side's ICE credentials, fingerprint, `setup` and CNAME.
@@ -857,25 +876,29 @@ public struct PeerSession {
         setup: StringView,
         mid: StringView,
         protocol: StringView,
-    ) -> MediaSection {
-        var m = MediaSection.create(kind, mid);
+    ) -> MediaSection? {
+        var m = MediaSection.create(kind, mid)?;
         m.protocol.clear();
-        let _ = m.protocol.append(if (protocol.length > 0) protocol else "UDP/TLS/RTP/SAVPF");
-        let _ = m.ufrag.append(this.agent.localUfrag.view());
-        let _ = m.password.append(this.agent.localPassword.view());
         let fingerprint = this.certificate.fingerprint();
-        let _ = m.fingerprint.append(fingerprint.view());
-        let _ = m.setup.append(setup);
-        let _ = m.cname.append(this.cname.view());
-        return m;
+        if (m.protocol.append(if (protocol.length > 0) protocol else "UDP/TLS/RTP/SAVPF") is Err(_) ||
+            m.ufrag.append(this.agent.localUfrag.view()) is Err(_) ||
+            m.password.append(this.agent.localPassword.view()) is Err(_) ||
+            m.fingerprint.append(fingerprint.view()) is Err(_) || m.setup.append(setup) is Err(_) ||
+            m.cname.append(this.cname.view()) is Err(_)) {
+            return null;
+        }
+        return Some(m);
     }
 }
 
 fn word(b: Slice<u8>, at: usize) -> u32 =>
     ((b[at] as u32) << 24) | ((b[at + 1] as u32) << 16) | ((b[at + 2] as u32) << 8) | (b[at + 3] as u32);
 
-fn textOf(s: StringView) -> String {
+/// A copy of `s`; null without memory.
+fn textOf(s: StringView) -> String? {
     var t = String.create();
-    let _ = t.append(s);
-    return t;
+    if (t.append(s) is Err(_)) {
+        return null;
+    }
+    return Some(t);
 }

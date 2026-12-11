@@ -65,7 +65,8 @@ fn reportsAreBuiltAndWalked() -> Result<void, TestFailure> {
     Check.isTrue(blocks.length == 1 && blocks[0].fractionLost == 25 && blocks[0].cumulativeLost == 3, "block")?;
     let rr = receiverReport(5, [block][..]);
     let rp = rtcpParts(rr.view());
-    return Check.isTrue(readBlocks(rr.view(), rp[0])[0].highestSequence == 70000, "receiver report block");
+    let back = if (rp.length == 1) readBlocks(rr.view(), rp[0]) else Vector<ReportBlock>.create();
+    return Check.isTrue(back.length == 1 && back[0].highestSequence == 70000, "receiver report block");
 }
 
 @test

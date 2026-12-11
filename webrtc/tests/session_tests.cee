@@ -27,7 +27,7 @@ fn twoSessionsCarryAudio() -> Result<void, TestFailure> {
     let bAt = StunAddress.v4(10, 0, 0, 2, 6000);
     a.agent.addHost(0, aAt);
     b.agent.addHost(0, bAt);
-    let offer = a.offer();
+    let offer = a.offer()!;
     Check.isTrue(
         offer.view().contains("a=setup:actpass") && offer.view().contains("a=rtpmap:111 opus/48000/2"),
         "the offer",
@@ -146,7 +146,7 @@ fn twoSessionsCarryVideoWithRetransmissions() -> Result<void, TestFailure> {
     let bAt = StunAddress.v4(10, 0, 0, 2, 6000);
     a.agent.addHost(0, aAt);
     b.agent.addHost(0, bAt);
-    let offer = a.offer();
+    let offer = a.offer()!;
     Check.isTrue(
         offer.view().contains("a=group:BUNDLE 0 1") && offer.view().contains("m=video 9 UDP/TLS/RTP/SAVPF 96 97"),
         "video offered",
@@ -202,7 +202,7 @@ fn twoSessionsCarryVideoWithRetransmissions() -> Result<void, TestFailure> {
 fn anAudioSessionRefusesVideo() -> Result<void, TestFailure> {
     var a = PeerSession.createWith(true, true, 0)!;
     var b = PeerSession.create(false, 0)!;
-    let answer = b.answer(a.offer().view())!;
+    let answer = b.answer(a.offer()!.view())!;
     Check.isTrue(
         answer.view().contains("m=video 0 UDP/TLS/RTP/SAVPF 96") && answer.view().contains("a=group:BUNDLE 0\r\n"),
         "refused, out of the bundle",
@@ -220,7 +220,7 @@ fn anEarlyClientHelloIsKept() -> Result<void, TestFailure> {
     let bAt = StunAddress.v4(10, 0, 0, 2, 6000);
     a.agent.addHost(0, aAt);
     b.agent.addHost(0, bAt);
-    let answer = b.answer(a.offer().view())!;
+    let answer = b.answer(a.offer()!.view())!;
     loop {
         match (a.takeCandidate()) {
             Some(c) => {
