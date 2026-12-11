@@ -147,13 +147,16 @@ public struct IceAgent {
     public fn addHost(borrow mut this, socket: usize, address: StunAddress) {
         let preference = 65535 - truncate<u32>(this.locals.length);
         let priority = candidatePriority(CandidateKind.Host, preference, 1);
-        let _ = this.locals.push(Local {
+        let added = this.locals.push(Local {
             address: address,
             socket: socket,
             kind: CandidateKind.Host,
             priority: priority,
             relay: null,
         });
+        if (added is Err(_)) {
+            return;
+        }
         if (!this.relayOnly) {
             this.announce(CandidateKind.Host, address, priority, null);
         }
@@ -187,7 +190,9 @@ public struct IceAgent {
                 return;
             }
         }
-        let _ = this.remotes.push(Remote { address: candidate.address, priority: candidate.priority });
+        if (this.remotes.push(Remote { address: candidate.address, priority: candidate.priority }) is Err(_)) {
+            return;
+        }
         let index = this.remotes.length - 1;
         for (t in 0usize..this.turns.length) {
             this.turns[t].permit(candidate.address, this.lastCheck);
@@ -536,7 +541,9 @@ public struct IceAgent {
             }
         }
         if (remote == null) {
-            let _ = this.remotes.push(Remote { address: from, priority: message.getU32(PRIORITY) ?? 0 });
+            if (this.remotes.push(Remote { address: from, priority: message.getU32(PRIORITY) ?? 0 }) is Err(_)) {
+                return;
+            }
             remote = Some(this.remotes.length - 1);
             for (t in 0usize..this.turns.length) {
                 this.turns[t].permit(from, now);
@@ -656,7 +663,7 @@ public struct IceAgent {
                 return Some(p);
             }
         }
-        let _ = this.pairs.push(Pair {
+        let added = this.pairs.push(Pair {
             local: l,
             remote: r,
             state: PairState.Waiting,
@@ -665,6 +672,9 @@ public struct IceAgent {
             tries: 0,
             nominated: false,
         });
+        if (added is Err(_)) {
+            return null;
+        }
         return Some(this.pairs.length - 1);
     }
 

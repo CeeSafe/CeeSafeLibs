@@ -810,23 +810,24 @@ public struct PeerSession {
         var d = SessionDescription.create(this.sessionId);
         let _ = d.bundle.push(textOf(mid));
         var m = this.section("audio", setup, mid, protocol);
-        m.addCodec(OPUS, "opus", 48000, 2, "minptime=10;useinbandfec=1");
+        let _ = m.addCodec(OPUS, "opus", 48000, 2, "minptime=10;useinbandfec=1");
         let _ = m.ssrcs.push(this.ssrc);
         let _ = d.media.push(m);
         let answering = setup != "actpass";
         if (this.video) {
             let _ = d.bundle.push(textOf(videoMid));
             var v = this.section("video", setup, videoMid, videoProtocol);
-            v.addCodec(this.h264Pt, "H264", 90000, 1, "packetization-mode=1;profile-level-id=42e01f");
-            let h = v.codecs.length - 1;
-            for (f in ["nack", "nack pli", "ccm fir", "goog-remb"]) {
-                let _ = v.codecs[h].feedback.push(textOf(f));
+            if (v.addCodec(this.h264Pt, "H264", 90000, 1, "packetization-mode=1;profile-level-id=42e01f")) {
+                let h = v.codecs.length - 1;
+                for (f in ["nack", "nack pli", "ccm fir", "goog-remb"]) {
+                    let _ = v.codecs[h].feedback.push(textOf(f));
+                }
             }
             if (this.rtxPt != 0) {
                 var apt = String.create();
                 let _ = apt.append("apt=");
                 let _ = apt.appendNumber(this.h264Pt as i64);
-                v.addCodec(this.rtxPt, "rtx", 90000, 1, apt.view());
+                let _ = v.addCodec(this.rtxPt, "rtx", 90000, 1, apt.view());
             }
             if (this.absSendTimeId != 0) {
                 let _ = v.extensions.push(Extension { id: this.absSendTimeId, uri: textOf(absSendTimeUri()) });

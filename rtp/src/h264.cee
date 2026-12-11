@@ -164,12 +164,15 @@ public struct H264Assembler {
                     slot = k;
                 }
             }
-            let _ = this.pending.insert(slot, Pending {
+            let added = this.pending.insert(slot, Pending {
                 timestamp: timestamp,
                 fragments: Vector<Fragment>.create(),
                 marker: false,
                 since: now,
             });
+            if (added is Err(_)) {
+                return; // without memory the packet is dropped, as if lost
+            }
             at = Some(slot);
             if (this.pending.length > 32) {
                 let _ = this.pending.remove(0);
@@ -195,8 +198,11 @@ public struct H264Assembler {
                 place = j;
             }
         }
+        // Without memory the packet is dropped, as if lost (a NACK may bring it again).
         var copy = Vector<u8>.create();
-        let _ = copy.extend(payload);
+        if (copy.extend(payload) is Err(_)) {
+            return;
+        }
         let _ = this.pending[k].fragments.insert(place, Fragment { sequence: sequence, payload: copy });
     }
 
@@ -330,6 +336,7 @@ fn assemble(p: borrow Pending) -> H264Frame {
     var data = Vector<u8>.create();
     var keyframe = false;
     var broken = false;
+    var short = false; // a write that had no memory: the frame is left empty, as a malformed one
     var inFragment = false;
     for (f in p.fragments.view()) {
         let b = f.payload.view();
@@ -346,15 +353,15 @@ fn assemble(p: borrow Pending) -> H264Frame {
                     broken = true;
                     break;
                 }
-                startCode(mut data);
-                let _ = data.push((b[0] & 0xE0) | (b[1] & 0x1F));
+                short = !startCode(mut data) || short;
+                short = data.push((b[0] & 0xE0) | (b[1] & 0x1F)).isErr() || short;
                 inFragment = true;
                 keyframe = keyframe || (b[1] & 0x1F) == NAL_IDR;
             } else if (!inFragment) {
                 broken = true;
                 break;
             }
-            let _ = data.extend(b[2..]);
+            short = data.extend(b[2..]).isErr() || short;
             if (end) {
                 inFragment = false;
             }
@@ -366,8 +373,8 @@ fn assemble(p: borrow Pending) -> H264Frame {
                     broken = true;
                     break;
                 }
-                startCode(mut data);
-                let _ = data.extend(b[at + 2..at + 2 + n]);
+                short = !startCode(mut data) || short;
+                short = data.extend(b[at + 2..at + 2 + n]).isErr() || short;
                 keyframe = keyframe || (b[at + 2] & 0x1F) == NAL_IDR;
                 at += 2 + n;
             }
@@ -376,21 +383,20 @@ fn assemble(p: borrow Pending) -> H264Frame {
                 broken = true;
                 break;
             }
-            startCode(mut data);
-            let _ = data.extend(b);
+            short = !startCode(mut data) || short;
+            short = data.extend(b).isErr() || short;
             keyframe = keyframe || kind == NAL_IDR;
         } else {
             broken = true;
             break;
         }
     }
-    if (broken || inFragment) {
+    if (broken || inFragment || short) {
         data.clear();
         keyframe = false;
     }
     return H264Frame { timestamp: p.timestamp, data: data, keyframe: keyframe };
 }
 
-fn startCode(data: borrow mut Vector<u8>) {
-    let _ = data.extend([0u8, 0, 0, 1][..]);
-}
+/// Appends Annex B's start code; false without memory.
+fn startCode(data: borrow mut Vector<u8>) -> bool => data.extend([0u8, 0, 0, 1][..]).isOk();

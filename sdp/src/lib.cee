@@ -79,9 +79,12 @@ public struct MediaSection {
     };
 
     /// Adds a codec (and its payload type to the `m=` line's formats).
-    public fn addCodec(borrow mut this, payloadType: u8, name: StringView, clockRate: u32, channels: u32, parameters: StringView) {
-        let _ = this.formats.push(payloadType);
-        let _ = this.codecs.push(Codec {
+    /// Adds a codec to the section: false, and the section unchanged, without memory.
+    public fn addCodec(borrow mut this, payloadType: u8, name: StringView, clockRate: u32, channels: u32, parameters: StringView) -> bool {
+        if (this.formats.push(payloadType) is Err(_)) {
+            return false;
+        }
+        let added = this.codecs.push(Codec {
             payloadType: payloadType,
             name: textOf(name),
             clockRate: clockRate,
@@ -89,6 +92,11 @@ public struct MediaSection {
             parameters: textOf(parameters),
             feedback: Vector<String>.create(),
         });
+        if (added is Err(_)) {
+            let _ = this.formats.pop();
+            return false;
+        }
+        return true;
     }
 
     /// The codec named `name` (any case), if the section has it.
@@ -178,7 +186,9 @@ public struct SessionDescription {
                     return null;
                 }
                 section.rtcpMux = false;
-                let _ = description.media.push(section);
+                if (description.media.push(section) is Err(_)) {
+                    return null;
+                }
                 inMedia = true;
             } else if (kind == "a") {
                 if (inMedia) {

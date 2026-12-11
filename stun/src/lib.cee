@@ -201,6 +201,7 @@ public struct StunMessage {
     /// last when asked. Attributes of those two kinds already in the message are left out.
     public fn encode(borrow this, key: Slice<u8>, fingerprint: bool) -> Vector<u8> {
         var out = Vector<u8>.create();
+        var ok = true; // false once a write had no memory: then nothing is sent
         let c: u16 = match (this.messageClass) {
             StunClass.Request => 0,
             StunClass.Indication => 1,
@@ -209,43 +210,46 @@ public struct StunMessage {
         };
         let m = this.method;
         let kind = (m & 0x000F) | ((m & 0x0070) << 1) | ((m & 0x0F80) << 2) | ((c & 1) << 4) | ((c & 2) << 7);
-        put16(mut out, kind);
-        put16(mut out, 0);
-        put32(mut out, MAGIC);
+        ok = put16(mut out, kind) && ok;
+        ok = put16(mut out, 0) && ok;
+        ok = put32(mut out, MAGIC) && ok;
         for (b in this.transaction) {
-            let _ = out.push(b);
+            ok = out.push(b).isOk() && ok;
         }
         for (a in this.attributes.view()) {
             if (a.kind == MESSAGE_INTEGRITY || a.kind == FINGERPRINT) {
                 continue;
             }
-            put16(mut out, a.kind);
-            put16(mut out, truncate<u16>(a.value.length));
+            ok = put16(mut out, a.kind) && ok;
+            ok = put16(mut out, truncate<u16>(a.value.length)) && ok;
             for (b in a.value.view()) {
-                let _ = out.push(b);
+                ok = out.push(b).isOk() && ok;
             }
-            while (out.length % 4 != 0) {
-                let _ = out.push(0);
+            while (ok && out.length % 4 != 0) {
+                ok = out.push(0).isOk() && ok;
             }
+        }
+        if (!ok) {
+            return Vector<u8>.create();
         }
         if (key.length > 0) {
             setLength(mut out, out.length - 20 + 24);
             let mac = hmacSha1(key, out.view());
-            put16(mut out, MESSAGE_INTEGRITY);
-            put16(mut out, 20);
+            ok = put16(mut out, MESSAGE_INTEGRITY) && ok;
+            ok = put16(mut out, 20) && ok;
             for (b in mac) {
-                let _ = out.push(b);
+                ok = out.push(b).isOk() && ok;
             }
         }
         if (fingerprint) {
             setLength(mut out, out.length - 20 + 8);
             let crc = Crc32.of(out.view()) ^ 0x5354554E;
-            put16(mut out, FINGERPRINT);
-            put16(mut out, 4);
-            put32(mut out, crc);
+            ok = put16(mut out, FINGERPRINT) && ok;
+            ok = put16(mut out, 4) && ok;
+            ok = put32(mut out, crc) && ok;
         }
         setLength(mut out, out.length - 20);
-        return out;
+        return if (ok) out else Vector<u8>.create();
     }
 
     /// A message read from `bytes`; null when they are not one.
@@ -369,15 +373,16 @@ public fn hmacSha1(key: Slice<u8>, data: Slice<u8>) -> [u8; 20] {
 /// TURN's ChannelData message (RFC 8656 §12.4): the channel, the length, the data, padded to four bytes.
 public fn channelData(channel: u16, data: Slice<u8>) -> Vector<u8> {
     var out = Vector<u8>.create();
-    put16(mut out, channel);
-    put16(mut out, truncate<u16>(data.length));
+    var ok = true; // false once a write had no memory: then nothing is sent
+    ok = put16(mut out, channel) && ok;
+    ok = put16(mut out, truncate<u16>(data.length)) && ok;
     for (b in data) {
-        let _ = out.push(b);
+        ok = out.push(b).isOk() && ok;
     }
-    while (out.length % 4 != 0) {
-        let _ = out.push(0);
+    while (ok && out.length % 4 != 0) {
+        ok = out.push(0).isOk() && ok;
     }
-    return out;
+    return if (ok) out else Vector<u8>.create();
 }
 
 /// A ChannelData message's channel and where its data is in `bytes`; null when it is not one (channels are 0x4000 to
@@ -425,15 +430,11 @@ fn read16(b: Slice<u8>, at: usize) -> u16 => ((b[at] as u16) << 8) | (b[at + 1] 
 fn read32(b: Slice<u8>, at: usize) -> u32 =>
     ((b[at] as u32) << 24) | ((b[at + 1] as u32) << 16) | ((b[at + 2] as u32) << 8) | (b[at + 3] as u32);
 
-fn put16(out: borrow mut Vector<u8>, v: u16) {
-    let _ = out.push(truncate<u8>(v >> 8));
-    let _ = out.push(truncate<u8>(v));
-}
+/// Appends `v`, big-endian; false without memory.
+fn put16(out: borrow mut Vector<u8>, v: u16) -> bool => out.push(truncate<u8>(v >> 8)).isOk() && out.push(truncate<u8>(v)).isOk();
 
-fn put32(out: borrow mut Vector<u8>, v: u32) {
-    put16(mut out, truncate<u16>(v >> 16));
-    put16(mut out, truncate<u16>(v));
-}
+/// Appends `v`, big-endian; false without memory.
+fn put32(out: borrow mut Vector<u8>, v: u32) -> bool => put16(mut out, truncate<u16>(v >> 16)) && put16(mut out, truncate<u16>(v));
 
 fn setLength(out: borrow mut Vector<u8>, n: usize) {
     out[2] = truncate<u8>(n >> 8);
