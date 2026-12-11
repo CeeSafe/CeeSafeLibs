@@ -1,16 +1,21 @@
 # Written by ceesafec fetch (spec/tooling.md §4.3). Commit it with ceesafe.toml.
 
 [[package]]
-name = "dtls"
-source = "path+../dtls"
+name = "ceetls"
+source = "git+https://github.com/CeeSafe/ceetls.git"
+commit = "85555a201ae6481c47c6a68cf246b1cb61aa05b0"
+hash = "sha256:8ac944d633c4d5825ff4efd805fada9ddfd80ce38718bcd57c8106d69a008c06"
+
+[[package]]
+name = "ceetls_dtls"
+source = "git+https://github.com/CeeSafe/ceetls.git"
+commit = "85555a201ae6481c47c6a68cf246b1cb61aa05b0"
+dir = "dtls"
+hash = "sha256:d7eec2b5572d6090476fde14d1e1808da7b92237c611b782d497ae2742481277"
 
 [[package]]
 name = "ice"
 source = "path+../ice"
-
-[[package]]
-name = "pkey"
-source = "path+../pkey"
 
 [[package]]
 name = "rtp"
@@ -27,7 +32,3 @@ source = "path+../srtp"
 [[package]]
 name = "stun"
 source = "path+../stun"
-
-[[package]]
-name = "tls"
-source = "path+../tls"

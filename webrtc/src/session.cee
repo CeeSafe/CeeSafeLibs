@@ -7,7 +7,7 @@
 
 import stun;
 import ice;
-import dtls;
+import ceetls_dtls;
 import srtp;
 import sdp;
 import rtp;
