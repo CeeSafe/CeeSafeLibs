@@ -1,19 +1,7 @@
 // SRTP and SRTCP (RFC 3711) with the AES_CM_128_HMAC_SHA1_80 profile, the one WebRTC's DTLS-SRTP agrees
-// (RFC 5764): session keys derived from the master key and salt, AES-128 in counter mode (OpenSSL's), HMAC-SHA1
+// (RFC 5764): session keys derived from the master key and salt, AES-128 in counter mode (lib/std's
+// `Aes128.counterMode`, CeeSafe ADR 0341: the processor's AES instructions where it has them), HMAC-SHA1
 // tags of 80 bits, the rollover counter kept and estimated per SSRC, and a replay window of 64 packets.
-
-extern "C" {
-    @effects(alloc)
-    fn EVP_CIPHER_CTX_new() -> *mut void;
-    @effects()
-    fn EVP_CIPHER_CTX_free(ctx: *mut void);
-    @effects()
-    fn EVP_aes_128_ctr() -> *void;
-    @effects(alloc)
-    fn EVP_EncryptInit_ex(ctx: *mut void, cipher: *void, engine: *mut void, key: *u8, iv: *u8) -> i32;
-    @effects()
-    fn EVP_EncryptUpdate(ctx: *mut void, out: *mut u8, outLength: *mut i32, input: *u8, inputLength: i32) -> i32;
-}
 
 const TAG: usize = 10;
 const WINDOW: u64 = 64;
@@ -66,8 +54,8 @@ struct Stream {
 /// receives.
 @noncopy
 public struct SrtpContext {
-    private rtpCipher: usize;
-    private rtcpCipher: usize;
+    private rtpCipher: Aes128;
+    private rtcpCipher: Aes128;
     private rtpSalt: [u8; 14];
     private rtcpSalt: [u8; 14];
     private rtpMac: Mac;
@@ -78,16 +66,7 @@ public struct SrtpContext {
     private rtcpHighest: u32;
     private rtcpAny: bool;
 
-    /// Safety: both cipher contexts are owned by this value.
-    drop {
-        unsafe {
-            EVP_CIPHER_CTX_free(this.rtpCipher as *mut void);
-            EVP_CIPHER_CTX_free(this.rtcpCipher as *mut void);
-        }
-    }
-
     /// A context from a 16-byte master key and a 14-byte master salt; null for other lengths, or without memory.
-    /// Safety: the contexts are checked, and freed if the second cannot be made.
     public fn create(masterKey: Slice<u8>, masterSalt: Slice<u8>) -> SrtpContext? {
         if (masterKey.length != 16 || masterSalt.length != 14) {
             return null;
@@ -106,15 +85,8 @@ public struct SrtpContext {
         let rtcpKey = derive(key, salt, 3);
         let rtcpAuth = derive(key, salt, 4);
         let rtcpSalt = derive(key, salt, 5);
-        let rtp = unsafe { cipherOf(rtpKey[0..16]) };
-        if (rtp == 0) {
-            return null;
-        }
-        let rtcp = unsafe { cipherOf(rtcpKey[0..16]) };
-        if (rtcp == 0) {
-            unsafe { EVP_CIPHER_CTX_free(rtp as *mut void); }
-            return null;
-        }
+        let rtp = Aes128.create(rtpKey[0..16])?;
+        let rtcp = Aes128.create(rtcpKey[0..16])?;
         var a = [0u8; 14];
         var b = [0u8; 14];
         for (k in 0usize..14) {
@@ -141,7 +113,7 @@ public struct SrtpContext {
         let header = headerLength(packet.view()) ?? { return false; };
         let seq = read16(packet.view(), 2);
         let ssrc = read32(packet.view(), 8);
-        let s = this.streamOf(ssrc, seq);
+        let s = this.streamOf(ssrc, seq) ?? { return false; };
         // Sending: the counter rolls over when the sequence number wraps.
         if (this.streams[s].sentAny && seq < this.streams[s].highest && this.streams[s].highest - seq > 0x8000) {
             this.streams[s].roc = this.streams[s].roc + 1;
@@ -152,7 +124,7 @@ public struct SrtpContext {
         this.streams[s].sentAny = true;
         let roc = this.streams[s].roc;
         let iv = ivOf(this.rtpSalt, ssrc, ((roc as u64) << 16) | (seq as u64));
-        cryptFrom(this.rtpCipher, iv, mut packet, header);
+        cryptFrom(borrow this.rtpCipher, iv, mut packet, header);
         let rocBytes = be32(roc);
         let tag = tagOf(borrow this.rtpMac, packet.view(), rocBytes[..]);
         return packet.extend(tag[0..TAG]).isOk();
@@ -168,7 +140,7 @@ public struct SrtpContext {
         let header = headerLength(packet.view()[0..length]) ?? { return false; };
         let seq = read16(packet.view(), 2);
         let ssrc = read32(packet.view(), 8);
-        let s = this.streamOf(ssrc, seq);
+        let s = this.streamOf(ssrc, seq) ?? { return false; };
         let stream = this.streams[s];
         // The rollover counter this packet was sent with (RFC 3711 Appendix A).
         var v = stream.roc;
@@ -196,7 +168,7 @@ public struct SrtpContext {
         }
         packet.truncate(length);
         let iv = ivOf(this.rtpSalt, ssrc, index);
-        cryptFrom(this.rtpCipher, iv, mut packet, header);
+        cryptFrom(borrow this.rtpCipher, iv, mut packet, header);
         // The window and the highest index move only for a packet that passed.
         if (!stream.sentAny || index > highestIndex) {
             let ahead = if (stream.sentAny) index - highestIndex else 0;
@@ -219,7 +191,7 @@ public struct SrtpContext {
         let index = this.rtcpIndex;
         let ssrc = read32(packet.view(), 4);
         let iv = ivOf(this.rtcpSalt, ssrc, index as u64);
-        cryptFrom(this.rtcpCipher, iv, mut packet, 8);
+        cryptFrom(borrow this.rtcpCipher, iv, mut packet, 8);
         let e = be32(0x80000000 | index);
         if (packet.extend(e[..]) is Err(_)) {
             return false;
@@ -256,19 +228,22 @@ public struct SrtpContext {
         if (word & 0x80000000 != 0) {
             let ssrc = read32(packet.view(), 4);
             let iv = ivOf(this.rtcpSalt, ssrc, index as u64);
-            cryptFrom(this.rtcpCipher, iv, mut packet, 8);
+            cryptFrom(borrow this.rtcpCipher, iv, mut packet, 8);
         }
         return true;
     }
 
-    fn streamOf(borrow mut this, ssrc: u32, seq: u16) -> usize {
+    /// The index of `ssrc`'s stream, added when it is new; null when there is no memory to add it.
+    fn streamOf(borrow mut this, ssrc: u32, seq: u16) -> usize? {
         for (k in 0usize..this.streams.length) {
             if (this.streams[k].ssrc == ssrc) {
-                return k;
+                return Some(k);
             }
         }
-        let _ = this.streams.push(Stream { ssrc: ssrc, roc: 0, highest: seq, window: 0, sentAny: false });
-        return this.streams.length - 1;
+        if (this.streams.push(Stream { ssrc: ssrc, roc: 0, highest: seq, window: 0, sentAny: false }) is Err(_)) {
+            return null;
+        }
+        return Some(this.streams.length - 1);
     }
 }
 
@@ -292,7 +267,6 @@ public fn headerLength(packet: Slice<u8>) -> usize? {
 
 /// A session key, salt or authentication key (RFC 3711 §4.3.1, key derivation rate 0): AES-CM under the master key
 /// with the master salt and `label`.
-/// Safety: the context made here is freed here; `cryptFrom` stays within the vector.
 fn derive(key: [u8; 16], salt: [u8; 14], label: u8) -> [u8; 32] {
     var iv = [0u8; 16];
     for (k in 0usize..14) {
@@ -304,10 +278,9 @@ fn derive(key: [u8; 16], salt: [u8; 14], label: u8) -> [u8; 32] {
     if (stream.resize(32, 0) is Err(_)) {
         return out;
     }
-    let cipher = unsafe { cipherOf(key[..]) };
-    if (cipher != 0) {
-        cryptFrom(cipher, iv, mut stream, 0);
-        unsafe { EVP_CIPHER_CTX_free(cipher as *mut void); }
+    match (Aes128.create(key[..])) {
+        Some(cipher) => { cryptFrom(borrow cipher, iv, mut stream, 0); }
+        null => {}
     }
     for (k in 0usize..32) {
         out[k] = stream[k];
@@ -331,35 +304,12 @@ fn ivOf(salt: [u8; 14], ssrc: u32, index: u64) -> [u8; 16] {
     return iv;
 }
 
-/// An AES-128-CTR context under `key`; 0 without memory.
-/// Safety: `key` holds 16 bytes; the context is the caller's to free.
-unsafe fn cipherOf(key: Slice<u8>) -> usize {
-    let ctx = EVP_CIPHER_CTX_new();
-    if (ctx.isNull()) {
-        return 0;
-    }
-    if (EVP_EncryptInit_ex(ctx, EVP_aes_128_ctr(), 0 as *mut void, key.ptr, 0 as *u8) != 1) {
-        EVP_CIPHER_CTX_free(ctx);
-        return 0;
-    }
-    return ctx as usize;
-}
-
 /// XORs `data[from..]` with the key stream from `iv` (encrypting and decrypting alike).
-/// Safety: `cipher` is a live AES-128-CTR context (every caller passes one this package made and still owns);
-/// OpenSSL writes exactly `data.length - from` bytes, over the same bytes it reads, inside the vector.
-fn cryptFrom(cipher: usize, iv: [u8; 16], data: borrow mut Vector<u8>, from: usize) {
+fn cryptFrom(cipher: borrow Aes128, iv: [u8; 16], data: borrow mut Vector<u8>, from: usize) {
     if (from >= data.length) {
         return;
     }
-    let n = data.length - from;
-    unsafe {
-        let start = data.viewMut().ptr.add(from);
-        let ctx = cipher as *mut void;
-        EVP_EncryptInit_ex(ctx, 0 as *void, 0 as *mut void, 0 as *u8, iv[..].ptr);
-        var written: i32 = 0;
-        EVP_EncryptUpdate(ctx, start, borrow mut written as *mut i32, start as *u8, truncate<i32>(n));
-    }
+    cipher.counterMode(iv, data.viewMut().splitAtMut(from).right);
 }
 
 fn be32(v: u32) -> [u8; 4] => [truncate<u8>(v >> 24), truncate<u8>(v >> 16), truncate<u8>(v >> 8), truncate<u8>(v)];
