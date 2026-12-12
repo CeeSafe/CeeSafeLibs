@@ -1,0 +1,36 @@
+
+@test
+fn arabicTakesCldrsSixPluralCategories() -> Result<void, TestFailure> {
+    let ar = Lang.Arabic;
+    Check.isTrue(ar.plural(0) == Plural.Zero, "0")?;
+    Check.isTrue(ar.plural(1) == Plural.One, "1")?;
+    Check.isTrue(ar.plural(2) == Plural.Two, "2")?;
+    Check.isTrue(ar.plural(3) == Plural.Few && ar.plural(10) == Plural.Few && ar.plural(103) == Plural.Few, "few")?;
+    Check.isTrue(ar.plural(11) == Plural.Many && ar.plural(99) == Plural.Many && ar.plural(1011) == Plural.Many, "many")?;
+    return Check.isTrue(ar.plural(100) == Plural.Other && ar.plural(102) == Plural.Other, "other");
+}
+
+@test
+fn englishHasOneAndOther() -> Result<void, TestFailure> {
+    Check.isTrue(Lang.English.plural(1) == Plural.One, "1")?;
+    return Check.isTrue(Lang.English.plural(0) == Plural.Other && Lang.English.plural(2) == Plural.Other, "other");
+}
+
+@test
+fn aLanguageIsFoundByItsCode() -> Result<void, TestFailure> {
+    Check.isTrue(Lang.fromCode("ar") == Lang.Arabic, "ar")?;
+    Check.isTrue(Lang.fromCode("xx") == null, "none")?;
+    return Check.isTrue(Lang.Arabic.rtl() && !Lang.English.rtl(), "direction");
+}
+
+@test
+fn parametersAreIsolatedInRightToLeftText() -> Result<void, TestFailure> {
+    var ar = String.create();
+    let _ = ar.append("الفاتورة ");
+    I18n.param(mut ar, Lang.Arabic, "1-C-20/26");
+    Check.isTrue(ar.view() == "الفاتورة \u{2068}1-C-20/26\u{2069}", "isolated")?;
+    var en = String.create();
+    let _ = en.append("Invoice ");
+    I18n.number(mut en, Lang.English, 42);
+    return Check.isTrue(en.view() == "Invoice 42", "plain");
+}

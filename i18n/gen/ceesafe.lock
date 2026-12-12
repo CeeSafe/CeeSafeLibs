@@ -1,0 +1,9 @@
+# Written by ceesafec fetch (spec/tooling.md §4.3). Commit it with ceesafe.toml.
+
+[[package]]
+name = "i18n"
+source = "path+.."
+
+[[package]]
+name = "json"
+source = "path+../../json"

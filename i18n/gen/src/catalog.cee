@@ -1,0 +1,623 @@
+// A program's catalogs: one JSON file per language (lang/en.json, lang/ar.json), each an object of areas (a screen,
+// or "common"), each area an object of texts:
+//
+//   { "users": {
+//       "_note": "a key starting with _ is a comment",
+//       "saved": "Saved",                                  a text
+//       "inUse": "The branch is used by {table}",          a text with a parameter
+//       "rows": { "one": "{n} row", "other": "{n} rows" }, a plural: CLDR's categories, "other" always
+//       "postal": ["Building", "Street"]                   a list
+//   } }
+//
+// English (en.json) is the base: every other catalog has exactly its areas and keys, each of the same kind, with the
+// same parameters and as many list items. A language with no catalog falls back to English.
+//
+// Each area becomes a struct <Area>Text, each text a function of the language: StringView for a plain text, String
+// for one with parameters or a plural, an array for a list. A parameter is put in isolated (FSI … PDI) in a right-to-
+// left language, so an invoice number keeps its order inside Arabic text. "{{" and "}}" are a brace.
+
+import i18n;
+import json.Json;
+import json.JsonValue;
+
+/// A catalog's bytes: `name` is what messages call it.
+public struct CatalogFile {
+    public lang: Lang;
+    public name: String;
+    public bytes: Vector<u8>;
+}
+
+enum Shape {
+    Text,
+    Plural,
+    List,
+}
+
+/// A piece of a text: literal text, or a parameter's name.
+struct Piece {
+    isParam: bool;
+    text: String;
+}
+
+/// One language's text for an entry: one form for a text, a form per category for a plural, the items for a list.
+struct Form {
+    plural: Plural?;
+    pieces: Vector<Piece>;
+}
+
+struct Translation {
+    lang: Lang;
+    forms: Vector<Form>;
+    items: Vector<String>;
+}
+
+struct Entry {
+    area: String;
+    key: String;
+    shape: Shape;
+    /// The parameters, in the order the base text first names them; a plural's count is not one.
+    params: Vector<String>;
+    translations: Vector<Translation>;
+}
+
+const RESERVED: [StringView; 52] = ["as", "borrow", "break", "const", "continue", "defer", "drop", "else", "enum",
+    "extern", "false", "fn", "for", "if", "impl", "import", "in", "interface", "internal", "let", "loop", "match",
+    "move", "mut", "namespace", "null", "own", "private", "public", "return", "Self", "static", "struct", "this",
+    "true", "type", "unsafe", "using", "var", "where", "while", "async", "await", "yield", "macro",
+    // the generated code's own names
+    "lang", "out", "I18n", "Lang", "Plural", "String", "StringView"];
+
+fn textOf(text: StringView) -> String {
+    var s = String.create();
+    let _ = s.append(text);
+    return s;
+}
+
+fn isName(text: StringView) -> bool {
+    let b = text.bytes();
+    if (b.length == 0 || b[0] < 0x61 || b[0] > 0x7A) {
+        return false;
+    }
+    for (c in b) {
+        let lower = c >= 0x61 && c <= 0x7A;
+        let upper = c >= 0x41 && c <= 0x5A;
+        let digit = c >= 0x30 && c <= 0x39;
+        if (!lower && !upper && !digit) {
+            return false;
+        }
+    }
+    for (r in RESERVED) {
+        if (r == text) {
+            return false;
+        }
+    }
+    return true;
+}
+
+struct Problems {
+    list: Vector<String>;
+
+    fn add(borrow mut this, file: StringView, area: StringView, key: StringView, what: StringView) {
+        var s = textOf(file);
+        let _ = s.append(": ");
+        let _ = s.append(area);
+        if (key.length > 0) {
+            let _ = s.append(".");
+            let _ = s.append(key);
+        }
+        let _ = s.append(": ");
+        let _ = s.append(what);
+        this.list.push(s);
+    }
+}
+
+/// `text`'s pieces; a problem names what is wrong.
+fn piecesOf(text: StringView, problem: borrow mut String) -> Vector<Piece> {
+    var pieces = Vector<Piece>.create();
+    let b = text.bytes();
+    var literal = Vector<u8>.create();
+    var i: usize = 0;
+    while (i < b.length) {
+        let c = b[i];
+        if (c == 0x7B && i + 1 < b.length && b[i + 1] == 0x7B) {
+            literal.push(0x7B);
+            i += 2;
+        } else if (c == 0x7D && i + 1 < b.length && b[i + 1] == 0x7D) {
+            literal.push(0x7D);
+            i += 2;
+        } else if (c == 0x7B) {
+            var end = i + 1;
+            while (end < b.length && b[end] != 0x7D) {
+                end += 1;
+            }
+            if (end == b.length) {
+                let _ = problem.append("a '{' with no '}' (write '{{' for a brace)");
+                return pieces;
+            }
+            let name = StringView.fromUtf8(b[i + 1..end]) ?? "";
+            if (!isName(name)) {
+                let _ = problem.append("'{");
+                let _ = problem.append(name);
+                let _ = problem.append("}' is not a parameter name (a-z first, then letters and digits; not a reserved word)");
+                return pieces;
+            }
+            if (literal.length > 0) {
+                pieces.push(Piece { isParam: false, text: textOf(StringView.fromUtf8(literal[..]) ?? "") });
+                literal.clear();
+            }
+            pieces.push(Piece { isParam: true, text: textOf(name) });
+            i = end + 1;
+        } else {
+            literal.push(c);
+            i += 1;
+        }
+    }
+    if (literal.length > 0) {
+        pieces.push(Piece { isParam: false, text: textOf(StringView.fromUtf8(literal[..]) ?? "") });
+    }
+    return pieces;
+}
+
+fn hasName(names: borrow Vector<String>, name: StringView) -> bool {
+    for (n in names) {
+        if (n.view() == name) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// The parameters `forms` name, in order of first use; a plural's {n} is left out.
+fn paramsOf(forms: borrow Vector<Form>, shape: Shape) -> Vector<String> {
+    var names = Vector<String>.create();
+    for (f in forms) {
+        for (p in f.pieces) {
+            if (p.isParam && !(shape == Shape.Plural && p.text.view() == "n") && !hasName(names, p.text.view())) {
+                names.push(textOf(p.text.view()));
+            }
+        }
+    }
+    return names;
+}
+
+fn sameNames(a: borrow Vector<String>, b: borrow Vector<String>) -> bool {
+    if (a.length != b.length) {
+        return false;
+    }
+    for (x in a) {
+        if (!hasName(b, x.view())) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// One catalog value as a translation, checked by itself; null after a problem.
+fn translationOf(file: borrow CatalogFile, area: StringView, key: StringView, value: borrow JsonValue,
+    problems: borrow mut Problems, shape: borrow mut Shape) -> Translation? {
+    let name = file.name.view();
+    var t = Translation { lang: file.lang, forms: Vector<Form>.create(), items: Vector<String>.create() };
+    match (value.asStr()) {
+        Some(text) => {
+            var problem = String.create();
+            let pieces = piecesOf(text, mut problem);
+            if (problem.length > 0) {
+                problems.add(name, area, key, problem.view());
+                return null;
+            }
+            t.forms.push(Form { plural: null, pieces: pieces });
+            shape = Shape.Text;
+            return t;
+        }
+        null => {}
+    }
+    match (value.asArray()) {
+        Some(items) => {
+            for (item in items) {
+                match (item.asStr()) {
+                    Some(text) => { t.items.push(textOf(text)); }
+                    null => {
+                        problems.add(name, area, key, "a list holds texts only");
+                        return null;
+                    }
+                }
+            }
+            if (t.items.length == 0) {
+                problems.add(name, area, key, "an empty list");
+                return null;
+            }
+            shape = Shape.List;
+            return t;
+        }
+        null => {}
+    }
+    match (value.asObject()) {
+        Some(o) => {
+            var hasOther = false;
+            for (m in o.members()) {
+                let category = Plural.fromKey(m.key.view()) ?? {
+                    problems.add(name, area, key, "a plural's keys are zero, one, two, few, many and other");
+                    return null;
+                };
+                let text = m.value.asStr() ?? {
+                    problems.add(name, area, key, "a plural's forms are texts");
+                    return null;
+                };
+                var problem = String.create();
+                let pieces = piecesOf(text, mut problem);
+                if (problem.length > 0) {
+                    problems.add(name, area, key, problem.view());
+                    return null;
+                }
+                hasOther = hasOther || category == Plural.Other;
+                t.forms.push(Form { plural: category, pieces: pieces });
+            }
+            if (!hasOther) {
+                problems.add(name, area, key, "a plural needs its \"other\" form");
+                return null;
+            }
+            shape = Shape.Plural;
+            return t;
+        }
+        null => {}
+    }
+    problems.add(name, area, key, "a text, a plural (an object) or a list (an array)");
+    return null;
+}
+
+fn shapeName(s: Shape) -> StringView => match (s) {
+    Shape.Text => "a text",
+    Shape.Plural => "a plural",
+    Shape.List => "a list",
+};
+
+/// The base catalog's entries, each with the base translation; problems for what is wrong.
+fn baseEntries(base: borrow CatalogFile, root: borrow JsonValue, problems: borrow mut Problems) -> Vector<Entry> {
+    var entries = Vector<Entry>.create();
+    let areas = root.asObject() ?? {
+        problems.add(base.name.view(), "(top)", "", "an object of areas");
+        return entries;
+    };
+    for (a in areas.members()) {
+        let area = a.key.view();
+        if (area.startsWith("_")) {
+            continue;
+        }
+        if (!isName(area)) {
+            problems.add(base.name.view(), area, "", "an area's name is a-z first, then letters and digits");
+            continue;
+        }
+        let texts = a.value.asObject() ?? {
+            problems.add(base.name.view(), area, "", "an area is an object of texts");
+            continue;
+        };
+        for (m in texts.members()) {
+            let key = m.key.view();
+            if (key.startsWith("_")) {
+                continue;
+            }
+            if (!isName(key)) {
+                problems.add(base.name.view(), area, key, "a key is a-z first, then letters and digits, and not a reserved word");
+                continue;
+            }
+            var shape = Shape.Text;
+            match (translationOf(base, area, key, m.value, mut problems, mut shape)) {
+                Some(t) => {
+                    let params = paramsOf(t.forms, shape);
+                    var translations = Vector<Translation>.create();
+                    translations.push(t);
+                    entries.push(Entry { area: textOf(area), key: textOf(key), shape: shape, params: params,
+                        translations: translations });
+                }
+                null => {}
+            }
+        }
+    }
+    return entries;
+}
+
+/// Adds `file`'s translations to `entries`, checked against the base's.
+fn addLanguage(entries: borrow mut Vector<Entry>, file: borrow CatalogFile, root: borrow JsonValue,
+    problems: borrow mut Problems) {
+    let name = file.name.view();
+    let areas = root.asObject() ?? {
+        problems.add(name, "(top)", "", "an object of areas");
+        return;
+    };
+    for (k in 0..entries.length) {
+        let e = borrow mut entries[k];
+        let texts = match (areas.get(e.area.view())) {
+            Some(v) => v.asObject(),
+            null => null,
+        };
+        let value = match (texts) {
+            Some(o) => o.get(e.key.view()),
+            null => null,
+        };
+        match (value) {
+            Some(v) => {
+                var shape = Shape.Text;
+                match (translationOf(file, e.area.view(), e.key.view(), v, mut problems, mut shape)) {
+                    Some(t) => {
+                        if (shape != e.shape) {
+                            var what = textOf("is ");
+                            let _ = what.append(shapeName(shape));
+                            let _ = what.append(", in English ");
+                            let _ = what.append(shapeName(e.shape));
+                            problems.add(name, e.area.view(), e.key.view(), what.view());
+                        } else if (shape == Shape.List && t.items.length != e.translations[0].items.length) {
+                            problems.add(name, e.area.view(), e.key.view(), "has a different number of items from English");
+                        } else if (!sameNames(paramsOf(t.forms, shape), e.params)) {
+                            problems.add(name, e.area.view(), e.key.view(), "names other parameters than English does");
+                        } else {
+                            e.translations.push(t);
+                        }
+                    }
+                    null => {}
+                }
+            }
+            null => { problems.add(name, e.area.view(), e.key.view(), "missing (English has it)"); }
+        }
+    }
+    // What English does not have.
+    for (a in areas.members()) {
+        if (a.key.view().startsWith("_")) {
+            continue;
+        }
+        match (a.value.asObject()) {
+            Some(texts) => {
+                for (m in texts.members()) {
+                    if (m.key.view().startsWith("_")) {
+                        continue;
+                    }
+                    var known = false;
+                    for (e in entries) {
+                        if (e.area.view() == a.key.view() && e.key.view() == m.key.view()) {
+                            known = true;
+                        }
+                    }
+                    if (!known) {
+                        problems.add(name, a.key.view(), m.key.view(), "not in English (en.json)");
+                    }
+                }
+            }
+            null => { problems.add(name, a.key.view(), "", "an area is an object of texts"); }
+        }
+    }
+}
+
+/// `text` as a CeeSafe string literal.
+fn literal(out: borrow mut String, text: StringView) {
+    let _ = out.append("\"");
+    let b = text.bytes();
+    var from: usize = 0;
+    for (i in 0..b.length) {
+        let c = b[i];
+        if (c == 0x22 || c == 0x5C || c < 0x20) {
+            let _ = out.append(StringView.fromUtf8(b[from..i]) ?? "");
+            if (c == 0x22) {
+                let _ = out.append("\\\"");
+            } else if (c == 0x5C) {
+                let _ = out.append("\\\\");
+            } else if (c == 0x0A) {
+                let _ = out.append("\\n");
+            } else if (c == 0x09) {
+                let _ = out.append("\\t");
+            } else {
+                let hex = "0123456789ABCDEF".bytes();
+                var code = [0x5Cu8, 0x75, 0x7B, hex[(c >> 4) as usize], hex[(c & 15) as usize], 0x7D];
+                let _ = out.append(StringView.fromUtf8(code[..]) ?? "");
+            }
+            from = i + 1;
+        }
+    }
+    let _ = out.append(StringView.fromUtf8(b[from..b.length]) ?? "");
+    let _ = out.append("\"");
+}
+
+fn structName(out: borrow mut String, area: StringView) {
+    let b = area.bytes();
+    var first = [b[0] - 0x20];
+    let _ = out.append(StringView.fromUtf8(first[..]) ?? "");
+    let _ = out.append(StringView.fromUtf8(b[1..b.length]) ?? "");
+    let _ = out.append("Text");
+}
+
+fn indent(out: borrow mut String, depth: u32) {
+    for (k in 0u32..depth) {
+        let _ = out.append("    ");
+    }
+}
+
+/// The statements that append `form` to `out`.
+fn appendForm(out: borrow mut String, form: borrow Form, depth: u32, shape: Shape) {
+    for (p in form.pieces) {
+        indent(mut out, depth);
+        if (!p.isParam) {
+            let _ = out.append("let _ = out.append(");
+            literal(mut out, p.text.view());
+            let _ = out.append(");\n");
+        } else if (shape == Shape.Plural && p.text.view() == "n") {
+            let _ = out.append("I18n.number(mut out, lang, n);\n");
+        } else {
+            let _ = out.append("I18n.param(mut out, lang, ");
+            let _ = out.append(p.text.view());
+            let _ = out.append(");\n");
+        }
+    }
+}
+
+/// The arms for each language but English, then English's as `_`.
+fn languageOrder(e: borrow Entry) -> Vector<usize> {
+    var order = Vector<usize>.create();
+    for (i in 1..e.translations.length) {
+        order.push(i);
+    }
+    order.push(0);
+    return order;
+}
+
+fn armStart(out: borrow mut String, e: borrow Entry, i: usize, depth: u32) {
+    indent(mut out, depth);
+    if (i == 0) {
+        let _ = out.append("_ => ");
+    } else {
+        let _ = out.append("Lang.");
+        let _ = out.append(e.translations[i].lang.variantName());
+        let _ = out.append(" => ");
+    }
+}
+
+fn writeEntry(out: borrow mut String, e: borrow Entry) {
+    let _ = out.append("    public fn ");
+    let _ = out.append(e.key.view());
+    let _ = out.append("(lang: Lang");
+    if (e.shape == Shape.Plural) {
+        let _ = out.append(", n: i64");
+    }
+    for (p in e.params) {
+        let _ = out.append(", ");
+        let _ = out.append(p.view());
+        let _ = out.append(": StringView");
+    }
+    let plain = e.shape == Shape.Text && e.params.length == 0;
+    if (plain) {
+        let _ = out.append(") -> StringView<static> => match (lang) {\n");
+        let order = languageOrder(e);
+        for (i in order) {
+            armStart(mut out, e, i, 2);
+            var text = String.create();
+            for (p in e.translations[i].forms[0].pieces) {
+                let _ = text.append(p.text.view());
+            }
+            literal(mut out, text.view());
+            let _ = out.append(",\n");
+        }
+        let _ = out.append("    };\n");
+        return;
+    }
+    if (e.shape == Shape.List) {
+        let _ = out.append(") -> [StringView<static>; ");
+        let _ = out.appendNumber(truncate<i64>(e.translations[0].items.length));
+        let _ = out.append("] => match (lang) {\n");
+        let order = languageOrder(e);
+        for (i in order) {
+            armStart(mut out, e, i, 2);
+            let _ = out.append("[");
+            var first = true;
+            for (item in e.translations[i].items) {
+                if (!first) {
+                    let _ = out.append(", ");
+                }
+                first = false;
+                literal(mut out, item.view());
+            }
+            let _ = out.append("],\n");
+        }
+        let _ = out.append("    };\n");
+        return;
+    }
+    let _ = out.append(") -> String {\n        var out = String.create();\n        match (lang) {\n");
+    let order = languageOrder(e);
+        for (i in order) {
+        armStart(mut out, e, i, 3);
+        let _ = out.append("{\n");
+        let t = borrow e.translations[i];
+        if (e.shape == Shape.Text) {
+            appendForm(mut out, t.forms[0], 4, e.shape);
+        } else {
+            let _ = out.append("                match (lang.plural(n)) {\n");
+            // "other" last, as `_`.
+            for (f in t.forms) {
+                if (f.plural != Plural.Other) {
+                    indent(mut out, 5);
+                    let _ = out.append("Plural.");
+                    let _ = out.append((f.plural ?? Plural.Other).variantName());
+                    let _ = out.append(" => {\n");
+                    appendForm(mut out, f, 6, e.shape);
+                    indent(mut out, 5);
+                    let _ = out.append("}\n");
+                }
+            }
+            for (f in t.forms) {
+                if (f.plural == Plural.Other) {
+                    indent(mut out, 5);
+                    let _ = out.append("_ => {\n");
+                    appendForm(mut out, f, 6, e.shape);
+                    indent(mut out, 5);
+                    let _ = out.append("}\n");
+                }
+            }
+            let _ = out.append("                }\n");
+        }
+        indent(mut out, 3);
+        let _ = out.append("}\n");
+    }
+    let _ = out.append("        }\n        return out;\n    }\n");
+}
+
+public struct Catalogs {
+    /// The CeeSafe source `files` become, or every problem found in them. `files` holds English's (the base) and
+    /// any others, one per language; `source` says where they are, for the generated file's header.
+    public fn generate(files: borrow Vector<CatalogFile>, source: StringView) -> Result<String, Vector<String>> {
+        var problems = Problems { list: Vector<String>.create() };
+        var baseAt: usize? = null;
+        for (i in 0..files.length) {
+            if (files[i].lang == Lang.English) {
+                if (baseAt != null) {
+                    problems.add(files[i].name.view(), "(top)", "", "a second English catalog");
+                }
+                baseAt = i;
+            }
+        }
+        let b = baseAt ?? {
+            problems.add("en.json", "(top)", "", "missing: English is the base catalog");
+            return Err(problems.list);
+        };
+        var roots = Vector<JsonValue>.create();
+        for (f in files) {
+            match (Json.parse(f.bytes[..])) {
+                Ok(v) => { roots.push(v); }
+                Err(e) => {
+                    var what = textOf("not JSON: ");
+                    let _ = what.append(e.message());
+                    let _ = what.append(" at byte ");
+                    let _ = what.appendNumber(truncate<i64>(e.offset));
+                    problems.add(f.name.view(), "(top)", "", what.view());
+                    roots.push(JsonValue.object());
+                }
+            }
+        }
+        var entries = baseEntries(files[b], roots[b], mut problems);
+        for (i in 0..files.length) {
+            if (i != b) {
+                addLanguage(mut entries, files[i], roots[i], mut problems);
+            }
+        }
+        if (problems.list.length > 0) {
+            return Err(problems.list);
+        }
+        var out = textOf("// Generated by i18ngen from ");
+        let _ = out.append(source);
+        let _ = out.append(": do not edit. Change the catalogs and run i18ngen again (i18n/README.md).\n\nimport i18n;\n");
+        var area = String.create();
+        for (e in entries) {
+            if (e.area.view() != area.view()) {
+                if (area.length > 0) {
+                    let _ = out.append("}\n");
+                }
+                area = textOf(e.area.view());
+                let _ = out.append("\npublic struct ");
+                structName(mut out, area.view());
+                let _ = out.append(" {\n");
+            } else {
+                let _ = out.append("\n");
+            }
+            writeEntry(mut out, e);
+        }
+        if (area.length > 0) {
+            let _ = out.append("}\n");
+        }
+        return Ok(out);
+    }
+}

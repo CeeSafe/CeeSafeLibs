@@ -1,0 +1,100 @@
+// i18ngen LANG_DIR OUT.cee [--check]: see ceesafe.toml and ../README.md.
+
+import i18n;
+import i18n_gen;
+
+fn readAll(path: StringView) -> Vector<u8>? {
+    var bytes = Vector<u8>.create();
+    match (File.open(path)) {
+        Ok(f) => {
+            var file = f;
+            var chunk = [0u8; 65536];
+            loop {
+                let n = match (file.read(mut chunk[..])) {
+                    Ok(k) => k,
+                    Err(_) => { return null; },
+                };
+                if (n == 0) {
+                    break;
+                }
+                for (i in 0usize..n) {
+                    bytes.push(chunk[i]);
+                }
+            }
+            return bytes;
+        }
+        Err(_) => { return null; }
+    }
+}
+
+fn usage() -> never {
+    Console.writeErrorLine("usage: i18ngen LANG_DIR OUT.cee [--check]");
+    Process.exit(64);
+}
+
+fn main() {
+    let dir = Process.argument(1) ?? usage();
+    let outPath = Process.argument(2) ?? usage();
+    let check = match (Process.argument(3)) {
+        Some(a) => if (a == "--check") true else usage(),
+        null => false,
+    };
+    var files = Vector<CatalogFile>.create();
+    for (lang in Lang.all()) {
+        var path = String.create();
+        let _ = path.append(dir);
+        let _ = path.append("/");
+        let _ = path.append(lang.code());
+        let _ = path.append(".json");
+        match (readAll(path.view())) {
+            Some(bytes) => {
+                var name = String.create();
+                let _ = name.append(lang.code());
+                let _ = name.append(".json");
+                files.push(CatalogFile { lang: lang, name: name, bytes: bytes });
+            }
+            null => {}
+        }
+    }
+    var source = String.create();
+    let _ = source.append(dir);
+    let _ = source.append("/*.json");
+    let code = match (Catalogs.generate(files, source.view())) {
+        Ok(c) => c,
+        Err(problems) => {
+            for (p in problems) {
+                Console.writeErrorLine(p.view());
+            }
+            Process.exit(2);
+        }
+    };
+    let now = readAll(outPath) ?? Vector<u8>.create();
+    let same = StringView.fromUtf8(now[..]) == code.view();
+    if (check) {
+        if (!same) {
+            Console.writeErrorLine("out of date: run i18ngen without --check");
+            Process.exit(1);
+        }
+        return;
+    }
+    if (same) {
+        Console.writeLine("up to date");
+        return;
+    }
+    match (File.create(outPath)) {
+        Ok(f) => {
+            var file = f;
+            match (file.write(code.view().bytes())) {
+                Ok() => { Console.writeLine("written"); }
+                Err(_) => {
+                    Console.writeErrorLine("cannot write the output");
+                    Process.exit(3);
+                }
+            }
+        }
+        Err(_) => {
+            Console.writeErrorLine("cannot create the output");
+            Process.exit(3);
+        }
+    }
+}

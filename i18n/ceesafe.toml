@@ -1,0 +1,10 @@
+[package]
+name = "i18n"
+version = "0.1.0"
+kind = "library"
+# The languages a program's text comes in, their plural rules, and the parameters' bidi isolation. The text itself
+# is in each program's lang/<code>.json files, which i18ngen (i18n/tool) turns into typed functions (README.md).
+# No dependencies.
+ceesafec = ">=0.95.77"
+out-of-memory = "panic"
+tests = ["tests"]

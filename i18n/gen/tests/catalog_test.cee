@@ -1,0 +1,108 @@
+
+import i18n;
+
+fn file(lang: Lang, json: StringView) -> CatalogFile {
+    var name = String.create();
+    let _ = name.append(lang.code());
+    let _ = name.append(".json");
+    var bytes = Vector<u8>.create();
+    for (b in json.bytes()) {
+        bytes.push(b);
+    }
+    return CatalogFile { lang: lang, name: name, bytes: bytes };
+}
+
+fn pair(en: StringView, ar: StringView) -> Vector<CatalogFile> {
+    var files = Vector<CatalogFile>.create();
+    files.push(file(Lang.English, en));
+    files.push(file(Lang.Arabic, ar));
+    return files;
+}
+
+fn generated(en: StringView, ar: StringView) -> String {
+    let files = pair(en, ar);
+    return match (Catalogs.generate(files, "lang/*.json")) {
+        Ok(code) => code,
+        Err(_) => String.create(),
+    };
+}
+
+/// The problems, one per line.
+fn problems(en: StringView, ar: StringView) -> String {
+    let files = pair(en, ar);
+    var all = String.create();
+    match (Catalogs.generate(files, "lang/*.json")) {
+        Ok(_) => {}
+        Err(list) => {
+            for (p in list) {
+                let _ = all.append(p.view());
+                let _ = all.append("\n");
+            }
+        }
+    }
+    return all;
+}
+
+@test
+fn aPlainTextBecomesAFunctionOfTheLanguage() -> Result<void, TestFailure> {
+    let code = generated("{\"common\": {\"_note\": \"skipped\", \"save\": \"Save \\\"it\\\"\"}}",
+        "{\"common\": {\"save\": \"حفظ\"}}");
+    return Check.isTrue(code.view().contains("public struct CommonText {\n    public fn save(lang: Lang) -> StringView<static> => match (lang) {\n        Lang.Arabic => \"حفظ\",\n        _ => \"Save \\\"it\\\"\",\n    };\n}\n"), "plain");
+}
+
+@test
+fn aParameterIsAppendedIsolated() -> Result<void, TestFailure> {
+    let code = generated("{\"branches\": {\"inUse\": \"Used by {table} ({{x}})\"}}",
+        "{\"branches\": {\"inUse\": \"يستخدمه {table}\"}}");
+    Check.isTrue(code.view().contains("public fn inUse(lang: Lang, table: StringView) -> String {"), "signature")?;
+    Check.isTrue(code.view().contains("I18n.param(mut out, lang, table);"), "param")?;
+    return Check.isTrue(code.view().contains("let _ = out.append(\" ({x})\");"), "braces");
+}
+
+@test
+fn aPluralMatchesTheLanguagesCategories() -> Result<void, TestFailure> {
+    let code = generated("{\"grid\": {\"rows\": {\"one\": \"{n} row\", \"other\": \"{n} rows\"}}}",
+        "{\"grid\": {\"rows\": {\"zero\": \"لا صفوف\", \"two\": \"صفان\", \"other\": \"{n} صف\"}}}");
+    Check.isTrue(code.view().contains("public fn rows(lang: Lang, n: i64) -> String {"), "signature")?;
+    Check.isTrue(code.view().contains("Plural.Two => {"), "two")?;
+    return Check.isTrue(code.view().contains("I18n.number(mut out, lang, n);"), "count");
+}
+
+@test
+fn aListIsAnArray() -> Result<void, TestFailure> {
+    let code = generated("{\"zatca\": {\"postal\": [\"Building\", \"Street\"]}}",
+        "{\"zatca\": {\"postal\": [\"رقم المبنى\", \"الشارع\"]}}");
+    return Check.isTrue(code.view().contains("public fn postal(lang: Lang) -> [StringView<static>; 2] => match (lang) {"), "list");
+}
+
+@test
+fn everyLanguageMustHaveWhatEnglishHasAndNoMore() -> Result<void, TestFailure> {
+    let p = problems("{\"common\": {\"save\": \"Save\", \"cancel\": \"Cancel\"}}",
+        "{\"common\": {\"save\": \"حفظ\", \"close\": \"إغلاق\"}}");
+    Check.isTrue(p.view().contains("ar.json: common.cancel: missing (English has it)"), "missing")?;
+    return Check.isTrue(p.view().contains("ar.json: common.close: not in English (en.json)"), "extra");
+}
+
+@test
+fn translationsKeepTheirParametersAndShape() -> Result<void, TestFailure> {
+    let p = problems("{\"a\": {\"x\": \"{name} saved\", \"y\": [\"1\", \"2\"], \"z\": \"text\"}}",
+        "{\"a\": {\"x\": \"تم حفظ {nam}\", \"y\": [\"1\"], \"z\": [\"text\"]}}");
+    Check.isTrue(p.view().contains("ar.json: a.x: names other parameters than English does"), "params")?;
+    Check.isTrue(p.view().contains("ar.json: a.y: has a different number of items from English"), "items")?;
+    return Check.isTrue(p.view().contains("ar.json: a.z: is a list, in English a text"), "shape");
+}
+
+@test
+fn namesMustBeIdentifiersAndNotReserved() -> Result<void, TestFailure> {
+    let p = problems("{\"common\": {\"delete\": \"x\", \"for\": \"y\", \"Bad\": \"z\", \"t\": \"{in}\"}}", "{}");
+    Check.isTrue(!p.view().contains("common.delete: a key"), "delete is a name")?;
+    Check.isTrue(p.view().contains("en.json: common.for: a key"), "reserved")?;
+    Check.isTrue(p.view().contains("en.json: common.Bad: a key"), "capital")?;
+    return Check.isTrue(p.view().contains("en.json: common.t: '{in}' is not a parameter name"), "param");
+}
+
+@test
+fn brokenJsonIsReportedWithItsPlace() -> Result<void, TestFailure> {
+    let p = problems("{\"common\": {\"save\": \"Save\"}}", "{\"common\": {\"save\": }");
+    return Check.isTrue(p.view().contains("ar.json: (top): not JSON:"), "json");
+}

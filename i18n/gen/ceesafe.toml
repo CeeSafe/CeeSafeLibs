@@ -1,0 +1,13 @@
+[package]
+name = "i18n_gen"
+version = "0.1.0"
+kind = "library"
+# Checks a program's catalogs (lang/<code>.json, one per language) against each other and writes the typed functions
+# they become. i18ngen (../tool) runs it; a program's tests run it too, to fail when the generated file is stale.
+ceesafec = ">=0.95.77"
+out-of-memory = "panic"
+tests = ["tests"]
+
+[dependencies]
+i18n = { path = ".." }
+json = { path = "../../json" }

@@ -1,0 +1,22 @@
+// What generated functions call to put a parameter into a text.
+
+public struct I18n {
+    /// Appends `value` to `out`. In a right-to-left language it is isolated (FSI … PDI): an invoice number, a table
+    /// name or an amount keeps its own order and does not reorder the Arabic around it.
+    public fn param(out: borrow mut String, lang: Lang, value: StringView) {
+        if (lang.rtl()) {
+            let _ = out.append("\u{2068}");
+            let _ = out.append(value);
+            let _ = out.append("\u{2069}");
+        } else {
+            let _ = out.append(value);
+        }
+    }
+
+    /// Appends whole number `n`, as `param` does a text.
+    public fn number(out: borrow mut String, lang: Lang, n: i64) {
+        var digits = String.create();
+        let _ = digits.appendNumber(n);
+        I18n.param(mut out, lang, digits.view());
+    }
+}
