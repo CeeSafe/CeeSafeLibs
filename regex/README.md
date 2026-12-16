@@ -3,7 +3,8 @@
 Regular expressions in the common syntax of Rust's [regex](https://github.com/rust-lang/regex) crate, matched in
 linear time: a Pike VM that runs every thread of the pattern side by side, one step per character, so no pattern and
 no text can make it backtrack. Matching is UTF-8 aware (`.` and `[^a]` take a whole character), offsets are bytes. It
-has no dependencies and no C.
+has no dependencies and no C. Its design is CeeSafe's ADR 0369
+(`spec/decisions/0369-regular-expressions.md` in CeeSafe/CeeSafe).
 
 ```ceesafe
 import regex.Regex;
