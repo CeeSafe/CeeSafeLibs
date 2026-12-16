@@ -12,6 +12,7 @@ CeeSafe package (`ceesafe.toml`), with its own README and tests (`ceesafec test`
 | `bcrypt` | bcrypt as OpenBSD defines it: `$2b$` hashes, and verifying `$2a$` and `$2y$`. |
 | `encoding` | Hex and base64 (RFC 4648), including the URL-safe alphabet. |
 | `json` | JSON (RFC 8259) in the spirit of serde_json: a tree with exact integers and ordered objects, a strict parser without recursion, compact and pretty writers, a streaming writer, JSON Pointer, and typed encoding and decoding through `ToJson` and `FromJson`. |
+| `regex` | Regular expressions in the common syntax of Rust's regex crate, matched in linear time by a Pike VM: groups and names, lazy repetition, flags, replacement and splitting; UTF-8 aware, ASCII `\d \w \s`. |
 | `i18n` | A program's text in every language: catalogs (one JSON file per language) that `i18ngen` turns into typed functions, checked at compile time; CLDR plural rules, right-to-left direction and bidi-isolated parameters. |
 | `diskio` | File calls `lib/std` lacks: positioned reads, fsync, rename, mkdir -p, directory sync and exclusive creation. |
 | `ngtcp2` | QUIC: ngtcp2 1.26.0 with its OpenSSL 3.5 backend, vendored as released (`upstream/`), and the C shim CeeSafe.Web's `web_quic` binds to. C only; `tools/vendor_quic.py` makes it. |

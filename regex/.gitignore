@@ -1,0 +1,3 @@
+out/
+tools/rust-oracle/target/
+tools/fuzz/out/

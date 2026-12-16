@@ -1,0 +1,9 @@
+[package]
+name = "regex-fuzz-rust"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Rust's side of tools/fuzz/run.sh.
+[dependencies]
+regex = "1"

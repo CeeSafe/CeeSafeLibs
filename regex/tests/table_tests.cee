@@ -1,0 +1,191 @@
+// The table of cases in cases.txt, whose results tools/gen_cases.py computed with Python's `re` (and
+// tools/rust-oracle checked against Rust's `regex`): every match with its groups, replacements, splits, and patterns
+// that must be refused.
+
+@test
+fn tableMatches() -> Result<void, TestFailure> => runTable("M");
+
+@test
+fn tableReplacements() -> Result<void, TestFailure> => runTable("R");
+
+@test
+fn tableSplits() -> Result<void, TestFailure> => runTable("S");
+
+@test
+fn tableErrors() -> Result<void, TestFailure> => runTable("E");
+
+@test
+fn tableNotHere() -> Result<void, TestFailure> => runTable("X");
+
+/// Runs the lines of `kind`, prints each that fails, and fails if any did.
+fn runTable(kind: StringView) -> Result<void, TestFailure> {
+    let cases = embedText("cases.txt");
+    var count: u64 = 0;
+    var failures: u64 = 0;
+    for (line in cases.split("\n")) {
+        if (line.length == 0 || line.startsWith("#")) {
+            continue;
+        }
+        var fields = Vector<String>.create();
+        for (field in line.split("\t")) {
+            fields.push(unescape(field))!;
+        }
+        if (fields[0].view() != kind) {
+            continue;
+        }
+        count += 1;
+        var got = String.create();
+        let want = expected(fields);
+        run(fields, mut got);
+        if (got.view() != want.view()) {
+            failures += 1;
+            Console.writeLine(line);
+            Console.write("  want: ");
+            Console.writeLine(want.view());
+            Console.write("  got:  ");
+            Console.writeLine(got.view());
+        }
+    }
+    Console.formatLine("{} cases of kind {kind}, {} failed", count, failures);
+    Check.isTrue(count > 0, "the table has cases")?;
+    return Check.equalU64(0, failures);
+}
+
+/// What a line expects, in the form `run` writes.
+fn expected(fields: borrow Vector<String>) -> String {
+    var want = String.create();
+    let kind = fields[0].view();
+    if (kind == "M") {
+        want.append(fields[3].view())!;
+    } else if (kind == "R") {
+        want.append(fields[4].view())!;
+        want.append("\t")!;
+        want.append(fields[5].view())!;
+    } else if (kind == "S") {
+        for (i in 3..fields.length) {
+            if (i > 3) {
+                want.append("\t")!;
+            }
+            want.append(fields[i].view())!;
+        }
+    } else {
+        want.append("refused")!;
+    }
+    return want;
+}
+
+/// Runs a line's case, and writes what came of it to `got`.
+fn run(fields: borrow Vector<String>, got: borrow mut String) {
+    let kind = fields[0].view();
+    let re = match (Regex.compile(fields[1].view())) {
+        Ok(re) => re,
+        Err(e) => {
+            if (kind == "E" || kind == "X") {
+                got.append("refused")!;
+            } else {
+                got.append("error: ")!;
+                e.describe(mut got)!;
+            }
+            return;
+        }
+    };
+    let text = fields[2].view();
+    if (kind == "M") {
+        let all = re.capturesAll(text)!;
+        if (all.length == 0) {
+            got.append("none")!;
+        }
+        for (i in 0..all.length) {
+            if (i > 0) {
+                got.append(";")!;
+            }
+            for (g in 0..all[i].length()) {
+                if (g > 0) {
+                    got.append(",")!;
+                }
+                match (all[i].get(g)) {
+                    Some(m) => {
+                        got.appendNumber(m.start)!;
+                        got.append("-")!;
+                        got.appendNumber(m.end)!;
+                    }
+                    null => { got.append("_")!; }
+                }
+            }
+        }
+        // find and findAll agree with capturesAll's group 0, and isMatch with whether there is one.
+        var k: usize = 0;
+        for (m in re.findAll(text)!) {
+            if (k >= all.length || all[k].get(0)!.start != m.start || all[k].get(0)!.end != m.end) {
+                got.append(" (findAll differs)")!;
+            }
+            k += 1;
+        }
+        if (k != all.length) {
+            got.append(" (findAll has another count)")!;
+        }
+        if (re.isMatch(text)! != (all.length > 0)) {
+            got.append(" (isMatch differs)")!;
+        }
+        match (re.find(text)!) {
+            Some(m) => {
+                if (all.length == 0 || all[0].get(0)!.start != m.start || all[0].get(0)!.end != m.end) {
+                    got.append(" (find differs)")!;
+                }
+            }
+            null => {
+                if (all.length > 0) {
+                    got.append(" (find found none)")!;
+                }
+            }
+        }
+    } else if (kind == "R") {
+        got.append(re.replaceAll(text, fields[3].view())!.view())!;
+        got.append("\t")!;
+        got.append(re.replace(text, fields[3].view())!.view())!;
+    } else if (kind == "S") {
+        var count: usize = 0;
+        var pieces = String.create();
+        for (piece in re.split(text)!) {
+            if (count > 0) {
+                pieces.append("\t")!;
+            }
+            pieces.append(piece)!;
+            count += 1;
+        }
+        got.appendNumber(count)!;
+        got.append("\t")!;
+        got.append(pieces.view())!;
+    } else {
+        got.append("compiled")!;
+    }
+}
+
+/// A field of cases.txt: `%t`, `%n`, `%r`, `%xHH` and `%%` stand for a tab, a newline, a carriage return, a control
+/// character and `%`.
+fn unescape(field: StringView) -> String {
+    var out = String.create();
+    var i: usize = 0;
+    var run: usize = 0;
+    let bytes = field.bytes();
+    while (i < bytes.length) {
+        if (bytes[i] != '%') {
+            i += 1;
+            continue;
+        }
+        out.append(field[run..i])!;
+        let e = bytes[i + 1];
+        if (e == 'x') {
+            let code = field[i + 2..i + 4].parseIntRadix<u32>(16)!;
+            let _ = out.appendChar(code)!;
+            i += 4;
+        } else {
+            let c = if (e == 't') "\t" else if (e == 'n') "\n" else if (e == 'r') "\r" else "%";
+            out.append(c)!;
+            i += 2;
+        }
+        run = i;
+    }
+    out.append(field[run..])!;
+    return out;
+}

@@ -1,0 +1,71 @@
+import regex.Regex;
+
+fn main() {
+    let path = Process.argument(1)!;
+    var f = File.open(path)!;
+    var data = Vector<u8>.create();
+    var buffer = [0u8; 65536];
+    while (true) {
+        let n = f.read(mut buffer[..])!;
+        if (n == 0) {
+            break;
+        }
+        data.extend(buffer[0..n]);
+    }
+    let text = StringView.fromUtf8(data.view())!;
+    for (line in text.split("\n")) {
+        if (line.length == 0) {
+            continue;
+        }
+        let parts = line.splitOnce("\t")!;
+        let hay = unescape(parts.right);
+        var out = String.create();
+        match (Regex.compile(parts.left)) {
+            Err(_) => { out.append("error"); }
+            Ok(re) => {
+                let all = re.capturesAll(hay.view());
+                if (all.length == 0) {
+                    out.append("none");
+                }
+                for (i in 0..all.length) {
+                    if (i > 0) {
+                        out.append(";");
+                    }
+                    for (g in 0..all[i].length()) {
+                        if (g > 0) {
+                            out.append(",");
+                        }
+                        match (all[i].get(g)) {
+                            Some(m) => {
+                                out.appendNumber(m.start);
+                                out.append("-");
+                                out.appendNumber(m.end);
+                            }
+                            null => { out.append("_"); }
+                        }
+                    }
+                }
+                out.append("|");
+                let replaced = re.replaceAll(hay.view(), "<$1>");
+                for (piece in replaced.view().split("\n")) {
+                    out.append(piece);
+                    out.append("%n");
+                }
+            }
+        }
+        Console.writeLine(out.view());
+    }
+}
+
+fn unescape(s: StringView) -> String {
+    var out = String.create();
+    var first = true;
+    for (piece in s.split("%n")) {
+        if (!first) {
+            out.append("\n");
+        }
+        out.append(piece);
+        first = false;
+    }
+    return out;
+}
