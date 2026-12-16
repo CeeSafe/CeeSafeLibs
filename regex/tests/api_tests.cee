@@ -1,0 +1,296 @@
+// The API by hand: searches, groups, replacement, splitting, escaping and errors.
+
+fn compiled(pattern: StringView) -> Regex => Regex.compile(pattern)!;
+
+@test
+fn findsAWord() -> Result<void, TestFailure> {
+    let re = compiled("[a-z]+");
+    let m = re.find("12 abc de")!!;
+    Check.equalU64(3, m.start as u64)?;
+    Check.equalU64(6, m.end as u64)?;
+    Check.equalText("abc", m.text)?;
+    Check.isTrue(re.isMatch("x")!, "x")?;
+    Check.isFalse(re.isMatch("123")!, "123")?;
+    Check.isTrue(re.find("123")!.isNull(), "no match")?;
+    return Ok();
+}
+
+@test
+fn offsetsAreBytes() -> Result<void, TestFailure> {
+    let re = compiled("本.");
+    let m = re.find("日本語")!!;
+    Check.equalU64(3, m.start as u64)?;
+    Check.equalU64(9, m.end as u64)?;
+    Check.equalText("本語", m.text)?;
+    // `.` is one character, whatever its length.
+    let dots = compiled("^...$");
+    Check.isTrue(dots.isMatch("a😀é")!, "three characters")?;
+    Check.isFalse(dots.isMatch("ab")!, "two")?;
+    return Ok();
+}
+
+@test
+fn findAtSeesTheTextBefore() -> Result<void, TestFailure> {
+    let word = compiled("\\bcat");
+    // From 2, "cat" in "concat" is not at a word boundary: the "n" before it counts.
+    Check.isTrue(word.findAt("concat cat", 3)!!.start == 7, "skips the cat inside a word")?;
+    let start = compiled("^a");
+    Check.isTrue(start.findAt("aa", 1)!.isNull(), "^ is the start of the text, not of the search")?;
+    let line = compiled("(?m)^a");
+    Check.isTrue(line.findAt("x\na", 1)!!.start == 2, "a line's start")?;
+    Check.isTrue(compiled("a*").findAt("aa", 2)!!.start == 2, "an empty match at the end")?;
+    Check.isTrue(compiled("a*").findAt("aa", 3)!.isNull(), "past the end")?;
+    let caps = compiled("(\\d)(\\d)").capturesAt("12 34", 1)!!;
+    Check.equalText("34", caps.get(0)!.text)?;
+    return Ok();
+}
+
+@test
+fn capturesByIndexAndName() -> Result<void, TestFailure> {
+    let re = compiled("(?P<year>\\d{4})-(?<month>\\d{2})(-(\\d{2}))?");
+    Check.equalU64(5, re.captureCount() as u64)?;
+    Check.isTrue(re.groupIndex("year")! == 1, "year is 1")?;
+    Check.isTrue(re.groupIndex("month")! == 2, "month is 2")?;
+    Check.isTrue(re.groupIndex("day").isNull(), "no day")?;
+    Check.equalText("year", re.groupName(1)!)?;
+    Check.isTrue(re.groupName(3).isNull(), "group 3 has no name")?;
+    let caps = re.captures("due 2026-12")!!;
+    Check.equalU64(5, caps.length() as u64)?;
+    Check.equalText("2026-12", caps.get(0)!.text)?;
+    Check.equalText("2026", caps.name("year")!.text)?;
+    Check.equalText("12", caps.name("month")!.text)?;
+    Check.equalU64(9, caps.name("month")!.start as u64)?;
+    Check.isTrue(caps.get(3).isNull(), "the optional group did not take part")?;
+    Check.isTrue(caps.get(4).isNull(), "nor its inner group")?;
+    Check.isTrue(caps.get(5).isNull(), "no group 5")?;
+    Check.isTrue(caps.name("day").isNull(), "no group called day")?;
+    let full = re.captures("2026-12-16")!!;
+    Check.equalText("16", full.get(4)!.text)?;
+    Check.isTrue(re.captures("no date")!.isNull(), "no match")?;
+    return Ok();
+}
+
+@test
+fn capturesAllAndTheLastRepetition() -> Result<void, TestFailure> {
+    let re = compiled("(\\w)+");
+    let all = re.capturesAll("ab cde")!;
+    Check.equalU64(2, all.length as u64)?;
+    // A repeated group keeps its last repetition.
+    Check.equalText("b", all[0].get(1)!.text)?;
+    Check.equalText("e", all[1].get(1)!.text)?;
+    return Ok();
+}
+
+@test
+fn routeConstraints() -> Result<void, TestFailure> {
+    // As a router uses them: the whole segment must match.
+    let id = compiled("^[0-9]+$");
+    Check.isTrue(id.isMatch("42")!, "42")?;
+    Check.isFalse(id.isMatch("42a")!, "42a")?;
+    Check.isFalse(id.isMatch("")!, "empty")?;
+    Check.isFalse(id.isMatch("42\n")!, "a newline at the end is not the end")?;
+    let route = compiled("^/users/(?P<id>[0-9]+)/posts/(?P<slug>[a-z0-9-]+)$");
+    let caps = route.captures("/users/7/posts/hello-world")!!;
+    Check.equalText("7", caps.name("id")!.text)?;
+    Check.equalText("hello-world", caps.name("slug")!.text)?;
+    // CORS origins with a pattern.
+    let origin = compiled("^https://([a-z0-9-]+\\.)*example\\.com$");
+    Check.isTrue(origin.isMatch("https://example.com")!, "apex")?;
+    Check.isTrue(origin.isMatch("https://api.eu.example.com")!, "subdomain")?;
+    Check.isFalse(origin.isMatch("https://example.com.evil.net")!, "suffix")?;
+    Check.isFalse(origin.isMatch("http://example.com")!, "http")?;
+    return Ok();
+}
+
+@test
+fn replacing() -> Result<void, TestFailure> {
+    let re = compiled("(?P<first>\\w+)\\s+(?P<last>\\w+)");
+    Check.equalText("Lovelace, Ada", re.replace("Ada Lovelace", "$last, $first")!.view())?;
+    Check.equalText("Lovelace, Ada", re.replace("Ada Lovelace", "${2}, ${1}")!.view())?;
+    Check.equalText("$5 Ada", re.replace("Ada Lovelace", "$$5 $1")!.view())?;
+    Check.equalText("-", re.replace("Ada Lovelace", "-$nope")!.view())?;
+    let digits = compiled("\\d");
+    Check.equalText("a#b2", digits.replace("a1b2", "#")!.view())?;
+    Check.equalText("a#b#", digits.replaceAll("a1b2", "#")!.view())?;
+    Check.equalText("same", digits.replaceAll("same", "#")!.view())?;
+    // A `$` that names nothing stays.
+    Check.equalText("a$!b$!", digits.replaceAll("a1b2", "$!")!.view())?;
+    let caps = re.captures("Ada Lovelace")!!;
+    var out = String.create();
+    caps.expand("[$last]", mut out)!;
+    Check.equalText("[Lovelace]", out.view())?;
+    return Ok();
+}
+
+@test
+fn splitting() -> Result<void, TestFailure> {
+    let re = compiled("\\s*;\\s*");
+    var pieces = Vector<StringView>.create();
+    for (piece in re.split("a ; b;c ;")!) {
+        pieces.push(piece)!;
+    }
+    Check.equalU64(4, pieces.length as u64)?;
+    Check.equalText("a", pieces[0])?;
+    Check.equalText("b", pieces[1])?;
+    Check.equalText("c", pieces[2])?;
+    Check.equalText("", pieces[3])?;
+    return Ok();
+}
+
+@test
+fn escapingMatchesTheTextItself() -> Result<void, TestFailure> {
+    let text = "1.5+x*(y)? [a] {b} ^$ | \\ # & - ~ é";
+    let escaped = Regex.escape(text)!;
+    let re = compiled(escaped.view());
+    let m = re.find(text)!!;
+    Check.equalU64(0, m.start as u64)?;
+    Check.equalU64(text.length as u64, m.end as u64)?;
+    Check.equalText("1\\.5\\+x", Regex.escape("1.5+x")!.view())?;
+    Check.isFalse(re.isMatch("1x5+x*(y)? [a] {b} ^$ | \\ # & - ~ é")!, "the dot is a dot")?;
+    return Ok();
+}
+
+@test
+fn clonesShareTheProgram() -> Result<void, TestFailure> {
+    let re = compiled("a+b");
+    let other = re.clone();
+    Check.equalText("a+b", other.pattern())?;
+    Check.isTrue(other.isMatch("xaab")!, "the clone matches")?;
+    return Ok();
+}
+
+@test
+fn flags() -> Result<void, TestFailure> {
+    Check.isTrue(compiled("(?i)HeLLo").isMatch("hello")!, "i")?;
+    Check.isTrue(compiled("(?i)[[:lower:]]+$").find("ABC")!!.end == 3, "i folds a class")?;
+    Check.isTrue(compiled("(?i)k").isMatch("\u{212A}")!, "the Kelvin sign is a k")?;
+    Check.isTrue(compiled("(?i)ſ").isMatch("S")!, "long s")?;
+    Check.isTrue(compiled("(?i)ΣΊΣΥΦΟΣ").isMatch("σίσυφος")!, "Greek, final sigma")?;
+    Check.isTrue(compiled("(?i)ŉ").isMatch("ŉ")!, "a letter without another case")?;
+    Check.isFalse(compiled("a.b").isMatch("a\nb")!, ". and newline")?;
+    Check.isTrue(compiled("(?s)a.b").isMatch("a\nb")!, "s")?;
+    Check.isTrue(compiled("(?-s:a.b)").find("a\nb axb")!!.start == 4, "-s")?;
+    Check.equalText("a", compiled("(?U)a+").find("aaa")!!.text)?;
+    Check.equalText("aaa", compiled("(?U)a+?").find("aaa")!!.text)?;
+    Check.equalText("b", compiled("(?m)^b$").find("a\nb\nc")!!.text)?;
+    Check.isTrue(compiled("(?i:a)b").find("AB Ab ab")!!.start == 3, "a scoped flag")?;
+    return Ok();
+}
+
+@test
+fn emptyMatchesBetweenCharacters() -> Result<void, TestFailure> {
+    // An empty match falls between characters, never inside one.
+    var starts = Vector<usize>.create();
+    for (m in compiled("").findAll("é日")!) {
+        starts.push(m.start)!;
+    }
+    Check.equalU64(3, starts.length as u64)?;
+    Check.equalU64(0, starts[0] as u64)?;
+    Check.equalU64(2, starts[1] as u64)?;
+    Check.equalU64(5, starts[2] as u64)?;
+    return Ok();
+}
+
+/// Compiling `pattern` must fail with `kind` at `offset`.
+fn refused(pattern: StringView, kind: RegexErrorKind, offset: usize) -> Result<void, TestFailure> {
+    match (Regex.compile(pattern)) {
+        Ok(_) => {
+            Console.writeLine(pattern);
+            return Check.fail("the pattern was accepted");
+        }
+        Err(e) => {
+            if (e.kind != kind || e.offset != offset) {
+                Console.writeLine(pattern);
+                Console.formatLine("got: {} at {}", e.message(), e.offset);
+                Console.formatLine("wanted: {} at {offset}", kind.message());
+                return Check.fail("wrong error");
+            }
+            return Ok();
+        }
+    }
+}
+
+@test
+fn errorsSayWhereAndWhy() -> Result<void, TestFailure> {
+    refused("(ab", RegexErrorKind.UnclosedGroup, 0)?;
+    refused("a(b(c)", RegexErrorKind.UnclosedGroup, 1)?;
+    refused("ab)", RegexErrorKind.UnopenedGroup, 2)?;
+    refused("[a-", RegexErrorKind.UnclosedClass, 0)?;
+    refused("x[]", RegexErrorKind.UnclosedClass, 1)?;
+    refused("[z-a]", RegexErrorKind.InvalidClassRange, 1)?;
+    refused("[a-\\d]", RegexErrorKind.InvalidClassRange, 1)?;
+    refused("[[:foo:]]", RegexErrorKind.UnknownClassName, 1)?;
+    refused("*a", RegexErrorKind.RepetitionMissing, 0)?;
+    refused("a|+", RegexErrorKind.RepetitionMissing, 2)?;
+    refused("a**", RegexErrorKind.RepetitionMissing, 2)?;
+    refused("(?i)*", RegexErrorKind.RepetitionMissing, 4)?;
+    refused("a{2,1}", RegexErrorKind.InvalidRepetitionCount, 1)?;
+    refused("a{x}", RegexErrorKind.InvalidRepetitionCount, 1)?;
+    refused("a{,2}", RegexErrorKind.InvalidRepetitionCount, 1)?;
+    refused("a{2", RegexErrorKind.UnclosedRepetition, 1)?;
+    refused("a{2,", RegexErrorKind.UnclosedRepetition, 1)?;
+    refused("a{100001}", RegexErrorKind.RepetitionCountTooLarge, 1)?;
+    refused("a{99999999999}", RegexErrorKind.RepetitionCountTooLarge, 1)?;
+    refused("a\\q", RegexErrorKind.InvalidEscape, 1)?;
+    refused("\\0", RegexErrorKind.InvalidEscape, 0)?;
+    refused("\\x{110000}", RegexErrorKind.InvalidEscape, 0)?;
+    refused("\\u{D800}", RegexErrorKind.InvalidEscape, 0)?;
+    refused("\\xZ", RegexErrorKind.InvalidEscape, 0)?;
+    refused("\\x{}", RegexErrorKind.InvalidEscape, 0)?;
+    refused("\\x{123456789}", RegexErrorKind.InvalidEscape, 0)?;
+    refused("ab\\", RegexErrorKind.IncompleteEscape, 2)?;
+    refused("[a\\", RegexErrorKind.IncompleteEscape, 2)?;
+    refused("(?z)", RegexErrorKind.UnknownFlag, 2)?;
+    refused("(?)", RegexErrorKind.UnknownFlag, 2)?;
+    refused("(?i-)", RegexErrorKind.UnknownFlag, 4)?;
+    refused("(?P<a-b>x)", RegexErrorKind.InvalidGroupName, 4)?;
+    refused("(?<1>x)", RegexErrorKind.InvalidGroupName, 3)?;
+    refused("(?P<>x)", RegexErrorKind.InvalidGroupName, 4)?;
+    refused("(?P<n>a)(?P<n>b)", RegexErrorKind.DuplicateGroupName, 12)?;
+    refused("a(?=x)", RegexErrorKind.UnsupportedLookAround, 1)?;
+    refused("(?<!x)a", RegexErrorKind.UnsupportedLookAround, 0)?;
+    refused("(a)\\1", RegexErrorKind.UnsupportedBackreference, 3)?;
+    refused("(?P=n)", RegexErrorKind.UnsupportedBackreference, 0)?;
+    refused("\\pL", RegexErrorKind.UnsupportedUnicodeClass, 0)?;
+    refused("[\\p{L}]", RegexErrorKind.UnsupportedUnicodeClass, 1)?;
+    refused("[a[b]]", RegexErrorKind.UnsupportedClassSyntax, 2)?;
+    refused("[a&&b]", RegexErrorKind.UnsupportedClassSyntax, 2)?;
+    refused("[a--b]", RegexErrorKind.UnsupportedClassSyntax, 2)?;
+    var deep = String.create();
+    for (i in 0..129) {
+        deep.append("(")!;
+    }
+    refused(deep.view(), RegexErrorKind.NestingTooDeep, 128)?;
+    let e = Regex.compile("a(b").err()!;
+    var text = String.create();
+    e.describe(mut text)!;
+    Check.equalText("unclosed group at offset 1", text.view())?;
+    return Ok();
+}
+
+@test
+fn deepButAllowedNesting() -> Result<void, TestFailure> {
+    var pattern = String.create();
+    for (i in 0..128) {
+        pattern.append("(")!;
+    }
+    pattern.append("a")!;
+    for (i in 0..128) {
+        pattern.append(")")!;
+    }
+    let re = compiled(pattern.view());
+    let caps = re.captures("xa")!!;
+    Check.equalU64(129, caps.length() as u64)?;
+    Check.equalU64(1, caps.get(128)!.start as u64)?;
+    return Ok();
+}
+
+@test
+fn aRegexGoesToAnotherThread() -> Result<void, TestFailure> {
+    let re = compiled("^[a-z]+$");
+    let other = re.clone();
+    let worker = Thread.spawn(move () => other.isMatch("thread")!)!;
+    Check.isTrue(worker.join(), "matched on the other thread")?;
+    Check.isFalse(re.isMatch("Main")!, "and here")?;
+    return Ok();
+}

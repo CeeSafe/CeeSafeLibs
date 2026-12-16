@@ -1,0 +1,814 @@
+// The pattern's syntax: the common part of Rust's `regex` crate, parsed into a tree.
+//
+// The tree is kept flat: its nodes in one vector, a concatenation's and an alternation's children in another. The
+// parser recurses once for each group, and no deeper than `MAX_NESTING`, so a pattern cannot exhaust the stack.
+
+/// Why a pattern was refused.
+public enum RegexErrorKind {
+    /// A `(` without its `)`.
+    UnclosedGroup,
+    /// A `)` without its `(`.
+    UnopenedGroup,
+    /// A `[` without its `]`.
+    UnclosedClass,
+    /// A range in a class whose end comes before its start (`[z-a]`), or whose end is not one character (`[a-\d]`).
+    InvalidClassRange,
+    /// A `[:name:]` in a class that is not one of the POSIX classes.
+    UnknownClassName,
+    /// `*`, `+`, `?` or `{n}` with nothing to repeat: at the start, after `(` or `|`, or after another quantifier.
+    RepetitionMissing,
+    /// A `{` that does not hold a count: `{}`, `{x}`, `{,3}`, or `{3,2}` whose least is more than its most.
+    InvalidRepetitionCount,
+    /// A `{` without its `}`.
+    UnclosedRepetition,
+    /// A count above 100000.
+    RepetitionCountTooLarge,
+    /// A `\` before a character that has no escape, or a `\x`, `\u` or `\U` without a character's hex digits.
+    InvalidEscape,
+    /// A `\` at the end of the pattern.
+    IncompleteEscape,
+    /// A flag other than `i`, `m`, `s` and `U` in `(?…)`, or a flag group without flags.
+    UnknownFlag,
+    /// A group's name that is empty or has a character other than letters, digits and `_`, or starts with a digit.
+    InvalidGroupName,
+    /// Two groups with the same name.
+    DuplicateGroupName,
+    /// `(?=…)`, `(?!…)`, `(?<=…)` or `(?<!…)`: look-around cannot be matched in linear time.
+    UnsupportedLookAround,
+    /// `\1` or `(?P=name)`: a backreference cannot be matched in linear time.
+    UnsupportedBackreference,
+    /// `\p{…}` and `\P{…}`: Unicode's classes are not in this package.
+    UnsupportedUnicodeClass,
+    /// A class inside a class, `[a[b]]`, or a set operation in one, `&&`, `--` or `~~`.
+    UnsupportedClassSyntax,
+    /// Groups nested more than 128 deep.
+    NestingTooDeep,
+    /// A pattern that compiles to more than 100000 instructions, as `(a{1000}){1000}` would.
+    PatternTooLarge,
+    OutOfMemory,
+}
+
+impl RegexErrorKind {
+    /// What is wrong, in words.
+    public fn message(this) -> StringView => match (this) {
+        RegexErrorKind.UnclosedGroup => "unclosed group",
+        RegexErrorKind.UnopenedGroup => "unopened group",
+        RegexErrorKind.UnclosedClass => "unclosed character class",
+        RegexErrorKind.InvalidClassRange => "invalid character class range",
+        RegexErrorKind.UnknownClassName => "unknown POSIX class name",
+        RegexErrorKind.RepetitionMissing => "repetition operator missing expression",
+        RegexErrorKind.InvalidRepetitionCount => "invalid repetition count",
+        RegexErrorKind.UnclosedRepetition => "unclosed counted repetition",
+        RegexErrorKind.RepetitionCountTooLarge => "repetition count too large",
+        RegexErrorKind.InvalidEscape => "invalid escape",
+        RegexErrorKind.IncompleteEscape => "incomplete escape at the end of the pattern",
+        RegexErrorKind.UnknownFlag => "unknown flag",
+        RegexErrorKind.InvalidGroupName => "invalid group name",
+        RegexErrorKind.DuplicateGroupName => "duplicate group name",
+        RegexErrorKind.UnsupportedLookAround => "look-around is not supported",
+        RegexErrorKind.UnsupportedBackreference => "backreferences are not supported",
+        RegexErrorKind.UnsupportedUnicodeClass => "Unicode classes (\\p, \\P) are not supported",
+        RegexErrorKind.UnsupportedClassSyntax => "nested classes and class set operations are not supported",
+        RegexErrorKind.NestingTooDeep => "groups nested too deeply",
+        RegexErrorKind.PatternTooLarge => "pattern too large",
+        RegexErrorKind.OutOfMemory => "out of memory",
+    };
+}
+
+/// Where and why a pattern was refused.
+public struct RegexError {
+    public kind: RegexErrorKind;
+    /// Where in the pattern, in bytes from 0: the start of the construct that is wrong (the `(` of an unclosed group,
+    /// the `\` of an escape).
+    public offset: usize;
+
+    /// What is wrong, in words.
+    public fn message(borrow this) -> StringView => this.kind.message();
+
+    /// Appends the error as `unclosed group at offset 3` to `out`.
+    public fn describe(borrow this, out: borrow mut String) -> Result<void, AllocError> {
+        out.append(this.kind.message())?;
+        out.append(" at offset ")?;
+        out.appendNumber(this.offset)?;
+        return Ok();
+    }
+}
+
+/// The deepest groups may nest.
+const MAX_NESTING: u32 = 128;
+/// The largest count of a `{n,m}`.
+const MAX_COUNT: u32 = 100000;
+/// A repetition's `max` when it has none.
+const UNBOUNDED: u32 = 0xFFFF_FFFF;
+
+// The assertions, as `Look` nodes and instructions hold them.
+const LOOK_START: usize = 0;
+const LOOK_END: usize = 1;
+const LOOK_LINE_START: usize = 2;
+const LOOK_LINE_END: usize = 3;
+const LOOK_WORD: usize = 4;
+const LOOK_NOT_WORD: usize = 5;
+
+/// What the flags say where a part of the pattern is.
+struct Flags {
+    /// `i`: letters match in either case.
+    caseless: bool;
+    /// `m`: `^` and `$` match at the start and end of each line.
+    multiLine: bool;
+    /// `s`: `.` matches `\n` too.
+    dotAll: bool;
+    /// `U`: `*` is lazy and `*?` greedy, and so for the other quantifiers.
+    swapGreed: bool;
+}
+
+enum NodeKind {
+    Empty,
+    /// `a` is the character.
+    Char,
+    /// `a` is the class's index in `Ast.classes`.
+    Class,
+    /// `a` is one of the `LOOK_` constants.
+    Look,
+    /// `a` is the child, `b` the group's number.
+    Capture,
+    /// `a` is the child; `min`, `max` (or `UNBOUNDED`) and `greedy` say how often.
+    Repeat,
+    /// `b` children from `a` in `Ast.children`.
+    Concat,
+    /// `b` children from `a` in `Ast.children`, the first preferred.
+    Alternate,
+}
+
+struct Node {
+    kind: NodeKind;
+    a: usize;
+    b: usize;
+    min: u32;
+    max: u32;
+    greedy: bool;
+}
+
+/// A named group.
+struct GroupName {
+    name: String;
+    index: usize;
+}
+
+/// A parsed pattern.
+struct Ast {
+    nodes: Vector<Node>;
+    children: Vector<usize>;
+    classes: Vector<CharSet>;
+    /// The capturing groups, the whole match not counted.
+    groups: usize;
+    names: Vector<GroupName>;
+    root: usize;
+}
+
+fn parsePattern(pattern: StringView) -> Result<Ast, RegexError> {
+    var p = Parser {
+        text: pattern,
+        pos: 0,
+        depth: 0,
+        ast: Ast {
+            nodes: Vector<Node>.create(),
+            children: Vector<usize>.create(),
+            classes: Vector<CharSet>.create(),
+            groups: 0,
+            names: Vector<GroupName>.create(),
+            root: 0,
+        },
+    };
+    let flags = Flags { caseless: false, multiLine: false, dotAll: false, swapGreed: false };
+    let root = p.alternation(flags)?;
+    if (p.pos < p.text.length) {
+        return Err(RegexError { kind: RegexErrorKind.UnopenedGroup, offset: p.pos });
+    }
+    p.ast.root = root;
+    return Ok(p.ast);
+}
+
+struct Parser<region r> {
+    text: StringView<r>;
+    pos: usize;
+    depth: u32;
+    ast: Ast;
+
+    /// Branches separated by `|`, up to a `)` or the end.
+    fn alternation(borrow mut this, flags: Flags) -> Result<usize, RegexError> {
+        var f = flags;
+        var branches = Vector<usize>.create();
+        while (true) {
+            let branch = this.concat(mut f)?;
+            oom(branches.push(branch))?;
+            if (!this.peekIs('|')) {
+                break;
+            }
+            this.pos += 1;
+        }
+        if (branches.length == 1) {
+            return Ok(branches[0]);
+        }
+        return this.list(NodeKind.Alternate, branches);
+    }
+
+    /// Items one after the other, up to a `|`, a `)` or the end. A flag group without a colon changes `f` for the
+    /// rest of the enclosing group, its later branches included.
+    fn concat(borrow mut this, f: borrow mut Flags) -> Result<usize, RegexError> {
+        var items = Vector<usize>.create();
+        var repeatable = false;
+        while (this.pos < this.text.length) {
+            let start = this.pos;
+            let c = this.text[this.pos];
+            if (c == '|' || c == ')') {
+                break;
+            }
+            if (c == '*' || c == '+' || c == '?' || c == '{') {
+                if (!repeatable) {
+                    return Err(RegexError { kind: RegexErrorKind.RepetitionMissing, offset: start });
+                }
+                var min: u32 = 0;
+                var max: u32 = UNBOUNDED;
+                if (c == '{') {
+                    let (low, high) = this.counted()?;
+                    min = low;
+                    max = high;
+                } else {
+                    this.pos += 1;
+                    if (c == '+') {
+                        min = 1;
+                    } else if (c == '?') {
+                        max = 1;
+                    }
+                }
+                var greedy = true;
+                if (this.peekIs('?')) {
+                    this.pos += 1;
+                    greedy = false;
+                }
+                if (f.swapGreed) {
+                    greedy = !greedy;
+                }
+                let child = items.pop()!;
+                let node = this.node(Node {
+                    kind: NodeKind.Repeat,
+                    a: child,
+                    b: 0,
+                    min: min,
+                    max: max,
+                    greedy: greedy,
+                })?;
+                oom(items.push(node))?;
+                repeatable = false;
+                continue;
+            }
+            if (c == '(') {
+                match (this.group(f)?) {
+                    Some(node) => {
+                        oom(items.push(node))?;
+                        repeatable = true;
+                    }
+                    null => { repeatable = false; }
+                }
+                continue;
+            }
+            let item = this.atom(*f)?;
+            oom(items.push(item))?;
+            repeatable = true;
+        }
+        if (items.length == 0) {
+            return this.node(Node { kind: NodeKind.Empty, a: 0, b: 0, min: 0, max: 0, greedy: true });
+        }
+        if (items.length == 1) {
+            return Ok(items[0]);
+        }
+        return this.list(NodeKind.Concat, items);
+    }
+
+    /// `{n}`, `{n,}` or `{n,m}`, at its `{`.
+    fn counted(borrow mut this) -> Result<(u32, u32), RegexError> {
+        let open = this.pos;
+        this.pos += 1;
+        let min = this.decimal(open)?;
+        var max = min;
+        if (this.peekIs(',')) {
+            this.pos += 1;
+            max = if (this.peekIs('}')) UNBOUNDED else this.decimal(open)?;
+        }
+        if (this.pos >= this.text.length) {
+            return Err(RegexError { kind: RegexErrorKind.UnclosedRepetition, offset: open });
+        }
+        if (this.text[this.pos] != '}' || max < min) {
+            return Err(RegexError { kind: RegexErrorKind.InvalidRepetitionCount, offset: open });
+        }
+        this.pos += 1;
+        return Ok((min, max));
+    }
+
+    fn decimal(borrow mut this, open: usize) -> Result<u32, RegexError> {
+        let start = this.pos;
+        var value: u32 = 0;
+        while (this.pos < this.text.length && this.text[this.pos] >= '0' && this.text[this.pos] <= '9') {
+            if (value > MAX_COUNT) {
+                return Err(RegexError { kind: RegexErrorKind.RepetitionCountTooLarge, offset: open });
+            }
+            value = value * 10 + (this.text[this.pos] - '0') as u32;
+            this.pos += 1;
+        }
+        if (this.pos == start) {
+            if (this.pos >= this.text.length) {
+                return Err(RegexError { kind: RegexErrorKind.UnclosedRepetition, offset: open });
+            }
+            return Err(RegexError { kind: RegexErrorKind.InvalidRepetitionCount, offset: open });
+        }
+        if (value > MAX_COUNT) {
+            return Err(RegexError { kind: RegexErrorKind.RepetitionCountTooLarge, offset: open });
+        }
+        return Ok(value);
+    }
+
+    /// A group at its `(`; null for a group of flags alone, `(?i)`, which changes `f`.
+    fn group(borrow mut this, f: borrow mut Flags) -> Result<usize?, RegexError> {
+        let open = this.pos;
+        this.pos += 1;
+        var capture = true;
+        var inner = *f;
+        var nameStart: usize = 0;
+        var nameEnd: usize = 0;
+        if (this.peekIs('?')) {
+            this.pos += 1;
+            if (this.pos >= this.text.length) {
+                return Err(RegexError { kind: RegexErrorKind.UnclosedGroup, offset: open });
+            }
+            let c = this.text[this.pos];
+            if (c == ':') {
+                this.pos += 1;
+                capture = false;
+            } else if (c == '=' || c == '!') {
+                return Err(RegexError { kind: RegexErrorKind.UnsupportedLookAround, offset: open });
+            } else if (c == '<' || c == 'P') {
+                if (c == 'P') {
+                    this.pos += 1;
+                    if (this.peekIs('=') || this.peekIs('>')) {
+                        return Err(RegexError { kind: RegexErrorKind.UnsupportedBackreference, offset: open });
+                    }
+                    if (!this.peekIs('<')) {
+                        return Err(RegexError { kind: RegexErrorKind.UnknownFlag, offset: this.pos - 1 });
+                    }
+                } else if (this.pos + 1 < this.text.length &&
+                    (this.text[this.pos + 1] == '=' || this.text[this.pos + 1] == '!')) {
+                    return Err(RegexError { kind: RegexErrorKind.UnsupportedLookAround, offset: open });
+                }
+                this.pos += 1;
+                nameStart = this.pos;
+                while (this.pos < this.text.length && this.text[this.pos] != '>') {
+                    let b = this.text[this.pos];
+                    let letter = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_';
+                    let digit = b >= '0' && b <= '9';
+                    if (!letter && !(digit && this.pos > nameStart)) {
+                        return Err(RegexError { kind: RegexErrorKind.InvalidGroupName, offset: nameStart });
+                    }
+                    this.pos += 1;
+                }
+                if (this.pos >= this.text.length) {
+                    return Err(RegexError { kind: RegexErrorKind.UnclosedGroup, offset: open });
+                }
+                if (this.pos == nameStart) {
+                    return Err(RegexError { kind: RegexErrorKind.InvalidGroupName, offset: nameStart });
+                }
+                nameEnd = this.pos;
+                this.pos += 1;
+                let name = this.text[nameStart..nameEnd];
+                for (i in 0..this.ast.names.length) {
+                    if (this.ast.names[i].name.view() == name) {
+                        return Err(RegexError { kind: RegexErrorKind.DuplicateGroupName, offset: nameStart });
+                    }
+                }
+            } else {
+                // Flags: `(?im-s)` for the rest of the group, `(?im-s:…)` for what follows the colon.
+                var on = true;
+                var seen = false;
+                while (true) {
+                    if (this.pos >= this.text.length) {
+                        return Err(RegexError { kind: RegexErrorKind.UnclosedGroup, offset: open });
+                    }
+                    let flag = this.text[this.pos];
+                    if (flag == ')' || flag == ':') {
+                        // A group of flags needs one, and a `-` needs one after it.
+                        if (!seen || this.text[this.pos - 1] == '-') {
+                            return Err(RegexError { kind: RegexErrorKind.UnknownFlag, offset: this.pos });
+                        }
+                        break;
+                    }
+                    if (flag == '-' && on) {
+                        on = false;
+                    } else if (flag == 'i') {
+                        inner.caseless = on;
+                    } else if (flag == 'm') {
+                        inner.multiLine = on;
+                    } else if (flag == 's') {
+                        inner.dotAll = on;
+                    } else if (flag == 'U') {
+                        inner.swapGreed = on;
+                    } else {
+                        return Err(RegexError { kind: RegexErrorKind.UnknownFlag, offset: this.pos });
+                    }
+                    if (flag != '-') {
+                        seen = true;
+                    }
+                    this.pos += 1;
+                }
+                if (this.text[this.pos] == ')') {
+                    this.pos += 1;
+                    *f = inner;
+                    return Ok(null);
+                }
+                this.pos += 1;
+                capture = false;
+            }
+        }
+        this.depth += 1;
+        if (this.depth > MAX_NESTING) {
+            return Err(RegexError { kind: RegexErrorKind.NestingTooDeep, offset: open });
+        }
+        var index: usize = 0;
+        if (capture) {
+            this.ast.groups += 1;
+            index = this.ast.groups;
+            if (nameEnd > nameStart) {
+                let name = oom(String.from(this.text[nameStart..nameEnd]))?;
+                oom(this.ast.names.push(GroupName { name: name, index: index }))?;
+            }
+        }
+        let child = this.alternation(inner)?;
+        this.depth -= 1;
+        if (!this.peekIs(')')) {
+            return Err(RegexError { kind: RegexErrorKind.UnclosedGroup, offset: open });
+        }
+        this.pos += 1;
+        if (!capture) {
+            return Ok(Some(child));
+        }
+        let node = this.node(Node { kind: NodeKind.Capture, a: child, b: index, min: 0, max: 0, greedy: true })?;
+        return Ok(Some(node));
+    }
+
+    /// A character, a class, `.`, an assertion or an escape.
+    fn atom(borrow mut this, f: Flags) -> Result<usize, RegexError> {
+        let c = this.text[this.pos];
+        if (c == '[') {
+            return this.class(f);
+        }
+        if (c == '.') {
+            this.pos += 1;
+            var set = CharSet.create();
+            if (f.dotAll) {
+                oom(set.add(0, MAX_CHAR))?;
+            } else {
+                oom(set.add(0, 0x09))?;
+                oom(set.add(0x0B, MAX_CHAR))?;
+            }
+            return this.classNode(set);
+        }
+        if (c == '^') {
+            this.pos += 1;
+            return this.look(if (f.multiLine) LOOK_LINE_START else LOOK_START);
+        }
+        if (c == '$') {
+            this.pos += 1;
+            return this.look(if (f.multiLine) LOOK_LINE_END else LOOK_END);
+        }
+        if (c == '\\') {
+            return this.escape(f);
+        }
+        let ch = this.char();
+        return this.literal(ch, f);
+    }
+
+    /// An escape outside a class, at its `\`.
+    fn escape(borrow mut this, f: Flags) -> Result<usize, RegexError> {
+        let start = this.pos;
+        this.pos += 1;
+        if (this.pos >= this.text.length) {
+            return Err(RegexError { kind: RegexErrorKind.IncompleteEscape, offset: start });
+        }
+        let c = this.text[this.pos];
+        if (isPerlClass(c)) {
+            this.pos += 1;
+            var set = CharSet.create();
+            this.perlClass(c, mut set)?;
+            return this.classNode(set);
+        }
+        if (c == 'b') {
+            this.pos += 1;
+            return this.look(LOOK_WORD);
+        }
+        if (c == 'B') {
+            this.pos += 1;
+            return this.look(LOOK_NOT_WORD);
+        }
+        if (c == 'A') {
+            this.pos += 1;
+            return this.look(LOOK_START);
+        }
+        if (c == 'z') {
+            this.pos += 1;
+            return this.look(LOOK_END);
+        }
+        let ch = this.escapedChar(start)?;
+        return this.literal(ch, f);
+    }
+
+    /// The character an escape stands for, after its `\` (at `start`): `\n`, `\x41`, `\u{1F600}`, `\.`.
+    fn escapedChar(borrow mut this, start: usize) -> Result<u32, RegexError> {
+        let c = this.text[this.pos];
+        if (c == 'p' || c == 'P') {
+            return Err(RegexError { kind: RegexErrorKind.UnsupportedUnicodeClass, offset: start });
+        }
+        if (c >= '0' && c <= '9') {
+            return Err(RegexError {
+                kind: if (c == '0') RegexErrorKind.InvalidEscape else RegexErrorKind.UnsupportedBackreference,
+                offset: start,
+            });
+        }
+        if (c == 'x' || c == 'u' || c == 'U') {
+            let digits: usize = if (c == 'x') 2 else if (c == 'u') 4 else 8;
+            this.pos += 1;
+            return this.hex(digits, start);
+        }
+        let simple: u32 = match (c) {
+            'n' => 0x0A,
+            't' => 0x09,
+            'r' => 0x0D,
+            'f' => 0x0C,
+            'v' => 0x0B,
+            'a' => 0x07,
+            _ => 0,
+        };
+        if (simple != 0) {
+            this.pos += 1;
+            return Ok(simple);
+        }
+        // Any ASCII punctuation or a space stands for itself, but `<` and `>`, which Rust keeps for word boundaries.
+        let punctuation = (c >= '!' && c <= '/') || (c >= ':' && c <= '@') || (c >= '[' && c <= '`') ||
+            (c >= '{' && c <= '~') || c == ' ';
+        if (punctuation && c != '<' && c != '>') {
+            this.pos += 1;
+            return Ok(c as u32);
+        }
+        return Err(RegexError { kind: RegexErrorKind.InvalidEscape, offset: start });
+    }
+
+    /// `digits` hex digits, or one to eight in braces, after the `x`, `u` or `U`.
+    fn hex(borrow mut this, digits: usize, start: usize) -> Result<u32, RegexError> {
+        var braced = false;
+        if (this.peekIs('{')) {
+            braced = true;
+            this.pos += 1;
+        }
+        var value: u32 = 0;
+        var count: usize = 0;
+        while (this.pos < this.text.length && (braced || count < digits)) {
+            let b = this.text[this.pos];
+            var d: u32 = 0;
+            if (b >= '0' && b <= '9') {
+                d = (b - '0') as u32;
+            } else if (b >= 'a' && b <= 'f') {
+                d = (b - 'a' + 10) as u32;
+            } else if (b >= 'A' && b <= 'F') {
+                d = (b - 'A' + 10) as u32;
+            } else {
+                break;
+            }
+            if (count == 8) {
+                return Err(RegexError { kind: RegexErrorKind.InvalidEscape, offset: start });
+            }
+            value = value * 16 + d;
+            count += 1;
+            this.pos += 1;
+        }
+        if (braced) {
+            if (!this.peekIs('}') || count == 0) {
+                return Err(RegexError { kind: RegexErrorKind.InvalidEscape, offset: start });
+            }
+            this.pos += 1;
+        } else if (count < digits) {
+            return Err(RegexError { kind: RegexErrorKind.InvalidEscape, offset: start });
+        }
+        if (value > MAX_CHAR || (value >= 0xD800 && value <= 0xDFFF)) {
+            return Err(RegexError { kind: RegexErrorKind.InvalidEscape, offset: start });
+        }
+        return Ok(value);
+    }
+
+    /// The characters of `\d`, `\D`, `\w`, `\W`, `\s` or `\S`, added to `set`.
+    fn perlClass(borrow this, c: u8, set: borrow mut CharSet) -> Result<void, RegexError> {
+        var named = CharSet.create();
+        let name = if (c == 'd' || c == 'D') "digit" else if (c == 'w' || c == 'W') "word" else "space";
+        let _ = oom(namedClass(name, mut named))?;
+        named.canonicalize();
+        if (c == 'D' || c == 'W' || c == 'S') {
+            oom(named.negate())?;
+        }
+        return oom(set.addSet(named));
+    }
+
+    /// A bracketed class, at its `[`.
+    fn class(borrow mut this, f: Flags) -> Result<usize, RegexError> {
+        let open = this.pos;
+        this.pos += 1;
+        var negated = false;
+        if (this.peekIs('^')) {
+            negated = true;
+            this.pos += 1;
+        }
+        var set = CharSet.create();
+        // `\d`, `\w` and `\s` are kept apart from the rest: they are not case folded, so that `(?i)[^\W]` is the
+        // word characters, as in Rust's `regex`, whose Unicode classes are closed under case folding already.
+        var perl = CharSet.create();
+        var first = true;
+        while (true) {
+            if (this.pos >= this.text.length) {
+                return Err(RegexError { kind: RegexErrorKind.UnclosedClass, offset: open });
+            }
+            let item = this.pos;
+            let c = this.text[this.pos];
+            if (c == ']' && !first) {
+                this.pos += 1;
+                break;
+            }
+            first = false;
+            let next: u8 = if (this.pos + 1 < this.text.length) this.text[this.pos + 1] else 0;
+            if (c == '[') {
+                if (next != ':') {
+                    return Err(RegexError { kind: RegexErrorKind.UnsupportedClassSyntax, offset: item });
+                }
+                this.posixClass(mut set, f.caseless)?;
+                continue;
+            }
+            if ((c == '&' || c == '~' || c == '-') && next == c) {
+                return Err(RegexError { kind: RegexErrorKind.UnsupportedClassSyntax, offset: item });
+            }
+            var lo: u32 = 0;
+            if (c == '\\') {
+                if (isPerlClass(next)) {
+                    this.pos += 2;
+                    this.perlClass(next, mut perl)?;
+                    continue;
+                }
+                this.pos += 1;
+                if (this.pos >= this.text.length) {
+                    return Err(RegexError { kind: RegexErrorKind.IncompleteEscape, offset: item });
+                }
+                lo = this.escapedChar(item)?;
+            } else {
+                lo = this.char();
+            }
+            var hi = lo;
+            if (this.peekIs('-') && this.pos + 1 < this.text.length && this.text[this.pos + 1] != ']') {
+                if (this.text[this.pos + 1] == '-') {
+                    return Err(RegexError { kind: RegexErrorKind.UnsupportedClassSyntax, offset: this.pos });
+                }
+                this.pos += 1;
+                let end = this.text[this.pos];
+                if (end == '[') {
+                    return Err(RegexError { kind: RegexErrorKind.InvalidClassRange, offset: item });
+                }
+                if (end == '\\') {
+                    let escaped = this.pos;
+                    this.pos += 1;
+                    if (this.pos >= this.text.length) {
+                        return Err(RegexError { kind: RegexErrorKind.IncompleteEscape, offset: escaped });
+                    }
+                    if (isPerlClass(this.text[this.pos])) {
+                        return Err(RegexError { kind: RegexErrorKind.InvalidClassRange, offset: item });
+                    }
+                    hi = this.escapedChar(escaped)?;
+                } else {
+                    hi = this.char();
+                }
+                if (hi < lo) {
+                    return Err(RegexError { kind: RegexErrorKind.InvalidClassRange, offset: item });
+                }
+            }
+            oom(set.add(lo, hi))?;
+        }
+        if (f.caseless) {
+            oom(set.caseFold())?;
+        }
+        oom(set.addSet(perl))?;
+        set.canonicalize();
+        if (negated) {
+            oom(set.negate())?;
+        }
+        return this.classNode(set);
+    }
+
+    /// `[:alpha:]` or `[:^alpha:]` inside a class, at its `[`; under `i` its cases are added before `^` negates it,
+    /// as Rust's `regex` does.
+    fn posixClass(borrow mut this, set: borrow mut CharSet, caseless: bool) -> Result<void, RegexError> {
+        let open = this.pos;
+        this.pos += 2;
+        var negated = false;
+        if (this.peekIs('^')) {
+            negated = true;
+            this.pos += 1;
+        }
+        let nameStart = this.pos;
+        while (this.pos < this.text.length && this.text[this.pos] >= 'a' && this.text[this.pos] <= 'z') {
+            this.pos += 1;
+        }
+        let nameEnd = this.pos;
+        if (!this.peekIs(':') || this.pos + 1 >= this.text.length || this.text[this.pos + 1] != ']') {
+            return Err(RegexError { kind: RegexErrorKind.UnknownClassName, offset: open });
+        }
+        this.pos += 2;
+        var named = CharSet.create();
+        if (!oom(namedClass(this.text[nameStart..nameEnd], mut named))?) {
+            return Err(RegexError { kind: RegexErrorKind.UnknownClassName, offset: open });
+        }
+        if (caseless) {
+            oom(named.caseFold())?;
+        } else {
+            named.canonicalize();
+        }
+        if (negated) {
+            oom(named.negate())?;
+        }
+        return oom(set.addSet(named));
+    }
+
+    /// The character at `pos` (the pattern is UTF-8), stepped over.
+    fn char(borrow mut this) -> u32 {
+        let (c, width) = decodeChar(this.text.bytes(), this.pos);
+        this.pos += width;
+        return c;
+    }
+
+    /// A character, or under `i` the class of its cases.
+    fn literal(borrow mut this, c: u32, f: Flags) -> Result<usize, RegexError> {
+        if (f.caseless) {
+            var set = CharSet.create();
+            oom(set.add(c, c))?;
+            oom(set.caseFold())?;
+            if (set.single().isNull()) {
+                return this.classNode(set);
+            }
+        }
+        return this.node(Node { kind: NodeKind.Char, a: c as usize, b: 0, min: 0, max: 0, greedy: true });
+    }
+
+    fn classNode(borrow mut this, set: CharSet) -> Result<usize, RegexError> {
+        let index = this.ast.classes.length;
+        oom(this.ast.classes.push(set))?;
+        return this.node(Node { kind: NodeKind.Class, a: index, b: 0, min: 0, max: 0, greedy: true });
+    }
+
+    fn look(borrow mut this, which: usize) -> Result<usize, RegexError> =>
+        this.node(Node { kind: NodeKind.Look, a: which, b: 0, min: 0, max: 0, greedy: true });
+
+    fn list(borrow mut this, kind: NodeKind, items: borrow Vector<usize>) -> Result<usize, RegexError> {
+        let start = this.ast.children.length;
+        for (i in 0..items.length) {
+            oom(this.ast.children.push(items[i]))?;
+        }
+        return this.node(Node { kind: kind, a: start, b: items.length, min: 0, max: 0, greedy: true });
+    }
+
+    fn node(borrow mut this, n: Node) -> Result<usize, RegexError> {
+        let index = this.ast.nodes.length;
+        oom(this.ast.nodes.push(n))?;
+        return Ok(index);
+    }
+
+    fn peekIs(borrow this, b: u8) -> bool => this.pos < this.text.length && this.text[this.pos] == b;
+}
+
+/// A failed allocation as the pattern's error.
+fn oom<T>(outcome: Result<T, AllocError>) -> Result<T, RegexError> {
+    match (outcome) {
+        Ok(v) => { return Ok(v); }
+        Err(_) => { return Err(RegexError { kind: RegexErrorKind.OutOfMemory, offset: 0 }); }
+    }
+}
+
+fn isPerlClass(c: u8) -> bool => c == 'd' || c == 'D' || c == 'w' || c == 'W' || c == 's' || c == 'S';
+
+/// The character that starts at `at` in UTF-8 `bytes`, and its length in bytes.
+fn decodeChar(bytes: Slice<u8>, at: usize) -> (u32, usize) {
+    let b = bytes[at];
+    if (b < 0x80) {
+        return (b as u32, 1);
+    }
+    if (b < 0xE0) {
+        return (((b & 0x1F) as u32) << 6 | (bytes[at + 1] & 0x3F) as u32, 2);
+    }
+    if (b < 0xF0) {
+        return (((b & 0x0F) as u32) << 12 | ((bytes[at + 1] & 0x3F) as u32) << 6 | (bytes[at + 2] & 0x3F) as u32, 3);
+    }
+    return (
+        ((b & 0x07) as u32) << 18 | ((bytes[at + 1] & 0x3F) as u32) << 12 | ((bytes[at + 2] & 0x3F) as u32) << 6 |
+            (bytes[at + 3] & 0x3F) as u32,
+        4,
+    );
+}

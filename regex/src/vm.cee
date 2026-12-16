@@ -1,0 +1,228 @@
+// The Pike VM: every thread of the program advances over the text together, one character at a time, so a search
+// takes time proportional to the text's length times the program's, whatever the pattern, and never backtracks.
+//
+// Threads are kept in priority order, and a state reached twice at one position keeps only its first thread: the
+// one a backtracking matcher would have tried first. So the match found is the leftmost, and among those the one
+// Perl, Python and Rust's `regex` find (leftmost-first). All the memory a search needs is taken when the `Vm` is
+// made; a search itself allocates nothing.
+
+/// The threads at one position: which states, in priority order, and the slots each has saved.
+struct Threads {
+    /// The states, in priority order.
+    dense: Vector<u32>;
+    /// Where each state is in `dense`, if it is there.
+    sparse: Vector<u32>;
+    length: usize;
+    /// `stride` slots for each state.
+    slots: Vector<usize>;
+    /// How many states have been added, over every search: the work done, which the tests check is linear.
+    visits: u64;
+
+    fn create(states: usize, stride: usize) -> Result<Threads, AllocError> {
+        var dense = Vector<u32>.create();
+        dense.resize(states, 0)?;
+        var sparse = Vector<u32>.create();
+        sparse.resize(states, 0)?;
+        var slots = Vector<usize>.create();
+        slots.resize(states * stride, 0)?;
+        return Ok(Threads { dense: dense, sparse: sparse, length: 0, slots: slots, visits: 0 });
+    }
+
+    /// Adds `state`; false when it is there already.
+    fn insert(borrow mut this, state: u32) -> bool {
+        let i = this.sparse[state as usize] as usize;
+        if (i < this.length && this.dense[i] == state) {
+            return false;
+        }
+        this.dense[this.length] = state;
+        this.sparse[state as usize] = truncate<u32>(this.length);
+        this.length += 1;
+        this.visits += 1;
+        return true;
+    }
+}
+
+/// A step of the closure's work: a state to explore, or a slot to put back as it was.
+struct Frame {
+    restore: bool;
+    /// The state, or the slot.
+    at: usize;
+    /// The slot's old value.
+    value: usize;
+}
+
+/// What a search needs. Slots hold a position plus one, so 0 is a group that did not take part.
+struct Vm {
+    /// Slots kept for each thread: 0 to know only whether there is a match, 2 for where, all for the groups.
+    stride: usize;
+    current: Threads;
+    next: Threads;
+    stack: Vector<Frame>;
+    /// The slots of the thread being followed through a closure.
+    scratch: Vector<usize>;
+    /// The slots of the match found.
+    found: Vector<usize>;
+
+    fn create(program: borrow Program, stride: usize) -> Result<Vm, AllocError> {
+        let states = program.insts.length;
+        var stack = Vector<Frame>.create();
+        // Each state is explored once a list, and pushes one frame at most.
+        stack.resize(states + 1, Frame { restore: false, at: 0, value: 0 })?;
+        var scratch = Vector<usize>.create();
+        scratch.resize(stride, 0)?;
+        var found = Vector<usize>.create();
+        found.resize(stride, 0)?;
+        return Ok(Vm {
+            stride: stride,
+            current: Threads.create(states, stride)?,
+            next: Threads.create(states, stride)?,
+            stack: stack,
+            scratch: scratch,
+            found: found,
+        });
+    }
+
+    /// Searches `text` from `start` for the leftmost-first match; its slots are then in `found`. With `earliest`, it
+    /// stops at the first match state reached, which says whether there is one but not where it ends.
+    fn search(borrow mut this, program: borrow Program, text: Slice<u8>, start: usize, earliest: bool) -> bool {
+        this.current.length = 0;
+        this.next.length = 0;
+        var matched = false;
+        var at = start;
+        let end = text.length;
+        while (true) {
+            if (this.current.length == 0 && (matched || (program.anchored && at > start))) {
+                break;
+            }
+            if (!matched && (!program.anchored || at == start)) {
+                // A new thread for a match that starts here, after every older one.
+                this.scratch.viewMut().fill(0);
+                closure(mut this.current, mut this.stack, mut this.scratch, program, text, at, 0);
+            }
+            var c: u32 = NO_CHAR;
+            var width: usize = 0;
+            if (at < end) {
+                let (decoded, length) = decodeChar(text, at);
+                c = decoded;
+                width = length;
+            }
+            let stride = this.stride;
+            for (i in 0..this.current.length) {
+                let state = this.current.dense[i] as usize;
+                let inst = program.insts[state];
+                var advance = false;
+                match (inst.op) {
+                    Op.Match => {
+                        this.found.viewMut().copyFrom(
+                            this.current.slots.view()[state * stride..state * stride + stride],
+                        );
+                        matched = true;
+                        if (earliest) {
+                            return true;
+                        }
+                        // The threads after this one have less priority: they are dropped.
+                        break;
+                    }
+                    Op.Char => { advance = c == inst.x; }
+                    Op.Class => {
+                        advance = c != NO_CHAR &&
+                            rangesContain(program.ranges.view()[inst.x as usize..(inst.x + inst.y) as usize], c);
+                    }
+                    _ => {}
+                }
+                if (advance) {
+                    this.scratch.viewMut().copyFrom(this.current.slots.view()[state * stride..state * stride + stride]);
+                    closure(mut this.next, mut this.stack, mut this.scratch, program, text, at + width, state + 1);
+                }
+            }
+            if (at >= end) {
+                break;
+            }
+            swap(mut this.current, mut this.next);
+            this.next.length = 0;
+            at += width;
+        }
+        return matched;
+    }
+}
+
+/// No character: the end of the text.
+const NO_CHAR: u32 = 0xFFFF_FFFF;
+
+/// Adds to `list` every state that `state` reaches at `at` without reading a character, in priority order, with the
+/// slots in `slots` and those it saves on the way. `slots` is as it was when it returns.
+fn closure(
+    list: borrow mut Threads,
+    stack: borrow mut Vector<Frame>,
+    slots: borrow mut Vector<usize>,
+    program: borrow Program,
+    text: Slice<u8>,
+    at: usize,
+    state: usize,
+) {
+    let stride = slots.length;
+    var top: usize = 1;
+    stack[0] = Frame { restore: false, at: state, value: 0 };
+    while (top > 0) {
+        top -= 1;
+        let frame = stack[top];
+        if (frame.restore) {
+            slots[frame.at] = frame.value;
+            continue;
+        }
+        var pc = frame.at;
+        while (true) {
+            if (!list.insert(truncate<u32>(pc))) {
+                break;
+            }
+            let inst = program.insts[pc];
+            match (inst.op) {
+                Op.Jump => { pc = inst.x as usize; }
+                Op.Split => {
+                    stack[top] = Frame { restore: false, at: inst.y as usize, value: 0 };
+                    top += 1;
+                    pc = inst.x as usize;
+                }
+                Op.Save => {
+                    let slot = inst.x as usize;
+                    if (slot < stride) {
+                        stack[top] = Frame { restore: true, at: slot, value: slots[slot] };
+                        top += 1;
+                        slots[slot] = at + 1;
+                    }
+                    pc += 1;
+                }
+                Op.Look => {
+                    if (!holds(inst.x as usize, text, at)) {
+                        break;
+                    }
+                    pc += 1;
+                }
+                _ => {
+                    // A state that reads a character, or the match: it keeps the slots it has.
+                    list.slots.viewMut()[pc * stride..pc * stride + stride].copyFrom(slots.view());
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// Whether the assertion `look` holds at `at` in `text`.
+fn holds(look: usize, text: Slice<u8>, at: usize) -> bool {
+    if (look == LOOK_START) {
+        return at == 0;
+    }
+    if (look == LOOK_END) {
+        return at == text.length;
+    }
+    if (look == LOOK_LINE_START) {
+        return at == 0 || text[at - 1] == '\n';
+    }
+    if (look == LOOK_LINE_END) {
+        return at == text.length || text[at] == '\n';
+    }
+    let before = at > 0 && isWordByte(text[at - 1]);
+    let after = at < text.length && isWordByte(text[at]);
+    return if (look == LOOK_WORD) before != after else before == after;
+}

@@ -1,0 +1,89 @@
+// Patterns that make a backtracking matcher take exponential or quadratic time take linear time here: the work is
+// counted (states added, over the whole search) and must stay below the text's length times the program's.
+
+/// Runs `pattern` over `text` with every kind of search, and checks that each added at most `length × states`
+/// states; returns whether it matched.
+fn linear(pattern: StringView, text: StringView) -> Result<bool, TestFailure> {
+    let re = Regex.compile(pattern)!;
+    let program = re.program.get();
+    let states = program.insts.length as u64;
+    let bound = (text.length as u64 + 1) * states;
+    var vm = Vm.create(program, 2 * program.groups)!;
+    let found = vm.search(program, text.bytes(), 0, false);
+    let visits = vm.current.visits + vm.next.visits;
+    if (visits > bound) {
+        Console.formatLine("{pattern}: {visits} states added, more than {bound}");
+        return Err(Check.fail("not linear").err()!);
+    }
+    // And through the API, which must finish.
+    let _ = re.isMatch(text)!;
+    let _ = re.findAll(text)!;
+    return Ok(found);
+}
+
+fn repeated(piece: StringView, count: usize, tail: StringView) -> String {
+    var s = String.create();
+    for (i in 0..count) {
+        s.append(piece)!;
+    }
+    s.append(tail)!;
+    return s;
+}
+
+@test
+fn nestedStarsWithoutMatch() -> Result<void, TestFailure> {
+    let text = repeated("a", 10000, "");
+    Check.isFalse(linear("(a*)*b", text.view())?, "(a*)*b on 10000 a's")?;
+    Check.isFalse(linear("(a+)+b", text.view())?, "(a+)+b")?;
+    Check.isFalse(linear("(a|a)*b", text.view())?, "(a|a)*b")?;
+    Check.isFalse(linear("(a|aa)*b", text.view())?, "(a|aa)*b")?;
+    Check.isFalse(linear("(a?){50}a{50}b", text.view())?, "(a?){50}a{50}b")?;
+    Check.isFalse(linear("(.*)*b", text.view())?, "(.*)*b")?;
+    return Ok();
+}
+
+@test
+fn nestedStarsWithMatch() -> Result<void, TestFailure> {
+    let text = repeated("a", 10000, "b");
+    Check.isTrue(linear("(a*)*b", text.view())?, "(a*)*b on 10000 a's and b")?;
+    Check.isTrue(linear("^(a+)+$", text.view())? == false, "^(a+)+$ with a b at the end")?;
+    let xs = repeated("x", 10000, "");
+    Check.isFalse(linear("(x+x+)+y", xs.view())?, "(x+x+)+y")?;
+    Check.isFalse(linear("^(\\w+\\s?)*$", repeated("word ", 2000, "!").view())?, "words then !")?;
+    return Ok();
+}
+
+@test
+fn emailLikeOnALongText() -> Result<void, TestFailure> {
+    let text = repeated("a.", 5000, "@");
+    Check.isFalse(
+        linear(
+            "^([a-zA-Z0-9])(([\\-.]|[_]+)?([a-zA-Z0-9]+))*(@){1}[a-z0-9]+[.]{1}(([a-z]{2,3})|([a-z]{2,3}[.]{1}[a-z]{2,3}))$",
+            text.view(),
+        )?,
+        "email",
+    )?;
+    return Ok();
+}
+
+@test
+fn unanchoredSearchIsLinear() -> Result<void, TestFailure> {
+    // A search for a pattern that fails late at every start is quadratic in a backtracking matcher.
+    let text = repeated("a", 20000, "");
+    Check.isFalse(linear("a{100}b", text.view())?, "a{100}b")?;
+    Check.isFalse(linear("a*a*a*a*a*b", text.view())?, "a*a*a*a*a*b")?;
+    return Ok();
+}
+
+@test
+fn bigCountsAreRefused() -> Result<void, TestFailure> {
+    match (Regex.compile("(a{1000}){1000}")) {
+        Ok(_) => { return Check.fail("a million instructions were accepted"); }
+        Err(e) => { Check.isTrue(e.kind == RegexErrorKind.PatternTooLarge, "too large")?; }
+    }
+    match (Regex.compile("((((((((((a*)*)*)*)*)*)*)*)*)*)*")) {
+        Ok(re) => { Check.isTrue(re.isMatch("aaa")!, "nested stars match")?; }
+        Err(_) => { return Check.fail("nested stars refused"); }
+    }
+    return Ok();
+}

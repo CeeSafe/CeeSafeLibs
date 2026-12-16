@@ -1,0 +1,9 @@
+[package]
+name = "rust-oracle"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+# Checks tests/cases.txt against Rust's regex crate: `cargo run --release -- ../../tests/cases.txt`.
+[dependencies]
+regex = "1"

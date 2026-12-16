@@ -1,0 +1,251 @@
+// From the tree to a program for the Pike VM (vm.cee): Thompson's construction, one instruction at a time.
+//
+// The whole pattern is `Save 0`, the pattern, `Save 1`, `Match`; group `n` saves slots `2n` and `2n + 1`. A `Split`
+// tries its `x` before its `y`, which is how alternation and greediness are ordered.
+
+enum Op {
+    /// The character `x`.
+    Char,
+    /// One of the `y` ranges from `x` in `Program.ranges`.
+    Class,
+    /// Go on at `x`, then at `y` with less priority.
+    Split,
+    /// Go on at `x`.
+    Jump,
+    /// The position into slot `x`.
+    Save,
+    /// The assertion `x` (a `LOOK_` constant) must hold here.
+    Look,
+    Match,
+}
+
+struct Inst {
+    op: Op;
+    x: u32;
+    y: u32;
+}
+
+/// The most instructions a pattern may compile to.
+const MAX_INSTRUCTIONS: usize = 100000;
+
+/// A compiled pattern, shared by a `Regex` and its clones, iterators and captures.
+struct Program {
+    insts: Vector<Inst>;
+    ranges: Vector<CharRange>;
+    /// The groups with the whole match: slots are twice as many.
+    groups: usize;
+    names: Vector<GroupName>;
+    /// Every match starts at the start of the text (the pattern begins with `\A`, or `^` without `m`).
+    anchored: bool;
+    /// The pattern as given.
+    source: String;
+}
+
+fn compileProgram(pattern: StringView) -> Result<Program, RegexError> {
+    let ast = parsePattern(pattern)?;
+    var c = Compiler {
+        insts: Vector<Inst>.create(),
+        ranges: Vector<CharRange>.create(),
+        classStart: Vector<u32>.create(),
+    };
+    // Every class's ranges once, whatever the number of copies of its node.
+    for (i in 0..ast.classes.length) {
+        oom(c.classStart.push(truncate<u32>(c.ranges.length)))?;
+        let set = borrow ast.classes[i];
+        for (k in 0..set.ranges.length) {
+            oom(c.ranges.push(set.ranges[k]))?;
+        }
+    }
+    c.push(Op.Save, 0, 0)?;
+    c.emit(ast, ast.root)?;
+    c.push(Op.Save, 1, 0)?;
+    c.push(Op.Match, 0, 0)?;
+    let anchored = startsAnchored(ast, ast.root);
+    let source = oom(String.from(pattern))?;
+    return Ok(Program {
+        insts: c.insts,
+        ranges: c.ranges,
+        groups: ast.groups + 1,
+        names: ast.names,
+        anchored: anchored,
+        source: source,
+    });
+}
+
+/// Whether every match of `node` must start at the start of the text.
+fn startsAnchored(ast: borrow Ast, node: usize) -> bool {
+    var at = node;
+    while (true) {
+        let n = ast.nodes[at];
+        match (n.kind) {
+            NodeKind.Look => { return n.a == LOOK_START; }
+            NodeKind.Capture => { at = n.a; }
+            NodeKind.Concat => { at = ast.children[n.a]; }
+            NodeKind.Repeat => {
+                if (n.min == 0) {
+                    return false;
+                }
+                at = n.a;
+            }
+            _ => { return false; }
+        }
+    }
+    return false;
+}
+
+/// Whether `node` can match the empty text.
+fn canBeEmpty(ast: borrow Ast, node: usize) -> bool {
+    let n = ast.nodes[node];
+    match (n.kind) {
+        NodeKind.Empty => { return true; }
+        NodeKind.Look => { return true; }
+        NodeKind.Char => { return false; }
+        NodeKind.Class => { return false; }
+        NodeKind.Capture => { return canBeEmpty(ast, n.a); }
+        NodeKind.Repeat => { return n.min == 0 || canBeEmpty(ast, n.a); }
+        NodeKind.Concat => {
+            for (i in n.a..n.a + n.b) {
+                if (!canBeEmpty(ast, ast.children[i])) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        NodeKind.Alternate => {
+            for (i in n.a..n.a + n.b) {
+                if (canBeEmpty(ast, ast.children[i])) {
+                    return true;
+                }
+            }
+            return false;
+        }
+    }
+}
+
+struct Compiler {
+    insts: Vector<Inst>;
+    ranges: Vector<CharRange>;
+    /// Where each class's ranges start in `ranges`.
+    classStart: Vector<u32>;
+
+    fn emit(borrow mut this, ast: borrow Ast, node: usize) -> Result<void, RegexError> {
+        let n = ast.nodes[node];
+        match (n.kind) {
+            NodeKind.Empty => {}
+            NodeKind.Char => { this.push(Op.Char, truncate<u32>(n.a), 0)?; }
+            NodeKind.Class => {
+                let count = ast.classes[n.a].ranges.length;
+                this.push(Op.Class, this.classStart[n.a], truncate<u32>(count))?;
+            }
+            NodeKind.Look => { this.push(Op.Look, truncate<u32>(n.a), 0)?; }
+            NodeKind.Capture => {
+                this.push(Op.Save, truncate<u32>(2 * n.b), 0)?;
+                this.emit(ast, n.a)?;
+                this.push(Op.Save, truncate<u32>(2 * n.b + 1), 0)?;
+            }
+            NodeKind.Concat => {
+                for (i in n.a..n.a + n.b) {
+                    this.emit(ast, ast.children[i])?;
+                }
+            }
+            NodeKind.Alternate => {
+                // split L1, next; L1: first; jump end; next: split L2, next'; … ; last; end:
+                var jumps = Vector<usize>.create();
+                for (i in n.a..n.a + n.b) {
+                    if (i + 1 < n.a + n.b) {
+                        let split = this.push(Op.Split, 0, 0)?;
+                        this.insts[split].x = this.here();
+                        this.emit(ast, ast.children[i])?;
+                        oom(jumps.push(this.push(Op.Jump, 0, 0)?))?;
+                        this.insts[split].y = this.here();
+                    } else {
+                        this.emit(ast, ast.children[i])?;
+                    }
+                }
+                let end = this.here();
+                for (k in 0..jumps.length) {
+                    this.insts[jumps[k]].x = end;
+                }
+            }
+            NodeKind.Repeat => { this.repeat(ast, n)?; }
+        }
+        return Ok();
+    }
+
+    fn repeat(borrow mut this, ast: borrow Ast, n: Node) -> Result<void, RegexError> {
+        // The child's required copies (one less when the last of them loops); a child that compiles to nothing is
+        // left out.
+        let required = if (n.max == UNBOUNDED && n.min > 0) n.min - 1 else n.min;
+        var copies: u32 = 0;
+        while (copies < required) {
+            let before = this.insts.length;
+            this.emit(ast, n.a)?;
+            if (this.insts.length == before) {
+                return Ok();
+            }
+            copies += 1;
+        }
+        if (n.max == UNBOUNDED) {
+            if (n.min == 0 && canBeEmpty(ast, n.a)) {
+                // x* as (x+)?, as Rust's regex compiles it: with `x` first and the loop after, an iteration that
+                // matches nothing ends the loop and keeps its groups, which `L: split x, end` would drop
+                // (rust-lang/regex#779). Q: split body, end; body: child; split body, end; end:
+                let question = this.push(Op.Split, 0, 0)?;
+                let body = this.here();
+                this.emit(ast, n.a)?;
+                let plus = this.push(Op.Split, 0, 0)?;
+                let end = this.here();
+                this.branch(question, body, end, n.greedy);
+                this.branch(plus, body, end, n.greedy);
+            } else if (n.min == 0) {
+                // L: split body, end; body: child; jump L; end:
+                let split = this.push(Op.Split, 0, 0)?;
+                let body = this.here();
+                this.emit(ast, n.a)?;
+                this.push(Op.Jump, truncate<u32>(split), 0)?;
+                this.branch(split, body, this.here(), n.greedy);
+            } else {
+                // The last required copy loops: L: child; split L, end; end:
+                let body = this.here();
+                this.emit(ast, n.a)?;
+                let split = this.push(Op.Split, 0, 0)?;
+                this.branch(split, body, this.here(), n.greedy);
+            }
+            return Ok();
+        }
+        // Up to max - min more, each inside the one before: (?:x(?:x)?)?, so that one match has one way through.
+        var splits = Vector<usize>.create();
+        var extra = n.max - n.min;
+        while (extra > 0) {
+            let split = this.push(Op.Split, 0, 0)?;
+            oom(splits.push(split))?;
+            let before = this.insts.length;
+            this.emit(ast, n.a)?;
+            if (this.insts.length == before) {
+                break;
+            }
+            extra -= 1;
+        }
+        let end = this.here();
+        for (k in 0..splits.length) {
+            this.branch(splits[k], truncate<u32>(splits[k] + 1), end, n.greedy);
+        }
+        return Ok();
+    }
+
+    /// Makes the split at `at` prefer `take` when greedy and `skip` when lazy.
+    fn branch(borrow mut this, at: usize, take: u32, skip: u32, greedy: bool) {
+        this.insts[at].x = if (greedy) take else skip;
+        this.insts[at].y = if (greedy) skip else take;
+    }
+
+    fn here(borrow this) -> u32 => truncate<u32>(this.insts.length);
+
+    fn push(borrow mut this, op: Op, x: u32, y: u32) -> Result<usize, RegexError> {
+        if (this.insts.length >= MAX_INSTRUCTIONS) {
+            return Err(RegexError { kind: RegexErrorKind.PatternTooLarge, offset: 0 });
+        }
+        oom(this.insts.push(Inst { op: op, x: x, y: y }))?;
+        return Ok(this.insts.length - 1);
+    }
+}
