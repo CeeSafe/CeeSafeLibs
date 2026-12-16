@@ -1,0 +1,714 @@
+// Reads the line barcodes of products from a grayscale picture: EAN-13 (and UPC-A, which is an EAN-13 whose first
+// digit is 0), EAN-8, UPC-E (GS1 General Specifications §5.2), Code 128 (ISO/IEC 15417), Code 39 (ISO/IEC 16388) and
+// ITF-14 (ISO/IEC 16390).
+//
+// A picture is read along lines: its rows and its columns near the middle, so a code may lie either way, in either
+// direction, and a little askew. Along a line the edges are where the brightness crosses the middle between the darkest
+// and the lightest nearby, measured to a sixteenth of a pixel; the widths between them are matched to each symbology's.
+// A text is given only when several lines agree on it.
+
+public enum BarcodeKind {
+    Ean13,
+    Ean8,
+    UpcE,
+    Code128,
+    Code39,
+    Itf14,
+}
+
+public struct Barcode {
+    /// The characters: digits for all but Code 128 and Code 39. A UPC-A code is 13 digits, with a 0 first; a UPC-E code
+    /// its 8, with the number system and the check digit. Code 39's `*` at its ends are left out.
+    public text: String;
+    public kind: BarcodeKind;
+}
+
+/// How many lines of each direction are read, at most.
+const LINES: usize = 33;
+
+public struct BarcodeReader {
+    /// The barcode nearest the middle of a picture of `width` by `height` bytes of luminance, `stride` bytes from one
+    /// row to the next (a camera frame's: Android's Y plane); null when none is readable there. The code crosses the
+    /// picture's middle third, and what lies outside the middle half, above and below or left and right, is not looked
+    /// at: a shelf has many barcodes, and the one aimed at is in the middle.
+    public fn read(luminance: Slice<u8>, width: usize, height: usize, stride: usize) -> Barcode? {
+        if (width < 32 || height < 32 || stride < width || luminance.length < stride * (height - 1) + width) {
+            return null;
+        }
+        var votes = Vector<Vote>.create();
+        var line = Vector<u8>.create();
+        line.resize(width.max(height), 0);
+        var runs = Runs { widths: Vector<i32>.create(), low: Vector<u8>.create(), high: Vector<u8>.create() };
+        for (k in 0..LINES) {
+            for (down in 0usize..2) {
+                // The middle line first, then one on each side of it, further and further out.
+                let across = if (down == 0) height else width;
+                let length = if (down == 0) width else height;
+                let step = (across / 2 / LINES).max(1);
+                let away = (k + 1) / 2 * step;
+                let at = if (k % 2 == 0) across / 2 + away else across / 2 - away;
+                if (at < 1 || at + 1 >= across) {
+                    continue;
+                }
+                // Three lines together: a camera's noise is less than one's.
+                for (i in 0..length) {
+                    let p = if (down == 0) at * stride + i else i * stride + at;
+                    let beside = if (down == 0) stride else 1usize;
+                    line[i] = truncate<u8>(
+                        (luminance[p - beside] as u32 + 2 * luminance[p] as u32 + luminance[p + beside] as u32) / 4,
+                    );
+                }
+                runs.of(line.view()[0..length]);
+                match (readRuns(mut runs, truncate<i32>(length) * 16)) {
+                    Some(found) => {
+                        if (agreed(mut votes, found)) {
+                            return Some(found);
+                        }
+                    }
+                    null => {}
+                }
+            }
+        }
+        return null;
+    }
+}
+
+struct Vote {
+    text: String;
+    kind: i32;
+    count: u32;
+}
+
+fn kindNumber(kind: BarcodeKind) -> i32 => match (kind) {
+    BarcodeKind.Ean13 => 0,
+    BarcodeKind.Ean8 => 1,
+    BarcodeKind.UpcE => 2,
+    BarcodeKind.Code128 => 3,
+    BarcodeKind.Code39 => 4,
+    BarcodeKind.Itf14 => 5,
+};
+
+/// Counts a line's reading; whether enough lines have said the same. EAN-13, Code 128 and ITF-14 have a check digit and
+/// much to be wrong in: two lines. UPC-E and EAN-8 are short, and Code 39 has no check digit: three.
+fn agreed(votes: borrow mut Vector<Vote>, found: borrow Barcode) -> bool {
+    let kind = kindNumber(found.kind);
+    let needed: u32 = if (kind == 0 || kind == 3 || kind == 5) 2 else 3;
+    for (i in 0..votes.length) {
+        if (votes[i].kind == kind && votes[i].text.view() == found.text.view()) {
+            votes[i].count += 1;
+            return votes[i].count >= needed;
+        }
+    }
+    votes.push(Vote { text: found.text.clone(), kind: kind, count: 1 });
+    return false;
+}
+
+// ---- from brightness to widths ----
+
+/// The least difference between dark and light that is not noise.
+const CONTRAST: u32 = 24;
+/// A line's blocks of brightness, in pixels.
+const BLOCK: usize = 8;
+
+/// A line as the widths of its light and dark stretches in turn, the first and the last light (a first may be 0), in
+/// sixteenths of a pixel.
+struct Runs {
+    widths: Vector<i32>;
+    low: Vector<u8>;
+    high: Vector<u8>;
+
+    fn of(borrow mut this, line: Slice<u8>) {
+        let n = line.length;
+        // The darkest and the lightest of each block, then for each block those of its neighbourhood: the middle of
+        // the two divides dark from light, so a shadow across the code does no harm.
+        this.low.clear();
+        this.high.clear();
+        var b: usize = 0;
+        while (b < n) {
+            var low: u8 = 255;
+            var high: u8 = 0;
+            for (i in b..(b + BLOCK).min(n)) {
+                low = low.min(line[i]);
+                high = high.max(line[i]);
+            }
+            this.low.push(low);
+            this.high.push(high);
+            b += BLOCK;
+        }
+        let blocks = this.low.length;
+        let reach = (blocks / 24).max(2);
+        this.widths.clear();
+        var dark = false;
+        var edge: i32 = 0; // where the stretch began
+        var before: i32 = 0;
+        for (i in 0..n) {
+            let here = i / BLOCK;
+            if (i % BLOCK == 0) {
+                var low: u8 = 255;
+                var high: u8 = 0;
+                for (j in here - here.min(reach)..(here + reach + 1).min(blocks)) {
+                    low = low.min(this.low[j]);
+                    high = high.max(this.high[j]);
+                }
+                // Nothing but noise near: all of it light.
+                before = if ((high - low) as u32 < CONTRAST) -1 else (low as i32 + high as i32) / 2;
+            }
+            let now = before >= 0 && (line[i] as i32) < before;
+            if (now != dark) {
+                // Between the pixel before's middle and this one's, where the brightness crosses the threshold.
+                var at = truncate<i32>(i) * 16;
+                if (i > 0 && before >= 0) {
+                    let a = line[i - 1] as i32;
+                    let c = line[i] as i32;
+                    if (a != c) {
+                        at = at - 8 + ((before - a) * 16 / (c - a)).max(0).min(16);
+                    }
+                }
+                at = at.max(edge);
+                this.widths.push(at - edge);
+                edge = at;
+                dark = now;
+            }
+        }
+        this.widths.push(truncate<i32>(n) * 16 - edge);
+        if (dark) {
+            this.widths.push(0);
+        }
+    }
+
+    fn reverse(borrow mut this) {
+        let n = this.widths.length;
+        for (i in 0..n / 2) {
+            let a = this.widths[i];
+            this.widths[i] = this.widths[n - 1 - i];
+            this.widths[n - 1 - i] = a;
+        }
+    }
+}
+
+/// A code read along a line: the widths it ended before.
+struct Reading {
+    text: String;
+    kind: BarcodeKind;
+    end: usize;
+}
+
+/// The code on a line `length` long that crosses its middle third, read in either direction.
+fn readRuns(runs: borrow mut Runs, length: i32) -> Barcode? {
+    for (back in 0..2) {
+        if (back == 1) {
+            runs.reverse();
+        }
+        let w = runs.widths.view();
+        var start = w[0];
+        var i: usize = 1;
+        while (i + 20 < w.length) {
+            // A code begins with a bar after a quiet place: eight times the bar at least, or four where the first
+            // bar may be two modules wide (Code 128's).
+            if (w[i - 1] >= 4 * w[i]) {
+                match (readAt(w, i)) {
+                    Some(found) => {
+                        var end = start;
+                        for (j in i..found.end) {
+                            end += w[j];
+                        }
+                        if (start <= length * 2 / 3 && end >= length / 3) {
+                            return Some(Barcode { text: found.text, kind: found.kind });
+                        }
+                    }
+                    null => {}
+                }
+            }
+            start += w[i] + w[i + 1];
+            i += 2;
+        }
+    }
+    return null;
+}
+
+fn readAt(w: Slice<i32>, i: usize) -> Reading? {
+    let guard = sum(w, i, 3);
+    if (near(w[i], guard, 3, 1) && near(
+        w[i + 1],
+        guard,
+        3,
+        1,
+    ) && near(w[i + 2], guard, 3, 1) && w[i - 1] >= guard * 5 / 3) {
+        match (ean(w, i, 6)) {
+            Some(r) => { return Some(r); }
+            null => {}
+        }
+        match (ean(w, i, 4)) {
+            Some(r) => { return Some(r); }
+            null => {}
+        }
+        match (upcE(w, i)) {
+            Some(r) => { return Some(r); }
+            null => {}
+        }
+        match (itf14(w, i)) {
+            Some(r) => { return Some(r); }
+            null => {}
+        }
+    }
+    match (code128(w, i)) {
+        Some(r) => { return Some(r); }
+        null => {}
+    }
+    return code39(w, i);
+}
+
+fn sum(w: Slice<i32>, from: usize, n: usize) -> i32 {
+    var s: i32 = 0;
+    for (k in from..from + n) {
+        s += w[k];
+    }
+    return s;
+}
+
+/// Whether `width` is `modules` of the `of` modules that are `total` wide, to within 0.6 of one.
+fn near(width: i32, total: i32, of: i32, modules: i32) -> bool {
+    let off = width * of - modules * total;
+    return off.max(0 - off) * 10 <= total * 6;
+}
+
+/// How far `n` widths from `at` are from a pattern, in modules: the sum of the differences, as a share of 1/256 module;
+/// null when one is off by more than 0.7 of a module. `pattern` is a decimal digit for each width.
+fn distance(w: Slice<i32>, at: usize, n: usize, total: i32, modules: i32, pattern: u32) -> i32? {
+    var rest = pattern;
+    var off: i32 = 0;
+    for (k in 0..n) {
+        let want = truncate<i32>(rest % 10);
+        rest /= 10;
+        let d = w[at + n - 1 - k] * modules - want * total;
+        let size = d.max(0 - d);
+        if (size * 10 > total * 7) {
+            return null;
+        }
+        off += size;
+    }
+    return truncate<i32>(off as i64 * 256 / total as i64);
+}
+
+/// The pattern of `patterns` nearest the `n` widths from `at`; null when none is near enough.
+fn nearest(w: Slice<i32>, at: usize, n: usize, modules: i32, patterns: Slice<u32>) -> usize? {
+    let total = sum(w, at, n);
+    if (total <= 0) {
+        return null;
+    }
+    var best: usize? = null;
+    var least: i32 = 256 * 18 / 10; // 1.8 modules in all
+    for (k in 0..patterns.length) {
+        match (distance(w, at, n, total, modules, patterns[k])) {
+            Some(d) => {
+                if (d < least) {
+                    least = d;
+                    best = Some(k);
+                }
+            }
+            null => {}
+        }
+    }
+    return best;
+}
+
+/// Whether the light after the last bar, at `at`, is as quiet a place as `least`; the line's end is not.
+fn quiet(w: Slice<i32>, at: usize, least: i32) -> bool => at < w.length && w[at] >= least;
+
+// ---- EAN and UPC ----
+
+/// The widths of a digit's light, dark, light and dark: the first ten as on the left with odd parity, the others their
+/// mirror images, with even parity (GS1 §5.2.1). On the right the same widths begin with dark.
+const DIGITS: [u32; 20] = [
+    3211, 2221, 2122, 1411, 1132, 1231, 1114, 1312, 1213, 3112, 1123, 1222, 2212, 1141, 2311, 1321, 4111, 2131, 3121,
+    2113,
+];
+/// An EAN-13's first digit, by which of its left six have even parity (the leftmost the highest bit).
+const FIRST: [u32; 10] = [
+    0b000000,
+    0b001011,
+    0b001101,
+    0b001110,
+    0b010011,
+    0b011001,
+    0b011100,
+    0b010101,
+    0b010110,
+    0b011010,
+];
+/// A UPC-E's check digit, by which of its six have even parity, in number system 0; the others in number system 1.
+const CHECKS: [u32; 10] = [
+    0b111000,
+    0b110100,
+    0b110010,
+    0b110001,
+    0b101100,
+    0b100110,
+    0b100011,
+    0b101010,
+    0b101001,
+    0b100101,
+];
+
+/// EAN's check digit: of the digits before it, each second one from the last counts three times.
+fn checkDigit(digits: Slice<u8>) -> u8 {
+    var total: u32 = 0;
+    for (k in 0..digits.length) {
+        let d = digits[digits.length - 1 - k] as u32;
+        total += if (k % 2 == 0) 3 * d else d;
+    }
+    return truncate<u8>((10 - total % 10) % 10);
+}
+
+fn digitsText(digits: Slice<u8>) -> String {
+    var out = String.create();
+    for (d in digits) {
+        let _ = out.appendChar(48 + d as u32);
+    }
+    return out;
+}
+
+/// An EAN-13 (`half` 6) or an EAN-8 (4), whose first guard is at `i`.
+fn ean(w: Slice<i32>, i: usize, half: usize) -> Reading? {
+    let end = i + 3 + half * 4 + 5 + half * 4 + 3;
+    if (end >= w.length) {
+        return null;
+    }
+    // The whole code is as wide as its modules are many: else another symbology's, or the middle of one.
+    let total = sum(w, i, end - i);
+    let modules: i32 = if (half == 6) 95 else 67;
+    let guard = sum(w, i, 3);
+    if (guard * modules > total * 5 || guard * modules < total * 2) {
+        return null;
+    }
+    var digits = Vector<u8>.create();
+    var parity: u32 = 0;
+    for (k in 0..half) {
+        let d = nearest(w, i + 3 + k * 4, 4, 7, DIGITS[..])?;
+        parity = parity * 2 + (if (d >= 10) 1u32 else 0u32);
+        digits.push(truncate<u8>(d % 10));
+    }
+    let middle = i + 3 + half * 4;
+    let five = sum(w, middle, 5);
+    for (k in 0..5) {
+        if (!near(w[middle + k], five, 5, 1)) {
+            return null;
+        }
+    }
+    for (k in 0..half) {
+        let d = nearest(w, middle + 5 + k * 4, 4, 7, DIGITS[0..10])?;
+        digits.push(truncate<u8>(d));
+    }
+    let last = sum(w, end - 3, 3);
+    for (k in end - 3..end) {
+        if (!near(w[k], last, 3, 1)) {
+            return null;
+        }
+    }
+    if (!quiet(w, end, total * 5 / modules)) {
+        return null;
+    }
+    if (half == 6) {
+        var first: u8 = 10;
+        for (k in 0usize..10) {
+            if (FIRST[k] == parity) {
+                first = truncate<u8>(k);
+            }
+        }
+        if (first == 10) {
+            return null;
+        }
+        digits.insert(0, first);
+    } else if (parity != 0) {
+        return null;
+    }
+    let n = digits.length;
+    if (checkDigit(digits.view()[0..n - 1]) != digits[n - 1]) {
+        return null;
+    }
+    return Some(Reading {
+        text: digitsText(digits.view()),
+        kind: if (half == 6) BarcodeKind.Ean13 else BarcodeKind.Ean8,
+        end: end,
+    });
+}
+
+/// A UPC-E, whose first guard is at `i`: six digits, whose parities say the number system and the check digit.
+fn upcE(w: Slice<i32>, i: usize) -> Reading? {
+    let end = i + 3 + 24 + 6;
+    if (end >= w.length) {
+        return null;
+    }
+    let total = sum(w, i, end - i); // 51 modules
+    for (k in 0..6) {
+        if (!near(w[end - 6 + k], total, 51, 1)) {
+            return null;
+        }
+    }
+    if (!quiet(w, end, total * 5 / 51)) {
+        return null;
+    }
+    var d = [0u8; 8];
+    var parity: u32 = 0;
+    for (k in 0usize..6) {
+        let digit = nearest(w, i + 3 + k * 4, 4, 7, DIGITS[..])?;
+        parity = parity * 2 + (if (digit >= 10) 1u32 else 0u32);
+        d[k + 1] = truncate<u8>(digit % 10);
+    }
+    var known = false;
+    for (k in 0usize..10) {
+        if (CHECKS[k] == parity || CHECKS[k] == 63 - parity) {
+            d[0] = if (CHECKS[k] == parity) 0 else 1;
+            d[7] = truncate<u8>(k);
+            known = true;
+        }
+    }
+    if (!known) {
+        return null;
+    }
+    // The check digit is that of the UPC-A it is short for (GS1 §5.2.2.4.2).
+    var long = [0u8; 11];
+    long[0] = d[0];
+    let last = d[6];
+    if (last <= 2) {
+        long[1] = d[1];
+        long[2] = d[2];
+        long[3] = last;
+        long[8] = d[3];
+        long[9] = d[4];
+        long[10] = d[5];
+    } else {
+        let kept: usize = if (last == 3) 3 else if (last == 4) 4 else 5;
+        for (k in 1..kept + 1) {
+            long[k] = d[k];
+        }
+        for (k in kept + 1..6) {
+            long[k + 5] = d[k];
+        }
+        if (last >= 5) {
+            long[10] = last;
+        }
+    }
+    if (checkDigit(long[..]) != d[7]) {
+        return null;
+    }
+    return Some(Reading { text: digitsText(d[..]), kind: BarcodeKind.UpcE, end: end });
+}
+
+// ---- ITF-14 ----
+
+/// The wide ones of a digit's five, the first the highest bit.
+const FIVES: [u32; 10] = [0b00110, 0b10001, 0b01001, 0b11000, 0b00101, 0b10100, 0b01100, 0b00011, 0b10010, 0b01010];
+
+/// The digit five widths from `at`, two apart, are in Interleaved 2 of 5: the two widest are wide.
+fn five(w: Slice<i32>, at: usize) -> u8? {
+    var least = w[at];
+    var most = w[at];
+    for (k in 1..5) {
+        least = least.min(w[at + 2 * k]);
+        most = most.max(w[at + 2 * k]);
+    }
+    // Wide is 2 to 3 times narrow.
+    if (most * 2 < least * 3) {
+        return null;
+    }
+    var bits: u32 = 0;
+    for (k in 0..5) {
+        let x = w[at + 2 * k];
+        bits = bits * 2 + (if (2 * x > least + most) 1u32 else 0u32);
+    }
+    for (k in 0usize..10) {
+        if (FIVES[k] == bits) {
+            return truncate<u8>(k);
+        }
+    }
+    return null;
+}
+
+/// An ITF-14, whose start (four narrow) is at `i`. Only 14 digits with a right check digit: a line that leaves a longer
+/// code at its side would read as a shorter one.
+fn itf14(w: Slice<i32>, i: usize) -> Reading? {
+    let end = i + 4 + 70 + 3;
+    if (end >= w.length) {
+        return null;
+    }
+    let start = sum(w, i, 4);
+    if (!near(w[i + 3], start, 4, 1)) {
+        return null;
+    }
+    var digits = Vector<u8>.create();
+    for (k in 0usize..7) {
+        digits.push(five(w, i + 4 + k * 10)?);
+        digits.push(five(w, i + 5 + k * 10)?);
+    }
+    // The stop: wide, narrow, narrow.
+    let narrow = start / 4;
+    if (w[end - 3] * 2 < narrow * 3 || w[end - 2] * 2 > narrow * 3 || w[end - 1] * 2 > narrow * 3 ||
+        !quiet(w, end, narrow * 5)) {
+        return null;
+    }
+    if (checkDigit(digits.view()[0..13]) != digits[13]) {
+        return null;
+    }
+    return Some(Reading { text: digitsText(digits.view()), kind: BarcodeKind.Itf14, end: end });
+}
+
+// ---- Code 128 ----
+
+/// The widths of the symbols 0 to 105 (ISO/IEC 15417, table 1): bar, space, bar, space, bar, space.
+const SYMBOLS: [u32; 106] = [
+    212222, 222122, 222221, 121223, 121322, 131222, 122213, 122312, 132212, 221213, 221312, 231212, 112232, 122132,
+    122231, 113222, 123122, 123221, 223211, 221132, 221231, 213212, 223112, 312131, 311222, 321122, 321221, 312212,
+    322112, 322211, 212123, 212321, 232121, 111323, 131123, 131321, 112313, 132113, 132311, 211313, 231113, 231311,
+    112133, 112331, 132131, 113123, 113321, 133121, 313121, 211331, 231131, 213113, 213311, 213131, 311123, 311321,
+    331121, 312113, 312311, 332111, 314111, 221411, 431111, 111224, 111422, 121124, 121421, 141122, 141221, 112214,
+    112412, 122114, 122411, 142112, 142211, 241211, 221114, 413111, 241112, 134111, 111242, 121142, 121241, 114212,
+    124112, 124211, 411212, 421112, 421211, 212141, 214121, 412121, 111143, 111341, 131141, 114113, 114311, 411113,
+    411311, 113141, 114131, 311141, 411131, 211412, 211214, 211232,
+];
+
+fn code128(w: Slice<i32>, i: usize) -> Reading? {
+    if (i + 6 * 3 + 7 >= w.length) {
+        return null;
+    }
+    let start = nearest(w, i, 6, 11, SYMBOLS[..])?;
+    let module = sum(w, i, 6); // eleven of them
+    if (start < 103 || w[i - 1] * 11 < module * 5) {
+        return null;
+    }
+    var set: usize = start - 103; // A, B, C
+    var check = truncate<u32>(start);
+    var weight: u32 = 1;
+    var at = i + 6;
+    var out = String.create();
+    var last: u32 = 0; // the symbol before, counted in `check` once it is known not to be the check symbol
+    var held: usize? = null;
+    var shifted = false;
+    loop {
+        // The stop: seven widths, 13 modules.
+        if (at + 7 < w.length && distance(w, at, 7, sum(w, at, 7).max(1), 13, 2331112).isSome() &&
+            quiet(w, at + 7, module * 5 / 11)) {
+            let total = sum(w, at, 7);
+            if (total * 11 * 10 > module * 13 * 8 && total * 11 * 10 < module * 13 * 12) {
+                let given = held ?? { return null; };
+                if (truncate<u32>(given) != check % 103 || out.length == 0) {
+                    return null;
+                }
+                return Some(Reading { text: out, kind: BarcodeKind.Code128, end: at + 7 });
+            }
+        }
+        if (at + 6 >= w.length) {
+            return null;
+        }
+        // A symbol is as wide as the one before, nearly: a wide change is the code's end.
+        let total = sum(w, at, 6);
+        if (total * 10 < module * 8 || total * 10 > module * 12) {
+            return null;
+        }
+        let symbol = nearest(w, at, 6, 11, SYMBOLS[..])?;
+        at += 6;
+        match (held) {
+            Some(value) => {
+                last = truncate<u32>(value);
+                check += weight * last;
+                weight += 1;
+                let now = if (shifted) 1 - set else set;
+                shifted = false;
+                if (value >= 103) {
+                    return null; // a start inside
+                }
+                if (now == 2) {
+                    if (value < 100) {
+                        let _ = out.appendChar(truncate<u32>(48 + value / 10));
+                        let _ = out.appendChar(truncate<u32>(48 + value % 10));
+                    } else if (value == 100) {
+                        set = 1;
+                    } else if (value == 101) {
+                        set = 0;
+                    } // 102 is FNC1, which says that the text is GS1's: no character
+                } else if (value < 96) {
+                    // Both begin with the characters from space on; then A has the controls and B the small letters.
+                    let c = if (now == 0 && value >= 64) value - 64 else value + 32;
+                    let _ = out.appendChar(truncate<u32>(c));
+                } else if (value == 98) {
+                    shifted = true;
+                } else if (value == 99) {
+                    set = 2;
+                } else if (value == 100 && now == 0) {
+                    set = 1;
+                } else if (value == 101 && now == 1) {
+                    set = 0;
+                } // FNC1 to FNC4: no character
+            }
+            null => {}
+        }
+        held = Some(symbol);
+    }
+}
+
+// ---- Code 39 ----
+
+const LETTERS: StringView = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ-. $/+%*";
+/// Which of a character's nine are wide, the first the highest bit; the last is the start and stop, `*`.
+const NINES: [u32; 44] = [
+    0x034, 0x121, 0x061, 0x160, 0x031, 0x130, 0x070, 0x025, 0x124, 0x064, 0x109, 0x049, 0x148, 0x019, 0x118, 0x058,
+    0x00D, 0x10C, 0x04C, 0x01C, 0x103, 0x043, 0x142, 0x013, 0x112, 0x052, 0x007, 0x106, 0x046, 0x016, 0x181, 0x0C1,
+    0x1C0, 0x091, 0x190, 0x0D0, 0x085, 0x184, 0x0C4, 0x0A8, 0x0A2, 0x08A, 0x02A, 0x094,
+];
+
+/// The character whose nine widths are at `at`: the three widest are wide, each at least 1.5 times every narrow one.
+fn nine(w: Slice<i32>, at: usize) -> usize? {
+    var bits: u32 = 0;
+    var least: i32 = 0x7FFFFFFF; // the narrowest wide one
+    for (round in 0..3) {
+        var best: usize = 9;
+        for (k in 0usize..9) {
+            if ((bits >> truncate<u32>(8 - k)) & 1 == 0 && (best == 9 || w[at + k] > w[at + best])) {
+                best = k;
+            }
+        }
+        bits |= 1u32 << truncate<u32>(8 - best);
+        least = least.min(w[at + best]);
+    }
+    for (k in 0usize..9) {
+        if ((bits >> truncate<u32>(8 - k)) & 1 == 0 && w[at + k] * 3 > least * 2) {
+            return null;
+        }
+    }
+    for (k in 0usize..44) {
+        if (NINES[k] == bits) {
+            return k;
+        }
+    }
+    return null;
+}
+
+fn code39(w: Slice<i32>, i: usize) -> Reading? {
+    if (i + 29 >= w.length || (nine(w, i) ?? 0) != 43) {
+        return null;
+    }
+    let first = sum(w, i, 9);
+    if (w[i - 1] * 3 < first) { // ten narrow ones are asked for, and five taken; a character is 13 to 16
+        return null;
+    }
+    var out = String.create();
+    var at = i + 10;
+    loop {
+        if (at + 9 >= w.length || w[at - 1] * 3 > first) {
+            return null; // the gap between characters is narrow
+        }
+        let total = sum(w, at, 9);
+        if (total * 10 < first * 8 || total * 10 > first * 12) {
+            return null;
+        }
+        let c = nine(w, at)?;
+        if (c == 43) {
+            if (out.length == 0 || !quiet(w, at + 9, first / 3)) {
+                return null;
+            }
+            return Some(Reading { text: out, kind: BarcodeKind.Code39, end: at + 9 });
+        }
+        out.append(LETTERS[c..c + 1]);
+        at += 10;
+    }
+}
