@@ -1,0 +1,78 @@
+// MAC addresses and hex colours, as Laravel for Rust 0.3.0's `mac_address` and `hex_color` rules read them.
+
+fn isHexDigit(b: u8) -> bool => (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F');
+
+fn hexNibble(b: u8) -> u8 => if (b <= '9') b - '0' else if (b <= 'F') b - 'A' + 10 else b - 'a' + 10;
+
+/// A 48-bit MAC address.
+public struct MacAddress {
+    public bytes: [u8; 6];
+
+    /// `00:1a:2b:3c:4d:5e`, `00-1A-2B-3C-4D-5E` (one separator throughout) or Cisco's `001a.2b3c.4d5e`.
+    public fn parse(text: StringView) -> MacAddress? {
+        let b = text.bytes();
+        var width: usize = 0;
+        var separator: u8 = 0;
+        if (b.length == 17 && (b[2] == ':' || b[2] == '-')) {
+            width = 3;
+            separator = b[2];
+        } else if (b.length == 14 && b[4] == '.') {
+            width = 5;
+            separator = '.';
+        } else {
+            return null;
+        }
+        var bytes = [0u8; 6];
+        var nibbles: usize = 0;
+        for (i in 0..b.length) {
+            if (i % width == width - 1) {
+                if (b[i] != separator) {
+                    return null;
+                }
+            } else {
+                if (!isHexDigit(b[i])) {
+                    return null;
+                }
+                bytes[nibbles / 2] = bytes[nibbles / 2] << 4 | hexNibble(b[i]);
+                nibbles += 1;
+            }
+        }
+        return Some(MacAddress { bytes: bytes });
+    }
+
+    public fn isValid(text: StringView) -> bool => MacAddress.parse(text).isSome();
+
+    /// `00:1a:2b:3c:4d:5e`.
+    public fn toString(borrow this) -> Result<String, AllocError> {
+        var s = String.create();
+        for (k in 0..6) {
+            if (k > 0) {
+                s.append(":")?;
+            }
+            s.appendHex(this.bytes[k] as u64, 2, false)?;
+        }
+        return Ok(s);
+    }
+}
+
+/// Hex colours.
+public struct HexColor {
+    /// `#` and 3, 4, 6 or 8 hex digits (`#fff`, `#ffff`, `#ffffff`, `#ffffffff`); one trailing newline is allowed,
+    /// as PHP's `$` allows it in Laravel's pattern.
+    public fn isValid(text: StringView) -> bool {
+        let t = if (text.endsWith("\n")) text[..text.length - 1] else text;
+        if (!t.startsWith("#")) {
+            return false;
+        }
+        let digits = t[1..].bytes();
+        if (!(digits.length == 3 || digits.length == 4 || digits.length == 6 || digits.length == 8)) {
+            return false;
+        }
+        for (b in digits) {
+            if (!isHexDigit(b)) {
+                return false;
+            }
+        }
+        return true;
+    }
+}

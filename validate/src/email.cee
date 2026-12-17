@@ -1,0 +1,101 @@
+// E-mail addresses as Laravel for Rust 0.3.0's `email` rule checks them (laravel-rust-http's `valid_email`): the
+// domain through UTS #46 with every check on, the local part by RFC 5322's dot-atom or quoted-string, as the Rust
+// crate `email_address` 0.2.10 reads them.
+
+import idna.Idna;
+import idna.IdnaOptions;
+
+fn isControl(c: u32) -> bool => c < 0x20 || (c >= 0x7F && c <= 0x9F);
+
+fn isAtext(c: u8) -> bool =>
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '!' || c == '#' ||
+        c == '$' || c == '%' || c == '&' || c == '\'' || c == '*' || c == '+' || c == '-' || c == '/' || c == '=' ||
+        c == '?' || c == '^' || c == '_' || c == '`' || c == '{' || c == '|' || c == '}' || c == '~';
+
+fn isQtext(c: u8) -> bool => c == 0x21 || (c >= 0x23 && c <= 0x5B) || (c >= 0x5D && c <= 0x7E);
+
+/// `email_address`'s `is_valid_local_part`, for an ASCII local part.
+fn localPartOk(local: Slice<u8>) -> bool {
+    if (local.length == 0 || local.length > 64) {
+        return false;
+    }
+    if (local[0] == '"' && local[local.length - 1] == '"') {
+        if (local.length <= 2) {
+            return false;
+        }
+        let inner = local[1..local.length - 1];
+        var i: usize = 0;
+        while (i < inner.length) {
+            let c = inner[i];
+            if (c == '\\') {
+                if (i + 1 >= inner.length || !(inner[i + 1] >= 0x21 && inner[i + 1] <= 0x7E)) {
+                    return false;
+                }
+                i += 2;
+                continue;
+            }
+            if (!(c == ' ' || c == '\t' || isQtext(c))) {
+                return false;
+            }
+            i += 1;
+        }
+        return true;
+    }
+    var atom: usize = 0;
+    for (c in local) {
+        if (c == '.') {
+            if (atom == 0) {
+                return false;
+            }
+            atom = 0;
+        } else if (isAtext(c)) {
+            atom += 1;
+        } else {
+            return false;
+        }
+    }
+    return atom > 0;
+}
+
+/// E-mail addresses.
+public struct Email {
+    /// Whether `text` is an address as Laravel for Rust's `email` rule takes it: no control characters; split at
+    /// the last `@`; a local part of at most 64 bytes, without spaces or parentheses unless quoted, and a valid
+    /// dot-atom or quoted string once its non-ASCII characters count as letters; a domain that UTS #46 ToASCII
+    /// accepts with every check, without a trailing dot; at most 254 bytes in all, the domain in ASCII.
+    public fn isValid(text: StringView) -> bool {
+        for (ch in text.chars()) {
+            if (isControl(ch.value)) {
+                return false;
+            }
+        }
+        let at = text.lastIndexOf("@") ?? { return false; };
+        let local = text[..at];
+        let domain = text[at + 1..];
+        let quoted = local.startsWith("\"") && local.endsWith("\"");
+        if (local.length > 64) {
+            return false;
+        }
+        if (!quoted) {
+            for (ch in local.chars()) {
+                if (Unicode.isWhitespace(ch.value) || ch.value == '(' || ch.value == ')') {
+                    return false;
+                }
+            }
+        }
+        let ascii = match (Idna.toAscii(domain, IdnaOptions.strict())) {
+            Ok(a) => a,
+            Err(_) => { return false; }
+        };
+        if (local.length + 1 + ascii.length > 254 || ascii.view().endsWith(".")) {
+            return false;
+        }
+        var mapped = [0u8; 64];
+        var n: usize = 0;
+        for (ch in local.chars()) {
+            mapped[n] = if (ch.value < 0x80) truncate<u8>(ch.value) else 'a';
+            n += 1;
+        }
+        return localPartOk(mapped[..n]);
+    }
+}
