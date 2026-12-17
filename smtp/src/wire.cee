@@ -1,0 +1,278 @@
+import tls.TlsConfig;
+import tls.TlsStream;
+
+/// The longest reply line read, CRLF included, and the most lines in one reply (ADR 0416 §4): a server cannot make
+/// the client allocate without bound.
+const MAX_LINE: usize = 2048;
+const MAX_LINES: usize = 100;
+
+enum Transport {
+    Plain(AsyncTcpStream),
+    Secure(TlsStream),
+    Gone,
+}
+
+/// One reply: its code, the enhanced status of its first line (or empty), and the text of each line without the
+/// code and status.
+struct Reply {
+    code: u16;
+    enhanced: String;
+    lines: Vector<String>;
+
+    fn positive(borrow this) -> bool => this.code >= 200 && this.code < 400;
+
+    /// The reply as an error of `kind`.
+    fn toError(borrow this, kind: SmtpErrorKind) -> SmtpError {
+        var e = SmtpError.of(kind);
+        e.code = this.code;
+        match (String.from(this.enhanced.view())) {
+            Ok(s) => { e.enhanced = s; }
+            Err(_) => {}
+        }
+        for (k in 0..this.lines.length) {
+            if (k > 0) {
+                match (e.text.append("\n")) {
+                    Ok() => {}
+                    Err(_) => { break; }
+                }
+            }
+            match (e.text.append(this.lines[k].view())) {
+                Ok() => {}
+                Err(_) => { break; }
+            }
+        }
+        return e;
+    }
+
+    fn text(borrow this, out: borrow mut String) -> Result<void, AllocError> {
+        for (k in 0..this.lines.length) {
+            if (k > 0) {
+                out.append("\n")?;
+            }
+            out.append(this.lines[k].view())?;
+        }
+        return Ok();
+    }
+}
+
+/// `x.y.z` (RFC 3463) at the start of `text`, followed by a space or the end: its length, or 0.
+fn enhancedLength(text: Slice<u8>, classDigit: u8) -> usize {
+    if (text.length < 5 || text[0] != classDigit || text[1] != '.') {
+        return 0;
+    }
+    var i: usize = 2;
+    for (part in 0..2) {
+        let start = i;
+        while (i < text.length && text[i] >= '0' && text[i] <= '9' && i - start < 3) {
+            i += 1;
+        }
+        if (i == start) {
+            return 0;
+        }
+        if (part == 0) {
+            if (i >= text.length || text[i] != '.') {
+                return 0;
+            }
+            i += 1;
+        }
+    }
+    if (i < text.length && text[i] != ' ') {
+        return 0;
+    }
+    return i;
+}
+
+/// The connection: a transport and the bytes read from it but not yet used.
+struct Wire {
+    transport: Transport;
+    input: Vector<u8>;
+    start: usize;
+    end: usize;
+
+    fn create(transport: Transport) -> Result<Wire, SmtpError> {
+        var input = Vector<u8>.create();
+        oom(input.resize(4096, 0))?;
+        return Ok(Wire { transport: transport, input: input, start: 0, end: 0 });
+    }
+
+    fn isSecure(borrow this) -> bool => match (this.transport) {
+        Transport.Secure(_) => true,
+        _ => false,
+    };
+
+    /// Whether bytes have been read that no reply used.
+    fn hasUnread(borrow this) -> bool => this.end > this.start;
+
+    async fn write(borrow mut this, bytes: Slice<u8>) -> Result<void, SmtpError> {
+        match (borrow mut this.transport) {
+            Transport.Plain(s) => {
+                match (await s.write(bytes)) {
+                    Ok() => { return Ok(); }
+                    Err(e) => { return Err(SmtpError.of(SmtpErrorKind.Io(e))); }
+                }
+            }
+            Transport.Secure(s) => {
+                match (await s.write(bytes)) {
+                    Ok() => { return Ok(); }
+                    Err(e) => { return Err(SmtpError.of(SmtpErrorKind.Tls(e))); }
+                }
+            }
+            Transport.Gone => { return Err(SmtpError.of(SmtpErrorKind.Closed)); }
+        }
+    }
+
+    /// Reads more bytes after the unread ones.
+    async fn fill(borrow mut this) -> Result<void, SmtpError> {
+        if (this.start > 0) {
+            let unread = this.end - this.start;
+            let w = this.input.viewMut();
+            for (i in 0..unread) {
+                w[i] = w[this.start + i];
+            }
+            this.start = 0;
+            this.end = unread;
+        }
+        if (this.end == this.input.length) {
+            return Err(SmtpError.of(SmtpErrorKind.Protocol));
+        }
+        let room = this.input.viewMut();
+        var n: usize = 0;
+        match (borrow mut this.transport) {
+            Transport.Plain(s) => {
+                match (await s.read(mut room[this.end..])) {
+                    Ok(got) => { n = got; }
+                    Err(e) => { return Err(SmtpError.of(SmtpErrorKind.Io(e))); }
+                }
+            }
+            Transport.Secure(s) => {
+                match (await s.read(mut room[this.end..])) {
+                    Ok(got) => { n = got; }
+                    Err(e) => { return Err(SmtpError.of(SmtpErrorKind.Tls(e))); }
+                }
+            }
+            Transport.Gone => { return Err(SmtpError.of(SmtpErrorKind.Closed)); }
+        }
+        if (n == 0) {
+            return Err(SmtpError.of(SmtpErrorKind.Closed));
+        }
+        this.end += n;
+        return Ok();
+    }
+
+    /// The next line, without its line break, into `out`. A line longer than `MAX_LINE` is `Protocol`.
+    async fn readLine(borrow mut this, out: borrow mut Vector<u8>) -> Result<void, SmtpError> {
+        out.clear();
+        loop {
+            let seen = this.input.view();
+            var i = this.start;
+            while (i < this.end) {
+                if (seen[i] == '\n') {
+                    var stop = i;
+                    if (stop > this.start && seen[stop - 1] == '\r') {
+                        stop -= 1;
+                    }
+                    if (i + 1 - this.start > MAX_LINE) {
+                        return Err(SmtpError.of(SmtpErrorKind.Protocol));
+                    }
+                    oom(out.extend(seen[this.start..stop]))?;
+                    this.start = i + 1;
+                    return Ok();
+                }
+                i += 1;
+            }
+            if (this.end - this.start >= MAX_LINE) {
+                return Err(SmtpError.of(SmtpErrorKind.Protocol));
+            }
+            await this.fill()?;
+        }
+    }
+
+    /// The next reply, all its lines.
+    async fn readReply(borrow mut this) -> Result<Reply, SmtpError> {
+        var reply = Reply { code: 0, enhanced: String.create(), lines: Vector<String>.create() };
+        var line = Vector<u8>.create();
+        loop {
+            await this.readLine(mut line)?;
+            let b = line.view();
+            if (b.length < 3 || (b.length > 3 && b[3] != ' ' && b[3] != '-')) {
+                return Err(SmtpError.of(SmtpErrorKind.Protocol));
+            }
+            var code: u16 = 0;
+            for (k in 0..3) {
+                if (b[k] < '0' || b[k] > '9') {
+                    return Err(SmtpError.of(SmtpErrorKind.Protocol));
+                }
+                code = code * 10 + ((b[k] - '0') as u16);
+            }
+            if (code < 200 || code > 599 || (reply.lines.length > 0 && code != reply.code)) {
+                return Err(SmtpError.of(SmtpErrorKind.Protocol));
+            }
+            reply.code = code;
+            var text = if (b.length > 4) b[4..] else b[3..3];
+            let status = enhancedLength(text, b[0]);
+            if (status > 0) {
+                if (reply.lines.length == 0) {
+                    let s = StringView.fromUtf8(text[..status]) ?? {
+                        return Err(SmtpError.of(SmtpErrorKind.Protocol));
+                    };
+                    oom(reply.enhanced.append(s))?;
+                }
+                text = if (status < text.length) text[status + 1..] else text[status..];
+            }
+            // Replies are ASCII; anything else is kept as U+FFFD rather than refused.
+            var s = String.create();
+            for (c in text) {
+                if (c >= 0x20 && c < 0x7F) {
+                    let _ = oom(s.appendChar(c as u32))?;
+                } else if (c == '\t') {
+                    oom(s.append(" "))?;
+                } else {
+                    let _ = oom(s.appendChar(0xFFFD))?;
+                }
+            }
+            oom(reply.lines.push(s))?;
+            if (b.length == 3 || b[3] == ' ') {
+                return Ok(reply);
+            }
+            if (reply.lines.length >= MAX_LINES) {
+                return Err(SmtpError.of(SmtpErrorKind.Protocol));
+            }
+        }
+    }
+
+    /// STARTTLS's upgrade: the plain stream becomes a TLS session, checked against `serverName`.
+    async fn upgrade(
+        borrow mut this,
+        config: borrow TlsConfig,
+        serverName: StringView,
+        timeoutMs: u64,
+    ) -> Result<void, SmtpError> {
+        let old = replace(mut this.transport, Transport.Gone);
+        match (old) {
+            Transport.Plain(tcp) => {
+                match (await TlsStream.connectWithin(tcp, config, serverName, timeoutMs)) {
+                    Ok(session) => {
+                        this.transport = Transport.Secure(session);
+                        return Ok();
+                    }
+                    Err(e) => { return Err(SmtpError.of(SmtpErrorKind.Tls(e))); }
+                }
+            }
+            _ => { return Err(SmtpError.of(SmtpErrorKind.Protocol)); }
+        }
+    }
+
+    /// Ends TLS politely; the socket closes when the wire is dropped.
+    async fn close(borrow mut this) {
+        match (borrow mut this.transport) {
+            Transport.Secure(s) => {
+                match (await s.shutdown()) {
+                    Ok() => {}
+                    Err(_) => {}
+                }
+            }
+            _ => {}
+        }
+        this.transport = Transport.Gone;
+    }
+}

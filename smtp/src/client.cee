@@ -1,0 +1,612 @@
+import encoding.Base64;
+import mime.Envelope;
+import tls.TlsConfig;
+import tls.TlsStream;
+
+/// A recipient the server refused while it accepted others.
+public struct Refusal {
+    address: String;
+    error: SmtpError;
+
+    public fn recipient(borrow this) -> StringView => this.address.view();
+
+    /// The server's reply to `RCPT TO` (kind `Rejected`).
+    public fn reason(borrow this) -> borrow SmtpError => borrow this.error;
+}
+
+/// What `send` did: the recipients the server accepted, those it refused, and its reply to the data (often with
+/// the queue id).
+public struct SendReport {
+    accepted: Vector<String>;
+    refused: Vector<Refusal>;
+    reply: String;
+
+    public fn acceptedCount(borrow this) -> usize => this.accepted.length;
+
+    public fn acceptedRecipient(borrow this, i: usize) -> StringView => this.accepted[i].view();
+
+    public fn refusedCount(borrow this) -> usize => this.refused.length;
+
+    public fn refusal(borrow this, i: usize) -> borrow Refusal => borrow this.refused[i];
+
+    public fn serverReply(borrow this) -> StringView => this.reply.view();
+}
+
+/// A connection to a submission server (RFC 5321, RFC 6409), ready to send: greeted, protected as the options say,
+/// and authenticated. `send` may be called again for more messages; `quit` ends the session.
+@noncopy
+public struct SmtpClient {
+    wire: Wire;
+    keywords: Vector<String>;
+    sizeLimit: u64;
+    commandMs: u64;
+    dataEndMs: u64;
+    used: bool;
+    broken: bool;
+
+    /// Connects to the options' host, reads the greeting, sends EHLO, starts TLS (implicit, or STARTTLS and EHLO
+    /// again) and authenticates when the options name a user.
+    public async fn connect(options: borrow SmtpOptions) -> Result<SmtpClient, SmtpError> {
+        let host = options.host.view();
+        let resolved: Result<Vector<SocketAddress>, AsyncError> = await Async.timeout(
+            options.connectMs,
+            AsyncError.TimedOut,
+            async () => await AsyncDns.resolve(host, options.port),
+        );
+        let addresses = match (resolved) {
+            Ok(a) => a,
+            Err(AsyncError.TimedOut) => { return Err(SmtpError.of(SmtpErrorKind.TimedOut)); }
+            Err(e) => { return Err(SmtpError.of(SmtpErrorKind.Io(e))); }
+        };
+        var failure = SmtpError.of(SmtpErrorKind.Closed);
+        for (address in addresses.view()) {
+            let connected: Result<AsyncTcpStream, AsyncError> = await Async.timeout(
+                options.connectMs,
+                AsyncError.TimedOut,
+                async () => await AsyncTcpStream.connectTo(address),
+            );
+            match (connected) {
+                Ok(tcp) => { return await SmtpClient.over(tcp, options); }
+                Err(AsyncError.TimedOut) => { failure = SmtpError.of(SmtpErrorKind.TimedOut); }
+                Err(e) => { failure = SmtpError.of(SmtpErrorKind.Io(e)); }
+            }
+        }
+        return Err(failure);
+    }
+
+    /// The session over a connected socket.
+    async fn over(tcp: AsyncTcpStream, options: borrow SmtpOptions) -> Result<SmtpClient, SmtpError> {
+        match (tcp.setNoDelay(true)) {
+            Ok() => {}
+            Err(_) => {}
+        }
+        var chosen: TlsConfig? = null;
+        let needsTls = match (options.security) {
+            SmtpSecurity.None => false,
+            _ => true,
+        };
+        if (needsTls) {
+            match (borrow options.tlsConfig) {
+                Some(c) => { chosen = Some(c.clone()); }
+                null => {
+                    match (TlsConfig.client()) {
+                        Ok(c) => { chosen = Some(c); }
+                        Err(e) => { return Err(SmtpError.of(SmtpErrorKind.Tls(e))); }
+                    }
+                }
+            }
+        }
+        let host = options.host.view();
+        var transport = Transport.Gone;
+        match (options.security) {
+            SmtpSecurity.Implicit => {
+                match (borrow chosen) {
+                    Some(config) => {
+                        match (await TlsStream.connectWithin(tcp, config, host, options.connectMs)) {
+                            Ok(session) => { transport = Transport.Secure(session); }
+                            Err(e) => { return Err(SmtpError.of(SmtpErrorKind.Tls(e))); }
+                        }
+                    }
+                    null => { return Err(SmtpError.of(SmtpErrorKind.InvalidOptions)); }
+                }
+            }
+            _ => { transport = Transport.Plain(tcp); }
+        }
+        var client = SmtpClient {
+            wire: Wire.create(transport)?,
+            keywords: Vector<String>.create(),
+            sizeLimit: 0,
+            commandMs: options.commandMs,
+            dataEndMs: options.dataEndMs,
+            used: false,
+            broken: false,
+        };
+        let greeting = await client.reply(options.connectMs)?;
+        if (greeting.code != 220) {
+            return Err(greeting.toError(SmtpErrorKind.Rejected));
+        }
+        await client.hello(options.helo.view())?;
+        let wantsStartTls = match (options.security) {
+            SmtpSecurity.StartTls => true,
+            SmtpSecurity.StartTlsIfOffered => true,
+            _ => false,
+        };
+        if (wantsStartTls) {
+            if (client.supports("STARTTLS")) {
+                let ready = await client.command("STARTTLS\r\n")?;
+                if (ready.code != 220) {
+                    return Err(ready.toError(SmtpErrorKind.Rejected));
+                }
+                // Bytes after the answer came in the clear and would pass for protected ones (RFC 3207 §6).
+                if (client.wire.hasUnread()) {
+                    return Err(SmtpError.of(SmtpErrorKind.Protocol));
+                }
+                match (borrow chosen) {
+                    Some(config) => { await client.wire.upgrade(config, host, options.connectMs)?; }
+                    null => { return Err(SmtpError.of(SmtpErrorKind.InvalidOptions)); }
+                }
+                await client.hello(options.helo.view())?;
+            } else {
+                match (options.security) {
+                    SmtpSecurity.StartTls => { return Err(SmtpError.of(SmtpErrorKind.TlsUnavailable)); }
+                    _ => {}
+                }
+            }
+        }
+        if (options.username.length > 0) {
+            await client.authenticate(options)?;
+        }
+        return Ok(client);
+    }
+
+    // ---- Talking ----
+
+    /// The next reply, within `ms`. A failure of the connection leaves the client broken.
+    async fn reply(borrow mut this, ms: u64) -> Result<Reply, SmtpError> {
+        if (this.broken) {
+            return Err(SmtpError.of(SmtpErrorKind.Closed));
+        }
+        let got: Result<Reply, SmtpError> = await Async.timeout(
+            ms,
+            SmtpError.of(SmtpErrorKind.TimedOut),
+            async () => await this.wire.readReply(),
+        );
+        match (got) {
+            Ok(r) => { return Ok(r); }
+            Err(e) => {
+                this.broken = true;
+                return Err(e);
+            }
+        }
+    }
+
+    async fn write(borrow mut this, bytes: Slice<u8>, ms: u64) -> Result<void, SmtpError> {
+        if (this.broken) {
+            return Err(SmtpError.of(SmtpErrorKind.Closed));
+        }
+        let done: Result<void, SmtpError> = await Async.timeout(
+            ms,
+            SmtpError.of(SmtpErrorKind.TimedOut),
+            async () => await this.wire.write(bytes),
+        );
+        match (done) {
+            Ok() => { return Ok(); }
+            Err(e) => {
+                this.broken = true;
+                return Err(e);
+            }
+        }
+    }
+
+    /// Sends one command line (with its CRLF) and reads the reply.
+    async fn command(borrow mut this, line: StringView) -> Result<Reply, SmtpError> {
+        await this.write(line.bytes(), this.commandMs)?;
+        return await this.reply(this.commandMs);
+    }
+
+    /// EHLO, or HELO when the server does not know EHLO; reads the extensions.
+    async fn hello(borrow mut this, name: StringView) -> Result<void, SmtpError> {
+        var line = String.create();
+        oom(line.append("EHLO "))?;
+        oom(line.append(name))?;
+        oom(line.append("\r\n"))?;
+        let ehlo = await this.command(line.view())?;
+        this.keywords.clear();
+        this.sizeLimit = 0;
+        if (ehlo.code == 250) {
+            for (k in 1..ehlo.lines.length) {
+                var upper = String.create();
+                for (c in ehlo.lines[k].view().bytes()) {
+                    let u = if (c >= 'a' && c <= 'z') c - 32 else c;
+                    let _ = oom(upper.appendChar(u as u32))?;
+                }
+                if (upper.view().startsWith("SIZE ")) {
+                    this.sizeLimit = digits(upper.view()[5..]);
+                }
+                oom(this.keywords.push(upper))?;
+            }
+            return Ok();
+        }
+        if (ehlo.code < 500) {
+            return Err(ehlo.toError(SmtpErrorKind.Rejected));
+        }
+        line.clear();
+        oom(line.append("HELO "))?;
+        oom(line.append(name))?;
+        oom(line.append("\r\n"))?;
+        let helo = await this.command(line.view())?;
+        if (helo.code != 250) {
+            return Err(helo.toError(SmtpErrorKind.Rejected));
+        }
+        return Ok();
+    }
+
+    /// The parameters of the EHLO keyword `name` (upper case), such as `PLAIN LOGIN` for `AUTH`; null when the
+    /// server did not name it.
+    public fn extension(borrow this, name: StringView) -> StringView? {
+        for (k in 0..this.keywords.length) {
+            let line = this.keywords[k].view();
+            if (line == name) {
+                return Some(line[line.length..]);
+            }
+            if (line.length > name.length && line.startsWith(name) &&
+                (line.bytes()[name.length] == ' ' || line.bytes()[name.length] == '=')) {
+                return Some(line[name.length + 1..]);
+            }
+        }
+        return null;
+    }
+
+    /// Whether the server named the EHLO keyword `name` (upper case): `PIPELINING`, `8BITMIME`, `SMTPUTF8`, …
+    public fn supports(borrow this, name: StringView) -> bool => this.extension(name).isSome();
+
+    /// The server's `SIZE` limit in bytes, 0 when it gave none.
+    public fn maxSize(borrow this) -> u64 => this.sizeLimit;
+
+    /// Whether the session is under TLS.
+    public fn isSecure(borrow this) -> bool => this.wire.isSecure();
+
+    // ---- AUTH ----
+
+    async fn authenticate(borrow mut this, options: borrow SmtpOptions) -> Result<void, SmtpError> {
+        if (!this.wire.isSecure() && !options.insecureAuth) {
+            return Err(SmtpError.of(SmtpErrorKind.AuthUnavailable));
+        }
+        var offered = String.create();
+        match (this.extension("AUTH")) {
+            Some(m) => { oom(offered.append(m))?; }
+            null => {}
+        }
+        // Old servers say `AUTH=LOGIN` as well or instead.
+        for (k in 0..this.keywords.length) {
+            let line = this.keywords[k].view();
+            if (line.startsWith("AUTH=")) {
+                oom(offered.append(" "))?;
+                oom(offered.append(line[5..]))?;
+            }
+        }
+        let mechanism = match (options.auth) {
+            SmtpAuth.Auto => {
+                if (hasWord(offered.view(), "PLAIN")) {
+                    SmtpAuth.Plain
+                } else if (hasWord(offered.view(), "LOGIN")) {
+                    SmtpAuth.Login
+                } else {
+                    return Err(SmtpError.of(SmtpErrorKind.AuthUnavailable));
+                }
+            },
+            SmtpAuth.Plain => SmtpAuth.Plain,
+            SmtpAuth.Login => SmtpAuth.Login,
+            SmtpAuth.XOAuth2 => SmtpAuth.XOAuth2,
+        };
+        let user = options.username.view();
+        let secret = options.password.view();
+        var line = String.create();
+        match (mechanism) {
+            SmtpAuth.Plain => {
+                var raw = Vector<u8>.create();
+                oom(raw.push(0))?;
+                oom(raw.extend(user.bytes()))?;
+                oom(raw.push(0))?;
+                oom(raw.extend(secret.bytes()))?;
+                oom(line.append("AUTH PLAIN "))?;
+                appendBase64(raw.view(), mut line)?;
+                oom(line.append("\r\n"))?;
+                var r = await this.command(line.view())?;
+                if (r.code == 334) {
+                    // A server that wants the response on its own line.
+                    line.clear();
+                    appendBase64(raw.view(), mut line)?;
+                    oom(line.append("\r\n"))?;
+                    r = await this.command(line.view())?;
+                }
+                return authResult(borrow r);
+            }
+            SmtpAuth.Login => {
+                let first = await this.command("AUTH LOGIN\r\n")?;
+                if (first.code != 334) {
+                    return authResult(borrow first);
+                }
+                appendBase64(user.bytes(), mut line)?;
+                oom(line.append("\r\n"))?;
+                let second = await this.command(line.view())?;
+                if (second.code != 334) {
+                    return authResult(borrow second);
+                }
+                line.clear();
+                appendBase64(secret.bytes(), mut line)?;
+                oom(line.append("\r\n"))?;
+                let last = await this.command(line.view())?;
+                return authResult(borrow last);
+            }
+            _ => {
+                var raw = Vector<u8>.create();
+                oom(raw.extend("user=".bytes()))?;
+                oom(raw.extend(user.bytes()))?;
+                oom(raw.extend("\u{1}auth=Bearer ".bytes()))?;
+                oom(raw.extend(secret.bytes()))?;
+                oom(raw.extend("\u{1}\u{1}".bytes()))?;
+                oom(line.append("AUTH XOAUTH2 "))?;
+                appendBase64(raw.view(), mut line)?;
+                oom(line.append("\r\n"))?;
+                var r = await this.command(line.view())?;
+                if (r.code == 334) {
+                    // The server's challenge holds its error as JSON; an empty answer asks for the final reply.
+                    r = await this.command("\r\n")?;
+                }
+                return authResult(borrow r);
+            }
+        }
+    }
+
+    // ---- Sending ----
+
+    /// Sends `message` (the bytes of an RFC 5322 message, such as `MailMessage.write` gives) from the envelope's
+    /// sender to its recipients. Recipients the server refuses are listed in the report while the others get the
+    /// message; when the server refuses all of them, or the sender, or the data, it fails. Line breaks are sent as
+    /// CRLF and lines starting with `.` are dot-stuffed.
+    public async fn send(
+        borrow mut this,
+        envelope: borrow Envelope,
+        message: Slice<u8>,
+    ) -> Result<SendReport, SmtpError> {
+        if (this.broken) {
+            return Err(SmtpError.of(SmtpErrorKind.Closed));
+        }
+        if (envelope.recipientCount() == 0) {
+            return Err(SmtpError.of(SmtpErrorKind.InvalidAddress));
+        }
+        var utf8 = !isAscii(envelope.senderAddress().bytes());
+        checkEnvelopeAddress(envelope.senderAddress())?;
+        for (k in 0..envelope.recipientCount()) {
+            checkEnvelopeAddress(envelope.recipient(k))?;
+            if (!isAscii(envelope.recipient(k).bytes())) {
+                utf8 = true;
+            }
+        }
+        if (utf8 && !this.supports("SMTPUTF8")) {
+            return Err(SmtpError.of(SmtpErrorKind.InvalidAddress));
+        }
+        var data = Vector<u8>.create();
+        let eightBit = stuff(message, mut data)?;
+        if (this.sizeLimit > 0 && (data.length as u64) > this.sizeLimit) {
+            var e = SmtpError.of(SmtpErrorKind.TooLarge);
+            e.code = 552;
+            return Err(e);
+        }
+        if (this.used) {
+            let r = await this.command("RSET\r\n")?;
+            if (r.code != 250) {
+                return Err(r.toError(SmtpErrorKind.Rejected));
+            }
+        }
+        this.used = true;
+
+        var mail = String.create();
+        oom(mail.append("MAIL FROM:<"))?;
+        oom(mail.append(envelope.senderAddress()))?;
+        oom(mail.append(">"))?;
+        if (this.supports("SIZE")) {
+            oom(mail.append(" SIZE="))?;
+            oom(mail.appendNumber(data.length))?;
+        }
+        if (eightBit && this.supports("8BITMIME")) {
+            oom(mail.append(" BODY=8BITMIME"))?;
+        }
+        if (utf8) {
+            oom(mail.append(" SMTPUTF8"))?;
+        }
+        oom(mail.append("\r\n"))?;
+        var rcpts = Vector<String>.create();
+        for (k in 0..envelope.recipientCount()) {
+            var line = String.create();
+            oom(line.append("RCPT TO:<"))?;
+            oom(line.append(envelope.recipient(k)))?;
+            oom(line.append(">\r\n"))?;
+            oom(rcpts.push(line))?;
+        }
+
+        var report = SendReport {
+            accepted: Vector<String>.create(),
+            refused: Vector<Refusal>.create(),
+            reply: String.create(),
+        };
+        var mailError: SmtpError? = null;
+        if (this.supports("PIPELINING")) {
+            // RFC 2920: the sender and every recipient in one write, then the replies in order.
+            var batch = String.create();
+            oom(batch.append(mail.view()))?;
+            for (k in 0..rcpts.length) {
+                oom(batch.append(rcpts[k].view()))?;
+            }
+            await this.write(batch.view().bytes(), this.commandMs)?;
+            let first = await this.reply(this.commandMs)?;
+            if (first.code != 250) {
+                mailError = Some(first.toError(SmtpErrorKind.Rejected));
+            }
+            for (k in 0..rcpts.length) {
+                let r = await this.reply(this.commandMs)?;
+                this.recipientReply(borrow r, envelope.recipient(k), mut report)?;
+            }
+        } else {
+            let first = await this.command(mail.view())?;
+            if (first.code != 250) {
+                return Err(first.toError(SmtpErrorKind.Rejected));
+            }
+            for (k in 0..rcpts.length) {
+                let r = await this.command(rcpts[k].view())?;
+                this.recipientReply(borrow r, envelope.recipient(k), mut report)?;
+            }
+        }
+        match (mailError) {
+            Some(e) => { return Err(e); }
+            null => {}
+        }
+        if (report.accepted.length == 0) {
+            var e = report.refused[0].error.clone().ok() ?? SmtpError.of(SmtpErrorKind.OutOfMemory);
+            e.kind = SmtpErrorKind.AllRecipientsRefused;
+            return Err(e);
+        }
+        let go = await this.command("DATA\r\n")?;
+        if (go.code != 354) {
+            return Err(go.toError(SmtpErrorKind.Rejected));
+        }
+        await this.write(data.view(), this.dataEndMs)?;
+        let done = await this.reply(this.dataEndMs)?;
+        if (done.code != 250) {
+            return Err(done.toError(SmtpErrorKind.Rejected));
+        }
+        oom(done.text(mut report.reply))?;
+        return Ok(report);
+    }
+
+    fn recipientReply(
+        borrow this,
+        r: borrow Reply,
+        address: StringView,
+        report: borrow mut SendReport,
+    ) -> Result<void, SmtpError> {
+        if (r.code == 250 || r.code == 251) {
+            return oom(report.accepted.push(oom(String.from(address))?));
+        }
+        return oom(report.refused.push(Refusal {
+            address: oom(String.from(address))?,
+            error: r.toError(SmtpErrorKind.Rejected),
+        }));
+    }
+
+    /// Ends any transaction (RSET).
+    public async fn reset(borrow mut this) -> Result<void, SmtpError> {
+        let r = await this.command("RSET\r\n")?;
+        if (r.code != 250) {
+            return Err(r.toError(SmtpErrorKind.Rejected));
+        }
+        this.used = false;
+        return Ok();
+    }
+
+    /// Ends the session: QUIT, then TLS's close_notify. The connection closes when the client is dropped.
+    public async fn quit(borrow mut this) -> Result<void, SmtpError> {
+        if (this.broken) {
+            await this.wire.close();
+            return Ok();
+        }
+        let r = await this.command("QUIT\r\n");
+        await this.wire.close();
+        this.broken = true;
+        match (r) {
+            Ok(reply) => {
+                if (reply.code != 221) {
+                    return Err(reply.toError(SmtpErrorKind.Rejected));
+                }
+                return Ok();
+            }
+            Err(e) => { return Err(e); }
+        }
+    }
+}
+
+fn hasWord(list: StringView, word: StringView) -> bool {
+    for (w in list.split(" ")) {
+        if (w == word) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn authResult(r: borrow Reply) -> Result<void, SmtpError> {
+    if (r.code == 235) {
+        return Ok();
+    }
+    return Err(r.toError(SmtpErrorKind.Rejected));
+}
+
+fn appendBase64(data: Slice<u8>, out: borrow mut String) -> Result<void, SmtpError> {
+    var encoded = Vector<u8>.create();
+    oom(Base64.encode(data, mut encoded))?;
+    let text = StringView.fromUtf8(encoded.view()) ?? { return Err(SmtpError.of(SmtpErrorKind.OutOfMemory)); };
+    return oom(out.append(text));
+}
+
+fn digits(text: StringView) -> u64 {
+    var n: u64 = 0;
+    for (c in text.bytes()) {
+        if (c < '0' || c > '9' || n > 1000000000000) {
+            break;
+        }
+        n = n * 10 + ((c - '0') as u64);
+    }
+    return n;
+}
+
+fn isAscii(bytes: Slice<u8>) -> bool {
+    for (b in bytes) {
+        if (b >= 0x80) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// An address that would break the command line it goes into.
+fn checkEnvelopeAddress(address: StringView) -> Result<void, SmtpError> {
+    for (b in address.bytes()) {
+        if (b <= ' ' || b == 0x7F || b == '<' || b == '>') {
+            return Err(SmtpError.of(SmtpErrorKind.InvalidAddress));
+        }
+    }
+    return Ok();
+}
+
+/// The data as DATA sends it (RFC 5321 §4.5.2): every line break CRLF, a `.` doubled at a line's start, a final
+/// CRLF, then `.` CRLF. Whether any byte is 8-bit.
+fn stuff(message: Slice<u8>, out: borrow mut Vector<u8>) -> Result<bool, SmtpError> {
+    oom(out.reserve(message.length + message.length / 64 + 8))?;
+    var eightBit = false;
+    var lineStart = true;
+    var i: usize = 0;
+    while (i < message.length) {
+        let b = message[i];
+        if (b == '\r' || b == '\n') {
+            oom(out.extend("\r\n".bytes()))?;
+            i += if (b == '\r' && i + 1 < message.length && message[i + 1] == '\n') 2 else 1;
+            lineStart = true;
+            continue;
+        }
+        if (lineStart && b == '.') {
+            oom(out.push('.'))?;
+        }
+        if (b >= 0x80) {
+            eightBit = true;
+        }
+        oom(out.push(b))?;
+        lineStart = false;
+        i += 1;
+    }
+    if (!lineStart || message.length == 0) {
+        oom(out.extend("\r\n".bytes()))?;
+    }
+    oom(out.extend(".\r\n".bytes()))?;
+    return Ok(eightBit);
+}
