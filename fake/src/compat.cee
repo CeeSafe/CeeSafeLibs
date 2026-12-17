@@ -1,0 +1,342 @@
+// rand 0.10.5's `StdRng` (ChaCha12 from the crate chacha20 0.10.2, read through rand_core 0.10.1's `BlockRng`) and
+// the sampling rand and `fake` 5.1.0 do with it, step for step, so that a seed gives Laravel for Rust's values.
+
+const BUFFER_WORDS: usize = 64;
+
+/// A seeded generator that gives the numbers rand's `StdRng` gives for the same seed: ChaCha with 12 rounds, a
+/// 64-bit block counter, four blocks at a time. It is not for keys or tokens: anyone who knows the seed knows the
+/// numbers.
+public struct Compat {
+    key: [u32; 8];
+    counter: u64;
+    buffer: [u32; 64];
+    index: usize;
+
+    /// rand_core's `seed_from_u64`: the key is eight outputs of PCG32 from `seed`.
+    public fn seeded(seed: u64) -> Compat {
+        var state = seed;
+        var key: [u32; 8] = [0, 0, 0, 0, 0, 0, 0, 0];
+        for (k in 0..8) {
+            state = state.wrappingMul(0x5851F42D4C957F2D).wrappingAdd(0xA17654E46FBE17F3);
+            let xorshifted = truncate<u32>(((state >> 18) ^ state) >> 27);
+            key[k] = xorshifted.rotateRight(truncate<u32>(state >> 59));
+        }
+        return Compat.withKey(key);
+    }
+
+    /// `from_seed`: the 32 bytes are the key, little-endian words.
+    public fn fromSeed(seed: Slice<u8>) -> Compat {
+        var key: [u32; 8] = [0, 0, 0, 0, 0, 0, 0, 0];
+        for (k in 0..8) {
+            if (k * 4 + 3 < seed.length) {
+                key[k] = (seed[k * 4] as u32) | ((seed[k * 4 + 1] as u32) << 8) | ((seed[k * 4 + 2] as u32) << 16) |
+                    ((seed[k * 4 + 3] as u32) << 24);
+            }
+        }
+        return Compat.withKey(key);
+    }
+
+    fn withKey(key: [u32; 8]) -> Compat {
+        var buffer: [u32; 64] = [0; 64];
+        return Compat { key: key, counter: 0, buffer: buffer, index: BUFFER_WORDS };
+    }
+
+    /// Four ChaCha12 blocks into the buffer.
+    fn generate(borrow mut this) {
+        for (b in 0..4) {
+            let counter = this.counter.wrappingAdd(b as u64);
+            var input: [u32; 16] = [
+                0x61707865, 0x3320646e, 0x79622d32, 0x6b206574,
+                this.key[0], this.key[1], this.key[2], this.key[3],
+                this.key[4], this.key[5], this.key[6], this.key[7],
+                truncate<u32>(counter), truncate<u32>(counter >> 32), 0, 0,
+            ];
+            var x = input;
+            for (r in 0..6) {
+                quarter(mut x, 0, 4, 8, 12);
+                quarter(mut x, 1, 5, 9, 13);
+                quarter(mut x, 2, 6, 10, 14);
+                quarter(mut x, 3, 7, 11, 15);
+                quarter(mut x, 0, 5, 10, 15);
+                quarter(mut x, 1, 6, 11, 12);
+                quarter(mut x, 2, 7, 8, 13);
+                quarter(mut x, 3, 4, 9, 14);
+                let _ = r;
+            }
+            for (i in 0..16) {
+                this.buffer[b * 16 + i] = x[i].wrappingAdd(input[i]);
+            }
+            input[0] = 0;
+        }
+        this.counter = this.counter.wrappingAdd(4);
+    }
+
+    /// The next 32-bit word.
+    public fn nextU32(borrow mut this) -> u32 {
+        if (this.index >= BUFFER_WORDS) {
+            this.generate();
+            this.index = 0;
+        }
+        let v = this.buffer[this.index];
+        this.index += 1;
+        return v;
+    }
+
+    /// Two words, the first the low half (rand_core's `next_u64_from_u32`, across a refill as it does).
+    public fn nextU64(borrow mut this) -> u64 {
+        let index = this.index;
+        var lo: u32 = 0;
+        var hi: u32 = 0;
+        if (index < BUFFER_WORDS - 1) {
+            lo = this.buffer[index];
+            hi = this.buffer[index + 1];
+            this.index = index + 2;
+        } else {
+            lo = this.buffer[BUFFER_WORDS - 1];
+            this.generate();
+            hi = this.buffer[0];
+            this.index = 1;
+            if (index >= BUFFER_WORDS) {
+                lo = hi;
+                hi = this.buffer[1];
+                this.index = 2;
+            }
+        }
+        return ((hi as u64) << 32) | (lo as u64);
+    }
+
+    /// Bytes, a word at a time, little-endian; a part of a word at the end uses up the word.
+    public fn fillBytes(borrow mut this, into: SliceMut<u8>) {
+        var k: usize = 0;
+        while (k < into.length) {
+            let w = this.nextU32();
+            var j: usize = 0;
+            while (j < 4 && k < into.length) {
+                into[k] = truncate<u8>(w >> (8 * truncate<u32>(j)));
+                k += 1;
+                j += 1;
+            }
+        }
+    }
+
+    /// rand's `random::<bool>()`: the top bit of a word.
+    public fn nextBool(borrow mut this) -> bool => (this.nextU32() >> 31) == 1;
+
+    /// rand's `random_range(low..=high)` for a 32-bit (or smaller) integer: Canon's method, as rand does it
+    /// without its `unbiased` feature. `low` and `high` are the integers' bits.
+    public fn rangeU32(borrow mut this, low: u32, high: u32) -> u32 {
+        let range = high.wrappingSub(low).wrappingAdd(1);
+        if (range == 0) {
+            return this.nextU32();
+        }
+        let product = (this.nextU32() as u64) * (range as u64);
+        var result = truncate<u32>(product >> 32);
+        let lo = truncate<u32>(product);
+        if (lo > (0 as u32).wrappingSub(range)) {
+            let more = truncate<u32>(((this.nextU32() as u64) * (range as u64)) >> 32);
+            if (lo.checkedAdd(more).isNull()) {
+                result += 1;
+            }
+        }
+        return low.wrappingAdd(result);
+    }
+
+    /// The same for 64-bit integers.
+    public fn rangeU64(borrow mut this, low: u64, high: u64) -> u64 {
+        let range = high.wrappingSub(low).wrappingAdd(1);
+        if (range == 0) {
+            return this.nextU64();
+        }
+        let (h, lo) = mulWide(this.nextU64(), range);
+        var result = h;
+        if (lo > (0 as u64).wrappingSub(range)) {
+            let (more, _) = mulWide(this.nextU64(), range);
+            if (lo.checkedAdd(more).isNull()) {
+                result += 1;
+            }
+        }
+        return low.wrappingAdd(result);
+    }
+
+    /// The same for 128-bit integers (`i128`, which Laravel for Rust's `number` and `decimal` sample in).
+    fn rangeWide(borrow mut this, low: Wide, high: Wide) -> Wide {
+        let range = high.sub(low).add(Wide.of(1));
+        if (range.isZero()) {
+            return this.nextWide();
+        }
+        let (h, lo) = range.mulFull(this.nextWide());
+        var result = h;
+        if (lo.greater(range.neg())) {
+            let (more, _) = range.mulFull(this.nextWide());
+            if (lo.addOverflows(more)) {
+                result = result.add(Wide.of(1));
+            }
+        }
+        return low.add(result);
+    }
+
+    fn nextWide(borrow mut this) -> Wide {
+        let x = this.nextU64();
+        let y = this.nextU64();
+        return Wide { hi: y, lo: x };
+    }
+
+    /// `random_range(0..n)` for a `usize`: 32-bit sampling unless `n - 1` needs more.
+    public fn below(borrow mut this, n: usize) -> usize {
+        let high = (n - 1) as u64;
+        if (high > 0xFFFFFFFF) {
+            return truncate<usize>(this.rangeU64(0, high));
+        }
+        return this.rangeU32(0, truncate<u32>(high)) as usize;
+    }
+
+    /// `random_range(low..=high)` for an `i64` (64-bit sampling).
+    public fn rangeI64(borrow mut this, low: i64, high: i64) -> i64 =>
+        bitsToI64(this.rangeU64(i64Bits(low), i64Bits(high)));
+
+    /// `random_range(low..=high)` for an `i64` widened to `i128`, as `number` does.
+    public fn rangeI64Wide(borrow mut this, low: i64, high: i64) -> i64 {
+        let v = this.rangeWide(Wide.ofI64(low), Wide.ofI64(high));
+        return bitsToI64(v.lo);
+    }
+
+    /// `random_range(low..=high)` for an `f64`: 52 random bits as a number in [1, 2), less one, scaled.
+    public fn rangeF64(borrow mut this, low: f64, high: f64) -> f64 {
+        let scale = high - low;
+        let one2 = f64.fromBits((this.nextU64() >> 12) | (1023u64 << 52));
+        return (one2 - 1.0) * scale + low;
+    }
+
+    /// `random_ratio(numerator, denominator)`.
+    public fn ratio(borrow mut this, numerator: u32, denominator: u32) -> bool {
+        if (numerator == denominator) {
+            return true;
+        }
+        let p = round<f64>(numerator) / round<f64>(denominator) * 18446744073709551616.0;
+        let limit = saturatingTruncate<u64>(p);
+        return this.nextU64() < limit;
+    }
+}
+
+fn quarter(x: borrow mut [u32; 16], a: usize, b: usize, c: usize, d: usize) {
+    x[a] = x[a].wrappingAdd(x[b]);
+    x[d] = (x[d] ^ x[a]).rotateLeft(16);
+    x[c] = x[c].wrappingAdd(x[d]);
+    x[b] = (x[b] ^ x[c]).rotateLeft(12);
+    x[a] = x[a].wrappingAdd(x[b]);
+    x[d] = (x[d] ^ x[a]).rotateLeft(8);
+    x[c] = x[c].wrappingAdd(x[d]);
+    x[b] = (x[b] ^ x[c]).rotateLeft(7);
+}
+
+fn i64Bits(v: i64) -> u64 => truncate<u64>(v);
+
+fn bitsToI64(v: u64) -> i64 => truncate<i64>(v);
+
+/// The 128-bit product of two 64-bit numbers: (high, low).
+fn mulWide(a: u64, b: u64) -> (u64, u64) {
+    let a0 = a & 0xFFFFFFFF;
+    let a1 = a >> 32;
+    let b0 = b & 0xFFFFFFFF;
+    let b1 = b >> 32;
+    let p00 = a0 * b0;
+    let p01 = a0 * b1;
+    let p10 = a1 * b0;
+    let p11 = a1 * b1;
+    let middle = (p00 >> 32) + (p01 & 0xFFFFFFFF) + (p10 & 0xFFFFFFFF);
+    let lo = (p00 & 0xFFFFFFFF) | (middle << 32);
+    let hi = p11 + (p01 >> 32) + (p10 >> 32) + (middle >> 32);
+    return (hi, lo);
+}
+
+/// A 128-bit integer, two's complement, for rand's `i128` sampling.
+struct Wide {
+    hi: u64;
+    lo: u64;
+
+    fn of(v: u64) -> Wide => Wide { hi: 0, lo: v };
+
+    fn ofI64(v: i64) -> Wide => Wide { hi: if (v < 0) 0xFFFFFFFFFFFFFFFF else 0, lo: i64Bits(v) };
+
+    fn isZero(this) -> bool => this.hi == 0 && this.lo == 0;
+
+    fn isNegative(this) -> bool => (this.hi >> 63) == 1;
+
+    fn add(this, o: Wide) -> Wide {
+        let lo = this.lo.wrappingAdd(o.lo);
+        let carry: u64 = if (lo < this.lo) 1 else 0;
+        return Wide { hi: this.hi.wrappingAdd(o.hi).wrappingAdd(carry), lo: lo };
+    }
+
+    fn addOverflows(this, o: Wide) -> bool {
+        let lo = this.lo.wrappingAdd(o.lo);
+        let carry: u64 = if (lo < this.lo) 1 else 0;
+        let hi = this.hi.wrappingAdd(o.hi);
+        return hi < this.hi || (carry == 1 && hi == 0xFFFFFFFFFFFFFFFF);
+    }
+
+    fn neg(this) -> Wide => Wide { hi: ~this.hi, lo: ~this.lo }.add(Wide.of(1));
+
+    fn sub(this, o: Wide) -> Wide => this.add(o.neg());
+
+    fn greater(this, o: Wide) -> bool => this.hi > o.hi || (this.hi == o.hi && this.lo > o.lo);
+
+    /// The 256-bit product, unsigned: (high 128 bits, low 128 bits).
+    fn mulFull(this, o: Wide) -> (Wide, Wide) {
+        // Four 64-bit limbs of each, schoolbook.
+        let (h00, l00) = mulWide(this.lo, o.lo);
+        let (h01, l01) = mulWide(this.lo, o.hi);
+        let (h10, l10) = mulWide(this.hi, o.lo);
+        let (h11, l11) = mulWide(this.hi, o.hi);
+        // limb1 = h00 + l01 + l10
+        var limb1 = h00;
+        var carry1: u64 = 0;
+        limb1 = limb1.wrappingAdd(l01);
+        if (limb1 < l01) {
+            carry1 += 1;
+        }
+        limb1 = limb1.wrappingAdd(l10);
+        if (limb1 < l10) {
+            carry1 += 1;
+        }
+        // limb2 = h01 + h10 + l11 + carry1
+        var limb2 = h01;
+        var carry2: u64 = 0;
+        limb2 = limb2.wrappingAdd(h10);
+        if (limb2 < h10) {
+            carry2 += 1;
+        }
+        limb2 = limb2.wrappingAdd(l11);
+        if (limb2 < l11) {
+            carry2 += 1;
+        }
+        limb2 = limb2.wrappingAdd(carry1);
+        if (limb2 < carry1) {
+            carry2 += 1;
+        }
+        let limb3 = h11.wrappingAdd(carry2);
+        return (Wide { hi: limb3, lo: limb2 }, Wide { hi: limb1, lo: l00 });
+    }
+
+    /// The quotient and remainder of an unsigned division by `d` (not 0).
+    fn divRem(this, d: u64) -> (Wide, u64) {
+        var q = Wide.of(0);
+        var r: u64 = 0;
+        var i: u32 = 128;
+        while (i > 0) {
+            i -= 1;
+            let bit = if (i >= 64) (this.hi >> (i - 64)) & 1 else (this.lo >> i) & 1;
+            let top = r >> 63;
+            r = (r << 1) | bit;
+            if (top == 1 || r >= d) {
+                r = r.wrappingSub(d);
+                if (i >= 64) {
+                    q.hi |= 1u64 << (i - 64);
+                } else {
+                    q.lo |= 1u64 << i;
+                }
+            }
+        }
+        return (q, r);
+    }
+}
