@@ -1,0 +1,152 @@
+// Punycode (RFC 3492): a label's code points as ASCII and back, with the overflow checks of its section 6.4.
+
+const BASE: u32 = 36;
+const T_MIN: u32 = 1;
+const T_MAX: u32 = 26;
+const SKEW: u32 = 38;
+const DAMP: u32 = 700;
+const INITIAL_BIAS: u32 = 72;
+const INITIAL_N: u32 = 128;
+
+fn adapt(delta: u32, points: u32, first: bool) -> u32 {
+    var d = if (first) delta / DAMP else delta / 2;
+    d += d / points;
+    var k: u32 = 0;
+    while (d > (BASE - T_MIN) * T_MAX / 2) {
+        d /= BASE - T_MIN;
+        k += BASE;
+    }
+    return k + (BASE - T_MIN + 1) * d / (d + SKEW);
+}
+
+fn digitValue(b: u8) -> u32? {
+    if (b >= 'a' && b <= 'z') {
+        return Some((b - 'a') as u32);
+    }
+    if (b >= 'A' && b <= 'Z') {
+        return Some((b - 'A') as u32);
+    }
+    if (b >= '0' && b <= '9') {
+        return Some((b - '0') as u32 + 26);
+    }
+    return null;
+}
+
+fn digitChar(d: u32) -> u32 => if (d < 26) 'a' as u32 + d else '0' as u32 + d - 26;
+
+fn threshold(k: u32, bias: u32) -> u32 => if (k <= bias) T_MIN else if (k >= bias + T_MAX) T_MAX else k - bias;
+
+/// RFC 3492's encoding of a label.
+public struct Punycode {
+    /// The Punycode `input`'s code points (without `xn--`), or null when it is not valid Punycode.
+    public fn decode(input: StringView) -> Result<Vector<u32>?, AllocError> {
+        var out = Vector<u32>.create();
+        let bytes = input.bytes();
+        var start: usize = 0;
+        match (input.lastIndexOf("-")) {
+            Some(dash) => {
+                for (b in bytes[..dash]) {
+                    if (b >= 0x80) {
+                        return Ok(null);
+                    }
+                    out.push(b as u32)?;
+                }
+                start = dash + 1;
+                if (dash > 0 && start == bytes.length) {
+                    // Only basic code points and a delimiter: RFC 3492 allows it; UTS #46 rejects it elsewhere.
+                    return Ok(Some(out));
+                }
+            }
+            null => {}
+        }
+        var n = INITIAL_N;
+        var i: u32 = 0;
+        var bias = INITIAL_BIAS;
+        var pos = start;
+        while (pos < bytes.length) {
+            let oldI = i;
+            var w: u32 = 1;
+            var k = BASE;
+            loop {
+                if (pos >= bytes.length) {
+                    return Ok(null);
+                }
+                let digit = digitValue(bytes[pos]) ?? { return Ok(null); };
+                pos += 1;
+                let step = digit.checkedMul(w) ?? { return Ok(null); };
+                i = i.checkedAdd(step) ?? { return Ok(null); };
+                let t = threshold(k, bias);
+                if (digit < t) {
+                    break;
+                }
+                w = w.checkedMul(BASE - t) ?? { return Ok(null); };
+                k += BASE;
+            }
+            let count = truncate<u32>(out.length + 1);
+            bias = adapt(i - oldI, count, oldI == 0);
+            n = n.checkedAdd(i / count) ?? { return Ok(null); };
+            i %= count;
+            if (n > 0x10FFFF || (n >= 0xD800 && n <= 0xDFFF) || n < 0x80) {
+                return Ok(null);
+            }
+            out.insert(i as usize, n)?;
+            i += 1;
+        }
+        return Ok(Some(out));
+    }
+
+    /// `input` in Punycode (without `xn--`), or null when it overflows.
+    public fn encode(input: Slice<u32>, out: borrow mut String) -> Result<bool, AllocError> {
+        var basic: u32 = 0;
+        for (c in input) {
+            if (c < 0x80) {
+                let _ = out.appendChar(c)?;
+                basic += 1;
+            }
+        }
+        let total = truncate<u32>(input.length);
+        if (basic > 0) {
+            out.append("-")?;
+        }
+        var n = INITIAL_N;
+        var delta: u32 = 0;
+        var bias = INITIAL_BIAS;
+        var handled = basic;
+        while (handled < total) {
+            var m: u32 = 0xFFFFFFFF;
+            for (c in input) {
+                if (c >= n && c < m) {
+                    m = c;
+                }
+            }
+            let grow = (m - n).checkedMul(handled + 1) ?? { return Ok(false); };
+            delta = delta.checkedAdd(grow) ?? { return Ok(false); };
+            n = m;
+            for (c in input) {
+                if (c < n) {
+                    delta = delta.checkedAdd(1) ?? { return Ok(false); };
+                }
+                if (c == n) {
+                    var q = delta;
+                    var k = BASE;
+                    loop {
+                        let t = threshold(k, bias);
+                        if (q < t) {
+                            break;
+                        }
+                        let _ = out.appendChar(digitChar(t + (q - t) % (BASE - t)))?;
+                        q = (q - t) / (BASE - t);
+                        k += BASE;
+                    }
+                    let _ = out.appendChar(digitChar(q))?;
+                    bias = adapt(delta, handled + 1, handled == basic);
+                    delta = 0;
+                    handled += 1;
+                }
+            }
+            delta += 1;
+            n += 1;
+        }
+        return Ok(true);
+    }
+}

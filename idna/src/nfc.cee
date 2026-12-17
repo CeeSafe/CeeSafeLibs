@@ -1,0 +1,155 @@
+// Normalization Form C (UAX #15), which UTS #46 applies after mapping: full canonical decomposition, canonical
+// ordering, then canonical composition, with Hangul syllables composed and decomposed by arithmetic.
+
+const S_BASE: u32 = 0xAC00;
+const L_BASE: u32 = 0x1100;
+const V_BASE: u32 = 0x1161;
+const T_BASE: u32 = 0x11A7;
+const L_COUNT: u32 = 19;
+const V_COUNT: u32 = 21;
+const T_COUNT: u32 = 28;
+const N_COUNT: u32 = 588;
+const S_COUNT: u32 = 11172;
+
+/// The index of the last entry of sorted `table` that is at most `key`, or null when every entry is greater.
+fn floorIndex(table: Slice<u32>, key: u32) -> usize? {
+    var low: usize = 0;
+    var high = table.length;
+    while (low < high) {
+        let mid = low + (high - low) / 2;
+        if (table[mid] <= key) {
+            low = mid + 1;
+        } else {
+            high = mid;
+        }
+    }
+    return if (low == 0) null else Some(low - 1);
+}
+
+/// The canonical combining class of `c`.
+fn combiningClass(c: u32) -> u8 {
+    let i = floorIndex(CCC[..], c << 8 | 0xFF) ?? { return 0; };
+    let entry = CCC[i];
+    return if (entry >> 8 == c) truncate<u8>(entry & 0xFF) else 0;
+}
+
+/// Whether `c` is of the general category Mark (Mn, Mc or Me).
+fn isMark(c: u32) -> bool {
+    let i = floorIndex(MARKS[..], c << 11 | 0x7FF) ?? { return false; };
+    let entry = MARKS[i];
+    return c <= (entry >> 11) + (entry & 0x7FF);
+}
+
+fn decomposeInto(c: u32, out: borrow mut Vector<u32>) -> Result<void, AllocError> {
+    if (c >= S_BASE && c < S_BASE + S_COUNT) {
+        let s = c - S_BASE;
+        out.push(L_BASE + s / N_COUNT)?;
+        out.push(V_BASE + s % N_COUNT / T_COUNT)?;
+        if (s % T_COUNT != 0) {
+            out.push(T_BASE + s % T_COUNT)?;
+        }
+        return Ok();
+    }
+    match (floorIndex(DECOMP_KEYS[..], c)) {
+        Some(i) => {
+            if (DECOMP_KEYS[i] == c) {
+                let value = DECOMP_VALUES[i];
+                let offset = (value >> 8) as usize;
+                for (k in 0..(value & 0xFF) as usize) {
+                    out.push(DECOMP_POOL[offset + k])?;
+                }
+                return Ok();
+            }
+        }
+        null => {}
+    }
+    return out.push(c);
+}
+
+fn composePair(first: u32, second: u32) -> u32? {
+    if (first >= L_BASE && first < L_BASE + L_COUNT && second >= V_BASE && second < V_BASE + V_COUNT) {
+        return Some(S_BASE + ((first - L_BASE) * V_COUNT + second - V_BASE) * T_COUNT);
+    }
+    if (first >= S_BASE && first < S_BASE + S_COUNT && (first - S_BASE) % T_COUNT == 0 && second > T_BASE &&
+        second < T_BASE + T_COUNT) {
+        return Some(first + second - T_BASE);
+    }
+    let key = (first as u64) << 21 | second as u64;
+    var low: usize = 0;
+    var high = COMP_KEYS.length;
+    while (low < high) {
+        let mid = low + (high - low) / 2;
+        if (COMP_KEYS[mid] < key) {
+            low = mid + 1;
+        } else {
+            high = mid;
+        }
+    }
+    if (low < COMP_KEYS.length && COMP_KEYS[low] == key) {
+        return Some(COMP_VALUES[low]);
+    }
+    return null;
+}
+
+fn nfc(text: Slice<u32>) -> Result<Vector<u32>, AllocError> {
+    var d = Vector<u32>.create();
+    for (c in text) {
+        decomposeInto(c, mut d)?;
+    }
+    // Canonical ordering: each run of non-starters sorted by class, stably.
+    var i: usize = 1;
+    while (i < d.length) {
+        let cc = combiningClass(d[i]);
+        if (cc != 0) {
+            var j = i;
+            while (j > 0 && combiningClass(d[j - 1]) > cc) {
+                let t = d[j - 1];
+                d[j - 1] = d[j];
+                d[j] = t;
+                j -= 1;
+            }
+        }
+        i += 1;
+    }
+    var out = Vector<u32>.create();
+    if (d.length == 0) {
+        return Ok(out);
+    }
+    var starter: usize? = null;
+    var lastClass: u32 = 256;
+    if (combiningClass(d[0]) == 0) {
+        starter = Some(0);
+        lastClass = 0;
+    }
+    out.push(d[0])?;
+    for (k in 1..d.length) {
+        let c = d[k];
+        let cc = combiningClass(c) as u32;
+        match (starter) {
+            Some(s) => {
+                if (lastClass < cc || lastClass == 0) {
+                    match (composePair(out[s], c)) {
+                        Some(composed) => {
+                            out[s] = composed;
+                            continue;
+                        }
+                        null => {}
+                    }
+                }
+            }
+            null => {}
+        }
+        if (cc == 0) {
+            starter = Some(out.length);
+        }
+        lastClass = cc;
+        out.push(c)?;
+    }
+    return Ok(out);
+}
+
+/// Normalization Form C, for the package's own use and its tests (a general normalization package may take it).
+public struct Nfc {
+    /// `text`'s code points in Normalization Form C.
+    public fn normalize(text: Slice<u32>) -> Result<Vector<u32>, AllocError> => nfc(text);
+}

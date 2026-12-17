@@ -1,0 +1,234 @@
+// Unicode's conformance files, which tools/gen_idna.py copies to out/ with the data it reads (they are not
+// committed: ADR 0409), and examples.
+
+fn readAll(path: StringView) -> String? {
+    var file = match (File.open(path)) {
+        Ok(f) => f,
+        Err(_) => { return null; }
+    };
+    var bytes = Vector<u8>.create();
+    var buffer = [0u8; 65536];
+    loop {
+        let n = file.read(mut buffer[..])!;
+        if (n == 0) {
+            break;
+        }
+        for (b in buffer[..n]) {
+            bytes.push(b)!;
+        }
+    }
+    return Some(String.from(StringView.fromUtf8(bytes[..])!)!);
+}
+
+fn conformanceFile(name: StringView) -> String? {
+    var path = String.from("out/")!;
+    path.append(name)!;
+    let found = readAll(path.view());
+    if (found.isSome()) {
+        return found;
+    }
+    var up = String.from("../out/")!;
+    up.append(name)!;
+    return readAll(up.view());
+}
+
+fn hexDigit(b: u8) -> u32 => if (b <= '9') (b - '0') as u32 else if (b <= 'F') (b - 'A' + 10) as u32 else (b - 'a' + 10) as u32;
+
+/// The column with `\uXXXX` and `\x{X…}` replaced; null if one is a surrogate.
+fn unescape(text: StringView) -> String? {
+    var out = String.create();
+    if (text == "\"\"") {
+        return Some(out);
+    }
+    let b = text.bytes();
+    var i: usize = 0;
+    while (i < b.length) {
+        if (b[i] == '\\' && i + 1 < b.length && (b[i + 1] == 'u' || b[i + 1] == 'x')) {
+            var value: u32 = 0;
+            if (b[i + 1] == 'u') {
+                for (k in 0..4) {
+                    value = value * 16 + hexDigit(b[i + 2 + k]);
+                }
+                i += 6;
+            } else {
+                i += 3;
+                while (b[i] != '}') {
+                    value = value * 16 + hexDigit(b[i]);
+                    i += 1;
+                }
+                i += 1;
+            }
+            if (value >= 0xD800 && value <= 0xDFFF) {
+                return null;
+            }
+            let _ = out.appendChar(value)!;
+        } else {
+            let start = i;
+            i += 1;
+            while (i < b.length && b[i] != '\\') {
+                i += 1;
+            }
+            out.append(text[start..i])!;
+        }
+    }
+    return Some(out);
+}
+
+fn show(r: borrow Result<String, IdnaError>) -> String {
+    return match (r) {
+        Ok(s) => String.from(s.view())!,
+        Err(e) => {
+            var s = String.from("error ")!;
+            s.append(match (e) {
+                IdnaError.Disallowed => "Disallowed",
+                IdnaError.Std3 => "Std3",
+                IdnaError.Punycode => "Punycode",
+                IdnaError.NotNormalized => "NotNormalized",
+                IdnaError.Hyphens => "Hyphens",
+                IdnaError.CombiningMark => "CombiningMark",
+                IdnaError.Joiners => "Joiners",
+                IdnaError.Bidi => "Bidi",
+                IdnaError.DnsLength => "DnsLength",
+                IdnaError.OutOfMemory => "OutOfMemory",
+            })!;
+            s
+        }
+    };
+}
+
+/// Whether `got` is what the file expects: an error for a status other than those `ignored`, else `want`.
+fn agrees(got: borrow Result<String, IdnaError>, want: StringView, status: StringView, ignored: StringView) -> bool {
+    if (status.length > 2) {
+        if (ignored.length > 0 && status.indexOf(ignored).isSome()) {
+            return true;
+        }
+        return got.isErr();
+    }
+    return match (got) {
+        Ok(s) => s.view() == want,
+        Err(_) => false,
+    };
+}
+
+@test
+fn idnaTestV2() -> Result<void, TestFailure> {
+    let text = conformanceFile("IdnaTestV2.txt") ?? {
+        Console.writeLine("out/IdnaTestV2.txt is missing: run tools/gen_idna.py (see the README)");
+        return Ok();
+    };
+    var count: u64 = 0;
+    var failures: u64 = 0;
+    for (raw in text.view().split("\n")) {
+        let line = match (raw.indexOf("#")) {
+            Some(h) => raw[..h],
+            null => raw,
+        };
+        if (line.trim().length == 0) {
+            continue;
+        }
+        var columns = Vector<StringView>.create();
+        for (c in line.split(";")) {
+            columns.push(c.trim())!;
+        }
+        let source = unescape(columns[0]) ?? { continue; };
+        let unicode = if (columns[1].length == 0) String.from(source.view())! else unescape(columns[1])!;
+        let unicodeStatus = columns[2];
+        let ascii = if (columns[3].length == 0) String.from(unicode.view())! else unescape(columns[3])!;
+        let asciiStatus = if (columns[4].length == 0) unicodeStatus else columns[4];
+        let gotUnicode = Idna.toUnicode(source.view(), IdnaOptions.strict());
+        let gotAscii = Idna.toAscii(source.view(), IdnaOptions.strict());
+        count += 1;
+        let a = agrees(borrow gotUnicode, unicode.view(), unicodeStatus, "X4_2");
+        let b = agrees(borrow gotAscii, ascii.view(), asciiStatus, "");
+        if (!a || !b) {
+            failures += 1;
+            if (failures <= 25) {
+                let u = show(borrow gotUnicode);
+                let x = show(borrow gotAscii);
+                Console.writeLine($"{line}\n  toUnicode {u}\n  toAscii   {x}");
+            }
+        }
+    }
+    Console.writeLine($"{count} IdnaTestV2 lines, {failures} differences");
+    Check.isTrue(count > 6000, "the file has its lines")?;
+    return Check.equalU64(0, failures);
+}
+
+fn codePoints(field: StringView) -> Vector<u32> {
+    var out = Vector<u32>.create();
+    for (part in field.split(" ")) {
+        if (part.length > 0) {
+            out.push(part.parseIntRadix<u32>(16)!)!;
+        }
+    }
+    return out;
+}
+
+@test
+fn normalizationTest() -> Result<void, TestFailure> {
+    let text = conformanceFile("NormalizationTest.txt") ?? {
+        Console.writeLine("out/NormalizationTest.txt is missing: run tools/gen_idna.py (see the README)");
+        return Ok();
+    };
+    var count: u64 = 0;
+    var failures: u64 = 0;
+    for (line in text.view().split("\n")) {
+        if (line.length == 0 || line.startsWith("#") || line.startsWith("@")) {
+            continue;
+        }
+        var columns = Vector<StringView>.create();
+        for (c in line.split(";")) {
+            columns.push(c)!;
+        }
+        let want = codePoints(columns[1]);
+        // NFC(c1) = NFC(c2) = NFC(c3) = c2, and NFC(c4) = NFC(c5) = c4.
+        for (k in 0..5) {
+            let source = codePoints(columns[k]);
+            let got = Nfc.normalize(source[..])!;
+            let expected = if (k >= 3) codePoints(columns[3]) else codePoints(columns[1]);
+            var same = got.length == expected.length;
+            if (same) {
+                for (i in 0..got.length) {
+                    same = same && got[i] == expected[i];
+                }
+            }
+            count += 1;
+            if (!same) {
+                failures += 1;
+                if (failures <= 10) {
+                    Console.writeLine($"{line} (column {k})");
+                }
+            }
+        }
+        let _ = want;
+    }
+    Console.writeLine($"{count} normalizations, {failures} differences");
+    return Check.equalU64(0, failures);
+}
+
+@test
+fn examples() -> Result<void, TestFailure> {
+    Check.equalText("xn--bcher-kva.example", Idna.toAscii("bücher.example", IdnaOptions.strict())!.view())?;
+    Check.equalText("xn--bcher-kva.example", Idna.toAscii("BÜCHER.example", IdnaOptions.strict())!.view())?;
+    Check.equalText("bücher.example", Idna.toUnicode("xn--bcher-kva.example", IdnaOptions.strict())!.view())?;
+    Check.equalText("xn--wgv71a119e.jp", Idna.toAscii("日本語。ＪＰ", IdnaOptions.strict())!.view())?;
+    Check.equalText("xn--fa-hia.de", Idna.toAscii("faß.de", IdnaOptions.strict())!.view())?;
+    Check.isTrue(Idna.toAscii("a_b.example", IdnaOptions.strict()).isErr(), "STD3 refuses _")?;
+    Check.equalText("a_b.example", Idna.toAscii("a_b.example", IdnaOptions.url())!.view())?;
+    Check.isTrue(Idna.toAscii("-a.example", IdnaOptions.strict()).isErr(), "a leading hyphen")?;
+    Check.isTrue(Idna.toAscii("a..b", IdnaOptions.strict()).isErr(), "an empty label")?;
+    Check.isTrue(Idna.toAscii("a..b", IdnaOptions.url()).isOk(), "an empty label for URLs")?;
+    var long = String.create();
+    for (k in 0..64) {
+        long.append("a")!;
+        let _ = k;
+    }
+    Check.isTrue(Idna.toAscii(long.view(), IdnaOptions.strict()).isErr(), "a label of 64")?;
+    Check.isTrue(Idna.toAscii("xn--a.example", IdnaOptions.strict()).isErr(), "Punycode that decodes to ASCII")?;
+    var p = String.create();
+    Check.isTrue(Punycode.encode([0x6D4B, 0x8BD5][..], mut p)!, "encodes")?;
+    Check.equalText("0zwm56d", p.view())?;
+    let back = Punycode.decode("0zwm56d")!!;
+    Check.equalU64(2, back.length as u64)?;
+    return Check.isTrue(Punycode.decode("99999999999")!.isNull(), "overflow");
+}
