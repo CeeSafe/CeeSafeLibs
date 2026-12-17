@@ -73,3 +73,78 @@ fn rejectsMalformedHashes() -> Result<void, TestFailure> {
     )?;
     return Check.isTrue(Bcrypt.costOf("nope") == null, "costOf");
 }
+
+// Made by the Rust `bcrypt` crate 0.19.3 (`hash_with_salt(...).format_for_version(...)`), which Laravel for Rust
+// uses: salts b"0123456789abcdef", [0xff; 16] and [0; 16].
+
+fn versions(password: StringView, cost: u32, salt: Slice<u8>, rest: StringView) -> Result<void, TestFailure> {
+    let labels = ["$2a$", "$2b$", "$2x$", "$2y$"];
+    let all = [BcryptVersion.TwoA, BcryptVersion.TwoB, BcryptVersion.TwoX, BcryptVersion.TwoY];
+    for (i in 0..4) {
+        var expected = String.create();
+        expected.append(labels[i])!;
+        expected.append(rest)!;
+        let made = Bcrypt.hashWithSaltVersion(password.bytes(), cost, salt, all[i])!;
+        Check.isTrue(made.view() == expected.view(), expected.view())?;
+        Check.isTrue(Bcrypt.verify(password.bytes(), expected.view()), "verifies")?;
+        Check.isTrue(Bcrypt.versionOf(expected.view()) == Some(all[i]), "versionOf")?;
+    }
+    return Ok();
+}
+
+@test
+fn hashesEachVersionAsTheRustCrate() -> Result<void, TestFailure> {
+    versions("password", 4, "0123456789abcdef".bytes(), "04$KBCwKxOzLha2MUDgW0PjXehyC7kcbJmICs4eWpZZOlh/QJzfSPPHe")?;
+    let ff = [0xffu8; 16];
+    versions("Ünïcödé-密码", 5, ff[..], "05$999999999999999999999uwMaPOtCN6RrVG07nxNoI3aOqAVIjEZO")?;
+    let zero = [0u8; 16];
+    versions("", 4, zero[..], "04$......................w74bL5gU7LSJClZClCa.Pkz14aTv/XO")?;
+    // The version-less functions keep writing $2b$.
+    let b = Bcrypt.hashWithSalt("password".bytes(), 4, "0123456789abcdef".bytes())!;
+    Check.isTrue(b.view() == "$2b$04$KBCwKxOzLha2MUDgW0PjXehyC7kcbJmICs4eWpZZOlh/QJzfSPPHe", "hashWithSalt")?;
+    let y = Bcrypt.hashVersion("s3cret".bytes(), 4, BcryptVersion.TwoY)!;
+    Check.isTrue(y.length == 60 && y.view().startsWith("$2y$04$"), "hashVersion")?;
+    Check.isTrue(Bcrypt.verify("s3cret".bytes(), y.view()), "hashVersion verifies")?;
+    return Check.isTrue(Bcrypt.versionOf("nope") == null, "versionOf");
+}
+
+/// `hash` with its character at `at` replaced by the alphabet's character `delta` places on.
+fn respelled(hash: StringView, at: usize, delta: usize) -> String {
+    let alphabet = "./ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789".bytes();
+    var bytes = Vector<u8>.create();
+    bytes.extend(hash.bytes())!;
+    var index: usize = 0;
+    while (alphabet[index] != bytes[at]) {
+        index += 1;
+    }
+    bytes[at] = alphabet[index + delta];
+    var text = String.create();
+    text.append(StringView.fromUtf8(bytes.view())!)!;
+    return text;
+}
+
+@test
+fn refusesNonCanonicalEncodings() -> Result<void, TestFailure> {
+    // The salt's last character (e, index 28) carries 2 bits and 4 unused ones, the digest's (e, index 59) 4 bits
+    // and 2 unused ones. The Rust crate refuses f to t at 28 and f to h at 59 ("not valid base64"); so does this.
+    let canonical = "$2y$04$KBCwKxOzLha2MUDgW0PjXehyC7kcbJmICs4eWpZZOlh/QJzfSPPHe";
+    Check.isTrue(Bcrypt.verify("password".bytes(), canonical), "canonical")?;
+    for (delta in 1..16) {
+        let salt = respelled(canonical, 28, delta);
+        Check.isTrue(!Bcrypt.verify("password".bytes(), salt.view()), salt.view())?;
+        Check.isTrue(Bcrypt.costOf(salt.view()) == null, "costOf")?;
+    }
+    for (delta in 1..4) {
+        let digest = respelled(canonical, 59, delta);
+        Check.isTrue(!Bcrypt.verify("password".bytes(), digest.view()), digest.view())?;
+    }
+    // The fixed spellings the crate refuses.
+    Check.isTrue(
+        !Bcrypt.verify("password".bytes(), "$2y$04$KBCwKxOzLha2MUDgW0PjXthyC7kcbJmICs4eWpZZOlh/QJzfSPPHe"),
+        "salt t",
+    )?;
+    return Check.isTrue(
+        !Bcrypt.verify("password".bytes(), "$2y$04$KBCwKxOzLha2MUDgW0PjXehyC7kcbJmICs4eWpZZOlh/QJzfSPPHh"),
+        "digest h",
+    );
+}

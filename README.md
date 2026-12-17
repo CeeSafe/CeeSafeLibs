@@ -9,7 +9,7 @@ CeeSafe package (`ceesafe.toml`), with its own README and tests (`ceesafec test`
 | `tls` | TLS through OpenSSL 3 on memory BIOs, for async streams: servers (SNI, hot certificate reload), clients (verified, or DANE through TLSA records), and STARTTLS upgrades. |
 | `pkey` | Public-key signatures through OpenSSL 3: signing and verifying with RSA SHA-256 (PKCS #1 v1.5) and Ed25519; key generation; PEM and DER keys. |
 | `sha256` | SHA-256 (FIPS 180-4), HMAC-SHA-256 (RFC 2104) and PBKDF2-HMAC-SHA-256 (RFC 8018), in CeeSafe. |
-| `bcrypt` | bcrypt as OpenBSD defines it: `$2b$` hashes, and verifying `$2a$` and `$2y$`. |
+| `bcrypt` | bcrypt as OpenBSD defines it: hashes labelled `$2b$` (the default), `$2a$`, `$2x$` or `$2y$` (PHP's and Laravel's), as the Rust `bcrypt` crate makes them. Since 0.2.0 `verify` refuses a hash whose salt or digest ends in a non-canonical base64 character (unused low bits set), as the Rust crate does; 0.1.0 accepted them. |
 | `encoding` | Hex and base64 (RFC 4648), including the URL-safe alphabet. |
 | `json` | JSON (RFC 8259) in the spirit of serde_json: a tree with exact integers and ordered objects, a strict parser without recursion, compact and pretty writers, a streaming writer, JSON Pointer, and typed encoding and decoding through `ToJson` and `FromJson`. |
 | `regex` | Regular expressions in the common syntax of Rust's regex crate, matched in linear time by a Pike VM: groups and names, lazy repetition, flags, replacement and splitting; UTF-8 aware, ASCII `\d \w \s`. |
