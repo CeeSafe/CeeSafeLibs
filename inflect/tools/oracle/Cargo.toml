@@ -1,0 +1,8 @@
+[package]
+name = "inflect-oracle"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+pluralizer = "=0.6.0"

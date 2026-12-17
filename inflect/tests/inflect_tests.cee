@@ -1,0 +1,84 @@
+// The table in cases.txt, which tools/gen_cases.py computed with Rust's pluralizer 0.6.0 (a port of pluralize.js),
+// and the parts of the API the table does not reach.
+
+@test
+fn tablePlurals() -> Result<void, TestFailure> => runTable(true);
+
+@test
+fn tableSingulars() -> Result<void, TestFailure> => runTable(false);
+
+/// Compares every word's plural (or singular) with the table's, prints each that differs, and fails if any did.
+fn runTable(plural: bool) -> Result<void, TestFailure> {
+    let cases = embedText("cases.txt");
+    let english = Inflector.english()!;
+    var count: u64 = 0;
+    var failures: u64 = 0;
+    for (line in cases.split("\n")) {
+        if (line.length == 0 || line.startsWith("#")) {
+            continue;
+        }
+        var fields = Vector<StringView>.create();
+        for (field in line.split("\t")) {
+            fields.push(field)!;
+        }
+        count += 1;
+        let word = fields[0];
+        let want = if (plural) fields[1] else fields[2];
+        let got = if (plural) english.plural(word)! else english.singular(word)!;
+        if (got.view() != want) {
+            failures += 1;
+            let shown = got.view();
+            Console.writeLine($"{word}: got {shown}, want {want}");
+        }
+    }
+    Check.isTrue(count > 3000, "the table has its cases")?;
+    return Check.equalU64(0, failures);
+}
+
+@test
+fn pluralizeWithCount() -> Result<void, TestFailure> {
+    Check.equalText("1 test", Inflect.pluralize("test", 1, true)!.view())?;
+    Check.equalText("5 tests", Inflect.pluralize("test", 5, true)!.view())?;
+    Check.equalText("tests", Inflect.pluralize("test", 0, false)!.view())?;
+    Check.equalText("test", Inflect.pluralize("test", 1, false)!.view())?;
+    return Check.equalText("-1 tests", Inflect.pluralize("test", -1, true)!.view());
+}
+
+@test
+fn keepsCase() -> Result<void, TestFailure> {
+    Check.equalText("People", Inflect.plural("Person")!.view())?;
+    Check.equalText("PEOPLE", Inflect.plural("PERSON")!.view())?;
+    Check.equalText("Category", Inflect.singular("Categories")!.view())?;
+    return Check.equalText("sheep", Inflect.plural("sheep")!.view());
+}
+
+@test
+fn tellsPluralFromSingular() -> Result<void, TestFailure> {
+    Check.isTrue(Inflect.isPlural("users")!, "users is plural")?;
+    Check.isTrue(!Inflect.isPlural("user")!, "user is not plural")?;
+    Check.isTrue(Inflect.isSingular("child")!, "child is singular")?;
+    return Check.isTrue(!Inflect.isSingular("children")!, "children is not singular");
+}
+
+@test
+fn addedRulesWin() -> Result<void, TestFailure> {
+    var e = Inflector.english()!;
+    e.addIrregular("cactus", "cactii")!;
+    Check.equalText("cactii", e.plural("cactus")!.view())?;
+    Check.equalText("Cactus", e.singular("Cactii")!.view())?;
+    e.addUncountable("paper")!;
+    Check.equalText("paper", e.plural("paper")!.view())?;
+    e.addPlural("(?i)gex$", "gexii")!;
+    Check.equalText("regexii", e.plural("regex")!.view())?;
+    e.addSingular("(?i)gexii$", "gex")!;
+    Check.equalText("regex", e.singular("regexii")!.view())?;
+    // The shared instance is untouched.
+    return Check.equalText("papers", Inflect.plural("paper")!.view());
+}
+
+@test
+fn refusesABadPattern() -> Result<void, TestFailure> {
+    var e = Inflector.english()!;
+    let r = e.addPlural("(unclosed", "x");
+    return Check.isTrue(r.isErr(), "an unclosed group is refused");
+}
