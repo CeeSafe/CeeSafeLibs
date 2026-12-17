@@ -1,0 +1,8 @@
+[package]
+name = "mime"
+version = "0.1.0"
+kind = "library"
+tests = ["tests"]
+
+[dependencies]
+encoding = { path = "../encoding" }

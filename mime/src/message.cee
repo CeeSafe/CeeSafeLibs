@@ -1,0 +1,567 @@
+// A mail message written as RFC 5322 and MIME (RFC 2045 to 2049) say: headers, then a body that is `text/plain`,
+// `text/html`, or nested `multipart/mixed` (attachments) around `multipart/related` (inline parts) around
+// `multipart/alternative` (text, then HTML), each level only when it is needed.
+
+import encoding.Base64;
+
+/// Why a message could not be made.
+public enum MimeError {
+    /// A header name or value, subject, display name, file name or content type with a CR or LF in it.
+    HeaderInjection,
+    /// An address that is not `local@domain` in ASCII, or a header name that is not printable ASCII without `:`.
+    InvalidAddress,
+    InvalidHeaderName,
+    /// A header the writer writes itself (`From`, `To`, `Content-Type`, …) given with `header`.
+    ReservedHeader,
+    /// A content type that is not `type/subtype`.
+    InvalidContentType,
+    /// A message without a `From`.
+    MissingFrom,
+    /// No randomness for the boundaries and the Message-ID.
+    NoRandomness,
+    OutOfMemory,
+}
+
+impl MimeError {
+    public fn message(this) -> StringView => match (this) {
+        MimeError.HeaderInjection => "a header value holds a line break",
+        MimeError.InvalidAddress => "invalid address",
+        MimeError.InvalidHeaderName => "invalid header name",
+        MimeError.ReservedHeader => "the writer sets this header itself",
+        MimeError.InvalidContentType => "invalid content type",
+        MimeError.MissingFrom => "the message has no From",
+        MimeError.NoRandomness => "no randomness available",
+        MimeError.OutOfMemory => "out of memory",
+    };
+}
+
+fn oom<T>(r: Result<T, AllocError>) -> Result<T, MimeError> {
+    match (r) {
+        Ok(v) => { return Ok(v); }
+        Err(e) => { return Err(MimeError.OutOfMemory); }
+    }
+}
+
+fn noBreaks(text: StringView) -> Result<void, MimeError> {
+    for (b in text.bytes()) {
+        if (b == '\r' || b == '\n') {
+            return Err(MimeError.HeaderInjection);
+        }
+    }
+    return Ok();
+}
+
+/// A mailbox: an address and, maybe, a display name.
+public struct Mailbox {
+    display: String;
+    addr: String;
+
+    /// `name <address>`.
+    public fn named(name: StringView, address: StringView) -> Result<Mailbox, MimeError> {
+        noBreaks(name)?;
+        checkAddress(address)?;
+        return Ok(Mailbox { display: oom(String.from(name))?, addr: oom(String.from(address))? });
+    }
+
+    /// An address alone.
+    public fn address(address: StringView) -> Result<Mailbox, MimeError> => Mailbox.named("", address);
+
+    /// The address.
+    public fn addressText(borrow this) -> StringView => this.addr.view();
+
+    /// The display name, empty when it has none.
+    public fn displayName(borrow this) -> StringView => this.display.view();
+
+    public fn clone(borrow this) -> Result<Mailbox, MimeError> =>
+        Ok(Mailbox { display: oom(String.from(this.display.view()))?, addr: oom(String.from(this.addr.view()))? });
+}
+
+/// Whether `c` may stand in an address's local part unquoted (RFC 5322's atext, and `.`).
+fn isAtext(c: u8) -> bool =>
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '!' || c == '#' ||
+        c == '$' || c == '%' || c == '&' || c == '\'' || c == '*' || c == '+' || c == '-' || c == '/' || c == '=' ||
+        c == '?' || c == '^' || c == '_' || c == '`' || c == '{' || c == '|' || c == '}' || c == '~';
+
+/// An address must be `local@domain`: a dot-atom local part, and a domain of letters, digits, `-` and `.` (or an
+/// address literal in brackets).
+fn checkAddress(address: StringView) -> Result<void, MimeError> {
+    noBreaks(address)?;
+    let at = address.lastIndexOf("@") ?? { return Err(MimeError.InvalidAddress); };
+    let local = address[..at];
+    let domain = address[at + 1..];
+    if (local.length == 0 || local.length > 64 || domain.length == 0 || domain.length > 255) {
+        return Err(MimeError.InvalidAddress);
+    }
+    var last: u8 = '.';
+    for (c in local.bytes()) {
+        if (c == '.') {
+            if (last == '.') {
+                return Err(MimeError.InvalidAddress);
+            }
+        } else if (!isAtext(c)) {
+            return Err(MimeError.InvalidAddress);
+        }
+        last = c;
+    }
+    if (last == '.') {
+        return Err(MimeError.InvalidAddress);
+    }
+    if (domain.startsWith("[") && domain.endsWith("]")) {
+        for (c in domain.bytes()) {
+            if (c <= ' ' || c >= 0x7F || c == '\\') {
+                return Err(MimeError.InvalidAddress);
+            }
+        }
+        return Ok();
+    }
+    last = '.';
+    for (c in domain.bytes()) {
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '.';
+        if (!ok || (c == '.' && last == '.')) {
+            return Err(MimeError.InvalidAddress);
+        }
+        last = c;
+    }
+    if (last == '.' || domain.startsWith(".")) {
+        return Err(MimeError.InvalidAddress);
+    }
+    return Ok();
+}
+
+/// Who a message goes from and to, for SMTP's `MAIL FROM` and `RCPT TO`: Bcc recipients are here and nowhere in
+/// the headers.
+public struct Envelope {
+    senderField: String;
+    recipients: Vector<String>;
+
+    /// An envelope for `sender` and no recipients yet.
+    public fn create(sender: StringView) -> Result<Envelope, MimeError> {
+        if (sender.length != 0) {
+            checkAddress(sender)?;
+        }
+        return Ok(Envelope { senderField: oom(String.from(sender))?, recipients: Vector<String>.create() });
+    }
+
+    /// Adds a recipient, unless it is there already.
+    public fn addRecipient(borrow mut this, address: StringView) -> Result<void, MimeError> {
+        checkAddress(address)?;
+        for (k in 0..this.recipients.length) {
+            if (this.recipients[k].view().equalsIgnoreAsciiCase(address)) {
+                return Ok();
+            }
+        }
+        oom(this.recipients.push(oom(String.from(address))?))?;
+        return Ok();
+    }
+
+    /// The `MAIL FROM` address; empty for a bounce.
+    public fn senderAddress(borrow this) -> StringView => this.senderField.view();
+
+    public fn recipientCount(borrow this) -> usize => this.recipients.length;
+
+    public fn recipient(borrow this, i: usize) -> StringView => this.recipients[i].view();
+}
+
+/// A date for the `Date` header: a Unix time and the offset from UTC of the sender's clock.
+public struct MailDate {
+    public seconds: i64;
+    /// Minutes east of UTC.
+    public offsetMinutes: i32;
+
+    public fn at(seconds: i64, offsetMinutes: i32) -> MailDate =>
+        MailDate { seconds: seconds, offsetMinutes: offsetMinutes };
+
+    /// Now, in UTC.
+    public fn utcNow() -> MailDate => MailDate { seconds: Clock.unixMillis() / 1000, offsetMinutes: 0 };
+}
+
+struct Part {
+    /// A file name, or an inline part's Content-ID.
+    name: String;
+    contentType: String;
+    data: Vector<u8>;
+}
+
+struct Header {
+    name: String;
+    value: String;
+}
+
+/// A mail message to write.
+public struct MailMessage {
+    fromField: Vector<Mailbox>;
+    senderField: Mailbox?;
+    replyToField: Vector<Mailbox>;
+    toField: Vector<Mailbox>;
+    ccField: Vector<Mailbox>;
+    bccField: Vector<Mailbox>;
+    subjectField: String;
+    textField: String?;
+    htmlField: String?;
+    inlines: Vector<Part>;
+    attachments: Vector<Part>;
+    headers: Vector<Header>;
+    messageIdField: String;
+    seedField: u64;
+
+    /// An empty message.
+    public fn create() -> MailMessage => MailMessage {
+        fromField: Vector<Mailbox>.create(),
+        senderField: null,
+        replyToField: Vector<Mailbox>.create(),
+        toField: Vector<Mailbox>.create(),
+        ccField: Vector<Mailbox>.create(),
+        bccField: Vector<Mailbox>.create(),
+        subjectField: String.create(),
+        textField: null,
+        htmlField: null,
+        inlines: Vector<Part>.create(),
+        attachments: Vector<Part>.create(),
+        headers: Vector<Header>.create(),
+        messageIdField: String.create(),
+        seedField: 0,
+    };
+
+    public fn from(borrow mut this, m: Mailbox) -> Result<void, MimeError> => oom(this.fromField.push(m));
+
+    /// The `Sender`, when it is not the (first) `From`; it is the envelope's sender too.
+    public fn sender(borrow mut this, m: Mailbox) {
+        this.senderField = Some(m);
+    }
+
+    public fn replyTo(borrow mut this, m: Mailbox) -> Result<void, MimeError> => oom(this.replyToField.push(m));
+
+    public fn to(borrow mut this, m: Mailbox) -> Result<void, MimeError> => oom(this.toField.push(m));
+
+    public fn cc(borrow mut this, m: Mailbox) -> Result<void, MimeError> => oom(this.ccField.push(m));
+
+    /// A recipient in the envelope only.
+    public fn bcc(borrow mut this, m: Mailbox) -> Result<void, MimeError> => oom(this.bccField.push(m));
+
+    public fn subject(borrow mut this, subject: StringView) -> Result<void, MimeError> {
+        noBreaks(subject)?;
+        this.subjectField.clear();
+        oom(this.subjectField.append(subject))?;
+        return Ok();
+    }
+
+    /// The plain text body.
+    public fn text(borrow mut this, body: StringView) -> Result<void, MimeError> {
+        this.textField = Some(oom(String.from(body))?);
+        return Ok();
+    }
+
+    /// The HTML body.
+    public fn html(borrow mut this, body: StringView) -> Result<void, MimeError> {
+        this.htmlField = Some(oom(String.from(body))?);
+        return Ok();
+    }
+
+    /// A part the HTML shows as `cid:<id>`.
+    public fn inline(
+        borrow mut this,
+        id: StringView,
+        contentType: StringView,
+        data: Slice<u8>,
+    ) -> Result<void, MimeError> {
+        noBreaks(id)?;
+        for (c in id.bytes()) {
+            if (c == '<' || c == '>' || c <= ' ' || c >= 0x7F) {
+                return Err(MimeError.InvalidHeaderName);
+            }
+        }
+        checkContentType(contentType)?;
+        var bytes = oom(Vector<u8>.withCapacity(data.length))?;
+        oom(bytes.extend(data))?;
+        oom(
+            this.inlines.push(
+                Part { name: oom(String.from(id))?, contentType: oom(String.from(contentType))?, data: bytes },
+            ),
+        )?;
+        return Ok();
+    }
+
+    /// An attachment named `filename`.
+    public fn attach(
+        borrow mut this,
+        filename: StringView,
+        contentType: StringView,
+        data: Slice<u8>,
+    ) -> Result<void, MimeError> {
+        noBreaks(filename)?;
+        checkContentType(contentType)?;
+        var bytes = oom(Vector<u8>.withCapacity(data.length))?;
+        oom(bytes.extend(data))?;
+        oom(this.attachments.push(Part {
+            name: oom(String.from(filename))?,
+            contentType: oom(String.from(contentType))?,
+            data: bytes,
+        }))?;
+        return Ok();
+    }
+
+    /// Another header. The ones the writer sets itself are refused.
+    public fn header(borrow mut this, name: StringView, value: StringView) -> Result<void, MimeError> {
+        if (name.length == 0) {
+            return Err(MimeError.InvalidHeaderName);
+        }
+        for (c in name.bytes()) {
+            if (c <= ' ' || c >= 0x7F || c == ':') {
+                return Err(MimeError.InvalidHeaderName);
+            }
+        }
+        noBreaks(value)?;
+        for (r in RESERVED.split(" ")) {
+            if (name.equalsIgnoreAsciiCase(r)) {
+                return Err(MimeError.ReservedHeader);
+            }
+        }
+        if (name.startsWithIgnoreAsciiCase("content-")) {
+            return Err(MimeError.ReservedHeader);
+        }
+        oom(this.headers.push(Header { name: oom(String.from(name))?, value: oom(String.from(value))? }))?;
+        return Ok();
+    }
+
+    /// The Message-ID, without its angle brackets; one is made from random bits and the sender's domain otherwise.
+    public fn messageId(borrow mut this, id: StringView) -> Result<void, MimeError> {
+        noBreaks(id)?;
+        if (id.contains("<") || id.contains(">") || !id.contains("@")) {
+            return Err(MimeError.InvalidAddress);
+        }
+        this.messageIdField.clear();
+        oom(this.messageIdField.append(id))?;
+        return Ok();
+    }
+
+    /// Makes the boundaries and the Message-ID from `seed` rather than from the system's randomness: for tests.
+    public fn seed(borrow mut this, seed: u64) {
+        this.seedField = if (seed == 0) 1 else seed;
+    }
+
+    /// The sender and every recipient: To, Cc and Bcc, each address once.
+    public fn envelope(borrow this) -> Result<Envelope, MimeError> {
+        let sender = match (borrow this.senderField) {
+            Some(s) => s.addr.view(),
+            null => {
+                if (this.fromField.length == 0) {
+                    return Err(MimeError.MissingFrom);
+                }
+                this.fromField[0].addr.view()
+            },
+        };
+        var e = Envelope.create(sender)?;
+        for (k in 0..this.toField.length) {
+            e.addRecipient(this.toField[k].addr.view())?;
+        }
+        for (k in 0..this.ccField.length) {
+            e.addRecipient(this.ccField[k].addr.view())?;
+        }
+        for (k in 0..this.bccField.length) {
+            e.addRecipient(this.bccField[k].addr.view())?;
+        }
+        return Ok(e);
+    }
+
+    /// The message's bytes: lines end in CRLF, none is longer than 78 characters but in a header that cannot be
+    /// folded, and every byte is 7-bit.
+    public fn write(borrow this, date: MailDate) -> Result<Vector<u8>, MimeError> {
+        if (this.fromField.length == 0) {
+            return Err(MimeError.MissingFrom);
+        }
+        var w = Writer { out: Vector<u8>.create(), rng: 0 };
+        if (this.seedField != 0) {
+            w.rng = this.seedField;
+        } else {
+            var bytes = [0u8; 8];
+            match (Random.fill(mut bytes[..])) {
+                Ok => {}
+                Err(e) => { return Err(MimeError.NoRandomness); }
+            }
+            for (b in bytes) {
+                w.rng = (w.rng << 8) | (b as u64);
+            }
+            if (w.rng == 0) {
+                w.rng = 1;
+            }
+        }
+        var dateText = String.create();
+        oom(writeDate(date, mut dateText))?;
+        w.header("Date", dateText.view())?;
+        w.addresses("From", borrow this.fromField)?;
+        match (borrow this.senderField) {
+            Some(s) => {
+                var one = Vector<Mailbox>.create();
+                oom(one.push(s.clone()?))?;
+                w.addresses("Sender", borrow one)?;
+            }
+            null => {}
+        }
+        if (this.replyToField.length > 0) {
+            w.addresses("Reply-To", borrow this.replyToField)?;
+        }
+        if (this.toField.length > 0) {
+            w.addresses("To", borrow this.toField)?;
+        }
+        if (this.ccField.length > 0) {
+            w.addresses("Cc", borrow this.ccField)?;
+        }
+        if (this.subjectField.length > 0) {
+            w.unstructured("Subject", this.subjectField.view())?;
+        }
+        var id = String.create();
+        if (this.messageIdField.length > 0) {
+            oom(id.append("<"))?;
+            oom(id.append(this.messageIdField.view()))?;
+            oom(id.append(">"))?;
+        } else {
+            oom(id.append("<"))?;
+            w.randomToken(mut id, 24)?;
+            oom(id.append("@"))?;
+            let address = this.fromField[0].addr.view();
+            let at = address.lastIndexOf("@") ?? 0;
+            oom(id.append(address[at + 1..]))?;
+            oom(id.append(">"))?;
+        }
+        w.header("Message-ID", id.view())?;
+        w.header("MIME-Version", "1.0")?;
+        for (k in 0..this.headers.length) {
+            w.unstructured(this.headers[k].name.view(), this.headers[k].value.view())?;
+        }
+        this.writeBody(mut w)?;
+        return Ok(w.out);
+    }
+
+    fn writeBody(borrow this, w: borrow mut Writer) -> Result<void, MimeError> {
+        if (this.attachments.length > 0) {
+            let boundary = w.boundary()?;
+            w.multipartHead("mixed", boundary.view())?;
+            // A message of attachments alone has no empty text part before them.
+            if (this.textField.isSome() || this.htmlField.isSome() || this.inlines.length > 0) {
+                w.open(boundary.view())?;
+                this.writeRelated(w)?;
+            }
+            for (k in 0..this.attachments.length) {
+                w.open(boundary.view())?;
+                let a = borrow this.attachments[k];
+                w.binaryPart(a.contentType.view(), a.name.view(), false, a.data.view())?;
+            }
+            return w.close(boundary.view());
+        }
+        return this.writeRelated(w);
+    }
+
+    fn writeRelated(borrow this, w: borrow mut Writer) -> Result<void, MimeError> {
+        if (this.inlines.length > 0) {
+            let boundary = w.boundary()?;
+            w.multipartHead("related", boundary.view())?;
+            w.open(boundary.view())?;
+            this.writeAlternative(w)?;
+            for (k in 0..this.inlines.length) {
+                w.open(boundary.view())?;
+                let p = borrow this.inlines[k];
+                w.binaryPart(p.contentType.view(), p.name.view(), true, p.data.view())?;
+            }
+            return w.close(boundary.view());
+        }
+        return this.writeAlternative(w);
+    }
+
+    fn writeAlternative(borrow this, w: borrow mut Writer) -> Result<void, MimeError> {
+        match (borrow this.textField) {
+            Some(t) => {
+                match (borrow this.htmlField) {
+                    Some(h) => {
+                        let boundary = w.boundary()?;
+                        w.multipartHead("alternative", boundary.view())?;
+                        w.open(boundary.view())?;
+                        w.textPart("plain", t.view())?;
+                        w.open(boundary.view())?;
+                        w.textPart("html", h.view())?;
+                        return w.close(boundary.view());
+                    }
+                    null => { return w.textPart("plain", t.view()); }
+                }
+            }
+            null => {
+                match (borrow this.htmlField) {
+                    Some(h) => { return w.textPart("html", h.view()); }
+                    null => { return w.textPart("plain", ""); }
+                }
+            }
+        }
+    }
+}
+
+const RESERVED: StringView = "date from sender reply-to to cc bcc subject message-id mime-version";
+
+fn checkContentType(t: StringView) -> Result<void, MimeError> {
+    noBreaks(t)?;
+    let slash = t.indexOf("/") ?? { return Err(MimeError.InvalidContentType); };
+    if (slash == 0 || slash + 1 >= t.length) {
+        return Err(MimeError.InvalidContentType);
+    }
+    for (c in t.bytes()) {
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '/' ||
+            c == '-' || c == '+' || c == '.' || c == '_';
+        if (!ok) {
+            return Err(MimeError.InvalidContentType);
+        }
+    }
+    return Ok();
+}
+
+const DAYS: StringView = "ThuFriSatSunMonTueWed";
+const MONTHS: StringView = "JanFebMarAprMayJunJulAugSepOctNovDec";
+
+/// RFC 5322's date: `Thu, 17 Dec 2026 09:30:00 +0100`.
+fn writeDate(date: MailDate, out: borrow mut String) -> Result<void, AllocError> {
+    let local = date.seconds + (date.offsetMinutes as i64) * 60;
+    var days = local / 86400;
+    var secs = local % 86400;
+    if (secs < 0) {
+        secs += 86400;
+        days -= 1;
+    }
+    var w = days % 7;
+    if (w < 0) {
+        w += 7;
+    }
+    let wi = truncate<usize>(w) * 3;
+    out.append(DAYS[wi..wi + 3])?;
+    out.append(", ")?;
+    // Days to a civil date (Howard Hinnant's algorithm).
+    let z = days + 719468;
+    let era = (if (z >= 0) z else z - 146096) / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if (mp < 10) mp + 3 else mp - 9;
+    let y = yoe + era * 400 + (if (m <= 2) 1 else 0);
+    out.appendNumber(d)?;
+    out.append(" ")?;
+    let mi = truncate<usize>(m - 1) * 3;
+    out.append(MONTHS[mi..mi + 3])?;
+    out.append(" ")?;
+    out.appendNumber(y)?;
+    out.append(" ")?;
+    two(secs / 3600, out)?;
+    out.append(":")?;
+    two(secs / 60 % 60, out)?;
+    out.append(":")?;
+    two(secs % 60, out)?;
+    out.append(if (date.offsetMinutes < 0) " -" else " +")?;
+    let off = (date.offsetMinutes as i64).abs();
+    two(off / 60, out)?;
+    two(off % 60, out)?;
+    return Ok();
+}
+
+fn two(n: i64, out: borrow mut String) -> Result<void, AllocError> {
+    if (n < 10) {
+        out.append("0")?;
+    }
+    return out.appendNumber(n);
+}
