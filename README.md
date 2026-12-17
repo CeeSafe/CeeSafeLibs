@@ -24,6 +24,8 @@ CeeSafe package (`ceesafe.toml`), with its own README and tests (`ceesafec test`
 | `idna` | Internationalised domain names: UTS #46 ToASCII and ToUnicode (non-transitional; hyphen, Bidi, joiner, STD3 and length checks), its own NFC, and Punycode, on Unicode 17.0.0's tables; passes every line of IdnaTestV2.txt and NormalizationTest.txt. |
 | `url` | The WHATWG URL Standard's parser and serializer on `idna`: special schemes, IDNA hosts, IPv4 in all its forms, IPv6, percent-encoding, dot segments, file URLs, `join`, validation errors as the crate `url` names them, every setter, `UrlSearchParams`; passes all 869 WPT parser cases and 274 setter cases. |
 | `validate` | The formats of Laravel's rules as Laravel for Rust checks them: e-mail addresses (on `idna`), IPv4 and IPv6 as Rust's `std::net` reads them, networks, MAC addresses, UUIDs (versions, new v4 and v7), ULIDs and hex colours; checked against Laravel for Rust 0.3.0's checks on 12,088 cases. File types from their first bytes as the crate `infer` decides them, and MIME types for extensions from mime-db as the npm package mime-types answers. |
+| `time` | Named time zones and zoned arithmetic as Laravel for Rust uses Jiff for them, on ADR 0390's civil types (needs a compiler with ADR 0390): IANA zones implementing `TimeZone` from TZif files and POSIX `TZ` rules (the system's database first), `Zoned`, Jiff's spans, `until`/`since`, rounding, day and month edges, `strptime`-style parsing and RFC 9557; checked against Jiff 0.2.46 on 189,563 cases. |
+| `tzdata` | The IANA tz database (2026f, rearguard, `zic -b slim`) built into the program for `time`, as an opt-in fallback; agrees with Jiff's bundled database on all 132,048 cases. |
 | `i18n` | A program's text in every language: catalogs (one JSON file per language) that `i18ngen` turns into typed functions, checked at compile time; CLDR plural rules, right-to-left direction and bidi-isolated parameters. |
 | `diskio` | File calls `lib/std` lacks: positioned reads, fsync, rename, mkdir -p, directory sync and exclusive creation. |
 | `ngtcp2` | QUIC: ngtcp2 1.26.0 with its OpenSSL 3.5 backend, vendored as released (`upstream/`), and the C shim CeeSafe.Web's `web_quic` binds to. C only; `tools/vendor_quic.py` makes it. |
@@ -34,9 +36,10 @@ Everything is CeeSafe: there is no C in the repository. `tls` and `pkey` call Op
 Homebrew's `openssl@3`; on Linux, install `libssl3` (or `libssl-dev`).
 
 Some tests compare with data that is fetched or generated where they run rather than committed (Unicode's and the
-Web Platform Tests' conformance files, botocore's signatures; ADR 0409 Q4). `tools/oracle_data.sh [package ...]`
+Web Platform Tests' conformance files, botocore's signatures, Jiff's answers for `time` and `tzdata`; ADR 0409 Q4). `tools/oracle_data.sh [package ...]`
 fetches it all into each package's `out/` and runs those packages' tests with `CEESAFELIBS_REQUIRE_ORACLE=1`, under
-which a missing file fails its test; without it such a test prints `SKIPPED` and passes. The repository has no CI
+which a missing file fails its test; without it such a test prints `SKIPPED` and passes. `time` and `tzdata` need a
+compiler with ADR 0390, which `CEESAFEC_0390` names. The repository has no CI
 configuration of its own: a CI job runs this script.
 
 `repros/` holds reduced reproductions of CeeSafe compiler and runtime issues found while writing these, and

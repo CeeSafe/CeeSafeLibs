@@ -3,11 +3,12 @@
 # runs those packages' tests with CEESAFELIBS_REQUIRE_ORACLE=1, so that a file still missing fails instead of being
 # skipped. ADR 0409 Q4: the data is fetched where the tests run (as CI would), never committed.
 #
-#     tools/oracle_data.sh [package ...]      # default: sigv4 idna url validate
+#     tools/oracle_data.sh [package ...]      # default: sigv4 idna url validate time tzdata
 #
 # Needs git, curl, python3 (with venv), node with npm, and cargo; the network reaches GitHub, crates.io, PyPI
 # and npm. Downloads go to
-# out/oracle-data/ at the repository's root (ignored by git). CEESAFEC names the compiler (default ceesafec).
+# out/oracle-data/ at the repository's root (ignored by git). CEESAFEC names the compiler (default ceesafec);
+# time and tzdata need one with ADR 0390 (lib/core's civil types), named by CEESAFEC_0390 (default $CEESAFEC).
 # Generators that also write committed files (idna's src/tables.cee, validate's src/mime_db.cee) must leave them unchanged: the script fails if
 # git shows a change under a package's src/.
 set -eu
@@ -15,6 +16,7 @@ set -eu
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 WORK="$ROOT/out/oracle-data"
 CEESAFEC=${CEESAFEC:-ceesafec}
+CEESAFEC_0390=${CEESAFEC_0390:-$CEESAFEC}
 TESTFLAGS=${TESTFLAGS:---cc clang --cflag -O0 --jobs 2}
 mkdir -p "$WORK"
 
@@ -76,7 +78,17 @@ gen_validate() {
         cargo run -q --release -j 2 --bin sniff -- "$ROOT/validate/out/sniff.txt")
 }
 
-packages=${*:-sigv4 idna url validate}
+gen_time() { # Jiff 0.2.46 over the system's tz database, and over jiff-tzdb's for tzdata's test
+    (cd "$ROOT/time/tools/oracle" && CARGO_TARGET_DIR="$WORK/time-target" cargo build -q --release -j 2)
+    mkdir -p "$ROOT/time/out/oracle"
+    "$WORK/time-target/release/time-oracle" "$ROOT/time/out/oracle"
+}
+
+gen_tzdata() { # its committed data/tzdata.bin is checked against time's out/oracle/bundled.txt
+    [ -f "$ROOT/time/out/oracle/bundled.txt" ] || gen_time
+}
+
+packages=${*:-sigv4 idna url validate time tzdata}
 for p in $packages; do
     echo "== $p: fetching and generating"
     "gen_$p"
@@ -88,6 +100,8 @@ if [ -n "$(git -C "$ROOT" status --porcelain -- '*/src/*')" ]; then
 fi
 for p in $packages; do
     echo "== $p: tests"
+    compiler=$CEESAFEC
+    case $p in time | tzdata) compiler=$CEESAFEC_0390 ;; esac
     # shellcheck disable=SC2086
-    (cd "$ROOT/$p" && CEESAFELIBS_REQUIRE_ORACLE=1 "$CEESAFEC" test $TESTFLAGS)
+    (cd "$ROOT/$p" && CEESAFELIBS_REQUIRE_ORACLE=1 "$compiler" test $TESTFLAGS)
 done

@@ -1,0 +1,163 @@
+// The bundled database: it installs, and it answers as the system's database does when both are the same release.
+
+import time.TzZone;
+import time.TzZones;
+
+@test
+fn installs() -> Result<void, TestFailure> {
+    Check.isTrue(TzData.version().length >= 5, "a version such as 2026e")?;
+    TzData.install()!;
+    let v = TzZones.bundledVersion()!;
+    Check.equalText(TzData.version(), v.asBorrow()!.view())?;
+    let ny = TzZone.bundled("America/New_York")!;
+    let july = UnixTime.parseRfc3339("2024-07-01T12:00:00Z")!;
+    Check.equalI64(-14400, ny.offsetAt(july) as i64)?;
+    Check.equalText("EDT", ny.abbreviationAt(july))?;
+    Check.isTrue(TzZone.bundled("Nowhere/Special").isErr(), "an unknown name")?;
+    let names = TzZones.names()!;
+    var found = false;
+    for (n in names[..]) {
+        if (n.view() == "Europe/Paris") {
+            found = true;
+        }
+    }
+    Check.isTrue(found, "Europe/Paris is listed")?;
+    return Ok();
+}
+
+/// A test whose generated data is absent is SKIPPED, not passed: `ceesafec test` has no skipped outcome for it, so
+/// the notice goes to both streams (`--show-output` shows it) and the test passes, unless
+/// CEESAFELIBS_REQUIRE_ORACLE is set, as tools/oracle_data.sh sets it, where it fails.
+fn skipped(test: StringView, why: StringView) -> Result<void, TestFailure> {
+    let notice = String.format($"SKIPPED {test}: {why} (see the README)")!;
+    Console.writeLine(notice.view());
+    Console.writeErrorLine(notice.view());
+    if (Environment.variable("CEESAFELIBS_REQUIRE_ORACLE").isSome()) {
+        return Check.fail(notice.view());
+    }
+    return Ok();
+}
+
+fn readOut(path: StringView) -> Vector<u8>? {
+    var file = File.open(path).ok() ?? { return null; };
+    var bytes = Vector<u8>.create();
+    var buffer = [0u8; 65536];
+    loop {
+        let n = file.read(mut buffer[..])!;
+        if (n == 0) {
+            break;
+        }
+        bytes.extend(buffer[..n])!;
+    }
+    return Some(bytes);
+}
+
+/// Compares `a` and `b` at every transition of `a` in `[from, to)`, the second before each, and a sample; the
+/// count of instants and of differences.
+fn compare(a: borrow TzZone, b: borrow TzZone, from: i64, to: i64, dst: bool) -> (u64, u64) {
+    var instants = Vector<i64>.create();
+    for (t in a.transitions(UnixTime { seconds: from, nanoseconds: 0 }, UnixTime { seconds: to, nanoseconds: 0 })![..]) {
+        instants.push(t.seconds - 1)!;
+        instants.push(t.seconds)!;
+    }
+    var s = from;
+    while (s < to) {
+        instants.push(s)!;
+        s += 123456789;
+    }
+    var failures: u64 = 0;
+    for (seconds in instants[..]) {
+        let at = UnixTime { seconds: seconds, nanoseconds: 0 };
+        if (a.offsetAt(at) != b.offsetAt(at) || a.abbreviationAt(at) != b.abbreviationAt(at)
+            || (dst && a.isDst(at) != b.isDst(at))) {
+            failures += 1;
+            if (failures == 1) {
+                let name = a.name();
+                Console.writeLine($"{name} at {seconds}: the two differ");
+            }
+        }
+    }
+    return (instants.length as u64, failures);
+}
+
+/// Every name of the database Jiff bundles (the crate jiff-tzdb), at every transition from 1900 to 2100 and the
+/// second before it: offset, abbreviation and DST, as Jiff reads jiff-tzdb's files and as `time` reads the bundled
+/// ones, both of the release's main data. time's tools/oracle writes the cases to time/out/oracle/bundled.txt with
+/// jiff-tzdb's release on its first line; a different release is SKIPPED.
+@test
+fn agreesWithJiffTzdb() -> Result<void, TestFailure> {
+    let bytes = readOut("../time/out/oracle/bundled.txt") ?? readOut("../../time/out/oracle/bundled.txt") ?? {
+        return skipped("agreesWithJiffTzdb", "../time/out/oracle/bundled.txt is missing; run time's tools/oracle or tools/oracle_data.sh");
+    };
+    let text = StringView.fromUtf8(bytes[..])!;
+    var lines = text.split("\n");
+    let release = lines.next() ?? "";
+    if (release != TzData.version()) {
+        let bundled = TzData.version();
+        let why = String.format($"Jiff's bundled release is {release}, this one {bundled}")!;
+        return skipped("agreesWithJiffTzdb", why.view());
+    }
+    TzData.install()!;
+    var current = String.create();
+    var zone: TzZone? = null;
+    var cases: u64 = 0;
+    var failures: u64 = 0;
+    for (line in lines) {
+        if (line.length == 0) {
+            continue;
+        }
+        var c = Vector<StringView>.create();
+        for (f in line.split("\t")) {
+            c.push(f)!;
+        }
+        if (current.view() != c[0]) {
+            current = String.from(c[0])!;
+            zone = TzZone.bundled(c[0]).ok();
+        }
+        cases += 1;
+        let z = zone.asBorrow() ?? {
+            failures += 1;
+            Console.writeLine($"{line}: not in the bundled database");
+            continue;
+        };
+        let at = UnixTime { seconds: NumberParsing.parseI64(c[1].bytes())!, nanoseconds: 0 };
+        let offset = z.offsetAt(at);
+        let abbreviation = z.abbreviationAt(at);
+        let dst = if (z.isDst(at)) "1" else "0";
+        let got = String.format($"{offset}\t{abbreviation}\t{dst}")!;
+        let want = line[c[0].length + c[1].length + 2..];
+        if (got.view() != want) {
+            failures += 1;
+            if (failures <= 10) {
+                Console.writeLine($"{line}: got {got}");
+            }
+        }
+    }
+    Console.writeLine($"agreesWithJiffTzdb: {cases} cases, {failures} differ");
+    Check.isTrue(cases > 100000, "every zone")?;
+    return Check.equalU64(0, failures);
+}
+
+/// The bundled release against the system's files, for zones that tz's `backzone` and `rearguard` forms leave
+/// alone after 1970 and recent releases have not changed (Debian builds its files with both; the bundled database
+/// is the release's main data, as Jiff's is), so whatever the system's release.
+@test
+fn bundledMatchesTheSystem() -> Result<void, TestFailure> {
+    if (readOut("/usr/share/zoneinfo/America/New_York").isNull()) {
+        return skipped("bundledMatchesTheSystem", "the system has no /usr/share/zoneinfo");
+    }
+    TzData.install()!;
+    var cases: u64 = 0;
+    var failures: u64 = 0;
+    for (n in ["America/New_York", "America/Chicago", "America/Los_Angeles", "Europe/Paris", "Europe/London",
+        "Europe/Berlin", "Asia/Tokyo", "Asia/Kolkata", "Australia/Sydney", "Pacific/Auckland", "America/Sao_Paulo",
+        "Asia/Shanghai", "UTC"]) {
+        let system = TzZone.named(n)!;
+        let bundled = TzZone.bundled(n)!;
+        let (c, f) = compare(borrow system, borrow bundled, 0, 4102444800, true);
+        cases += c;
+        failures += f;
+    }
+    Console.writeLine($"bundledMatchesTheSystem: {cases} instants, {failures} differ");
+    return Check.equalU64(0, failures);
+}

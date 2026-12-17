@@ -1,0 +1,26 @@
+// The IANA tz database, built into the program (ADR 0407 §2.4): zic's `-b slim` output of every zone and link,
+// written to data/tzdata.bin by tools/gen_tzdata.py. A program opts in by depending on this package and calling
+// `TzData.install()` once; `TzZone.named` then finds a name the system's database lacks here.
+
+import time.TimeError;
+import time.TzZones;
+
+static DATABASE: Slice<u8> = embed("../data/tzdata.bin");
+
+/// The bundled database.
+public struct TzData {
+    /// Makes the bundled database the fallback of `TzZone.named` (the system's database stays first).
+    public fn install() -> Result<void, TimeError> => TzZones.install(DATABASE);
+
+    /// The tz release it was built from (`2026e`).
+    public fn version() -> StringView<static> {
+        var end: usize = 4;
+        while (end < 12 && DATABASE[end] != 0) {
+            end += 1;
+        }
+        return StringView.fromUtf8(DATABASE[4..end]) ?? "";
+    }
+
+    /// The database's bytes, in the format `TzZones.install` takes.
+    public fn bytes() -> Slice<static, u8> => DATABASE;
+}
