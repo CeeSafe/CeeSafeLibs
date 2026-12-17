@@ -179,7 +179,7 @@ fn wptParsing() -> Result<void, TestFailure> {
     return Check.equalU64(0, failures);
 }
 
-/// The `href`, `search` and `hash` setters' cases (the package has no other setters).
+/// The setters' cases: every setter of the standard.
 @test
 fn wptSetters() -> Result<void, TestFailure> {
     let text = testFile("setters.txt") ?? {
@@ -192,20 +192,38 @@ fn wptSetters() -> Result<void, TestFailure> {
         for (c in line.split("\t")) {
             columns.push(c)!;
         }
-        if (columns.length < 3 || !(columns[0] == "href" || columns[0] == "search" || columns[0] == "hash")) {
+        if (columns.length < 3) {
             continue;
         }
         var url = Url.parse(unhex(columns[1]).view())!;
         let value = unhex(columns[2]);
-        if (columns[0] == "href") {
-            match (Url.parse(value.view())) {
+        let v = value.view();
+        let setter = columns[0];
+        if (setter == "href") {
+            match (Url.parse(v)) {
                 Ok(u) => { url = u; }
                 Err(_) => {}
             }
-        } else if (columns[0] == "search") {
-            url.setQuery(value.view())!;
+        } else if (setter == "protocol") {
+            url.setProtocol(v)!;
+        } else if (setter == "username") {
+            url.setUsername(v)!;
+        } else if (setter == "password") {
+            url.setPassword(v)!;
+        } else if (setter == "host") {
+            url.setHost(v)!;
+        } else if (setter == "hostname") {
+            url.setHostname(v)!;
+        } else if (setter == "port") {
+            url.setPort(v)!;
+        } else if (setter == "pathname") {
+            url.setPathname(v)!;
+        } else if (setter == "search") {
+            url.setQuery(v)!;
+        } else if (setter == "hash") {
+            url.setFragment(v)!;
         } else {
-            url.setFragment(value.view())!;
+            return Check.fail("a setter the test does not know");
         }
         count += 1;
         for (k in 3..columns.length) {
@@ -217,7 +235,9 @@ fn wptSetters() -> Result<void, TestFailure> {
                 failures += 1;
                 let w = want.view();
                 let h = have.view();
-                Console.writeLine($"{line}\n  {name}: want <{w}> got <{h}>");
+                let before = unhex(columns[1]);
+                let b = before.view();
+                Console.writeLine($"{setter} <{v}> on {b}\n  {name}: want <{w}> got <{h}>");
             }
         }
     }
@@ -255,4 +275,36 @@ fn examples() -> Result<void, TestFailure> {
     var built = UrlSearchParams.create();
     built.append("q", "ä & ~")!;
     return Check.equalText("q=%C3%A4+%26+%7E", built.serialize()!.view());
+}
+
+@test
+fn settersExamples() -> Result<void, TestFailure> {
+    var u = Url.parse("https://example.com:8443/a/b?q#f")!;
+    u.setProtocol("http")!;
+    Check.equalText("http://example.com:8443/a/b?q#f", u.href())?;
+    u.setProtocol("mailto")!;
+    Check.equalText("http", u.protocol())?;
+    u.setUsername("ana maria")!;
+    u.setPassword("p@ss")!;
+    Check.equalText("http://ana%20maria:p%40ss@example.com:8443/a/b?q#f", u.href())?;
+    u.setHost("bücher.example:81")!;
+    Check.equalText("xn--bcher-kva.example", u.host())?;
+    Check.equalU64(81, u.port()! as u64)?;
+    u.setHostname("example.org:9")!;
+    Check.equalText("xn--bcher-kva.example", u.host())?;
+    u.setHostname("[::1]")!;
+    Check.equalText("[::1]", u.host())?;
+    u.setPort("80")!;
+    Check.isTrue(u.port().isNull(), "the default port is dropped")?;
+    u.setPort("8080/x")!;
+    Check.equalU64(8080, u.port()! as u64)?;
+    u.setPort("")!;
+    Check.isTrue(u.port().isNull(), "an empty port removes it")?;
+    u.setPathname("/x/./y/../z?#")!;
+    Check.equalText("/x/z%3F%23", u.path()!.view())?;
+    var f = Url.parse("file:///C:/a")!;
+    f.setHost("localhost")!;
+    Check.equalText("file:///C:/a", f.href())?;
+    f.setPort("1")!;
+    return Check.equalText("file:///C:/a", f.href());
 }

@@ -26,8 +26,10 @@ let form = UrlSearchParams.parse("a=1&b=x+y")?;
   `host()` (serialized: a domain in ASCII, `1.2.3.4`, `[::1]`, an opaque host or empty), `hostIsIpv4()`,
   `hostIsIpv6()`, `hostIsDomain()`, `port()` (null for none or the default), `portOrDefault()`,
   `hasOpaquePath()`, `path()`, `segmentCount()`, `segment(i)`, `query()` and `fragment()` (null when absent).
-- Setters: `setQuery(value)` and `setFragment(value)` (the standard's `search` and `hash`). The others (`protocol`,
-  `username`, `password`, `host`, `hostname`, `port`, `pathname`) are not written yet: parse a new text instead.
+- Setters, the standard's (section 6.1), each `Result<void, AllocError>`: `setProtocol`, `setUsername`,
+  `setPassword`, `setHost`, `setHostname`, `setPort`, `setPathname`, `setQuery` (`search`) and `setFragment`
+  (`hash`). As in the standard a value the parser refuses changes nothing (`setProtocol("mailto")` on an `http` URL,
+  `setHostname("a:1")`, `setPort` on a file URL), and a host whose port is refused keeps the new host.
 - `UrlError`: `MissingScheme`, `MissingHost`, `InvalidHost`, `InvalidPort`, `OutOfMemory`.
 - `UrlViolation`, the validation errors that do not stop the parse, named as the Rust crate `url`'s
   `SyntaxViolation`s are (`EmbeddedCredentials`, `Backslash`, `ExpectedDoubleSlash`, `InvalidUrlUnit`, ...), plus the
@@ -36,7 +38,7 @@ let form = UrlSearchParams.parse("a=1&b=x+y")?;
 - `UrlSearchParams`: `create`, `parse(text)`, `append`, `get`, `has`, `remove`, `set`, `length`, `name(i)`,
   `value(i)`, `serialize()`.
 
-Origins, blob URLs, encodings other than UTF-8 and the state override of the setters not written are out.
+Origins, blob URLs and encodings other than UTF-8 are out.
 
 ## Tests
 
@@ -44,9 +46,12 @@ Origins, blob URLs, encodings other than UTF-8 and the state override of the set
 `url/resources/`, and in the Rust crate `url`'s `tests/`) into `out/urltests.txt` and `out/setters.txt`, which the
 tests read; they are not committed (ADR 0409). All 869 parser cases agree on every component (`href`, `protocol`,
 `username`, `password`, `host`, `hostname`, `port`, `pathname`, `search`, `hash`) or fail where they should, among
-them the 67 the crate `url` 2.5.9 lists as its expected failures; so do the 39 `href`, `search` and `hash` setter
-cases. A third test has examples (IDNA hosts, IPv4 and IPv6, ports, `join`, the reports, form encoding). All pass
-natively and with `--interp` (about a minute); `--sweep alloc` on the examples finds no failure. Without the files
+them the 67 the crate `url` 2.5.9 lists as its expected failures; so do all 274 setter cases, for every setter.
+Two more tests have examples (IDNA hosts, IPv4 and IPv6, ports, `join`, the reports, form encoding; each setter).
+All pass natively and with `--interp` (about a minute); `--sweep alloc` on the examples finds no failure. Against
+the newest WPT files (wpt's `master` of 2026-12-17: 987 parser and 284 setter cases), the setters agree too, but 8
+parser and 6 setter cases differ, all hosts with a label `xn--` that is empty or not valid Punycode (`xn--`,
+`a.b.c.xn--pokxncvks`), which the newer files refuse and `idna`'s URL options let through; the pinned files are the crate `url` 2.5.9's. Without the files
 the first two print `SKIPPED` (shown with `ceesafec test --show-output`) and pass, since `ceesafec test` has no
 skipped outcome for a native test; with `CEESAFELIBS_REQUIRE_ORACLE` set they fail. `tools/oracle_data.sh url` at the
 repository's root fetches the data, generates the files and runs the tests with it set.
