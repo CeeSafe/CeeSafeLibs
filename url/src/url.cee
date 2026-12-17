@@ -1,0 +1,832 @@
+// The WHATWG URL Standard's basic URL parser (section 4.4) and serializer, without encodings other than UTF-8.
+
+/// Why a text is not a URL.
+public enum UrlError {
+    /// No scheme, and no base to resolve against (or a base with an opaque path).
+    MissingScheme,
+    /// An authority with credentials or a port but no host, or a special URL with no host.
+    MissingHost,
+    /// A host that is not a domain, IPv4 or IPv6 address, or opaque host.
+    InvalidHost,
+    /// A port that is not a number up to 65535.
+    InvalidPort,
+    OutOfMemory,
+}
+
+/// The standard's validation errors that do not stop the parse, as the Rust crate `url` names them.
+public enum UrlViolation {
+    /// Leading or trailing C0 controls or spaces were removed.
+    C0SpaceIgnored,
+    /// Tabs or newlines were removed.
+    TabOrNewlineIgnored,
+    /// `\` used as `/` in a special URL.
+    Backslash,
+    /// A special scheme not followed by `//`.
+    ExpectedDoubleSlash,
+    /// `file:` not followed by `//`.
+    ExpectedFileDoubleSlash,
+    /// A user name or password.
+    EmbeddedCredentials,
+    /// A second `@` in the authority.
+    UnencodedAtSign,
+    /// A code point that is not a URL code point, or a `%` not followed by two hex digits.
+    InvalidUrlUnit,
+    /// A file URL whose host is a Windows drive letter.
+    FileWithHostAndWindowsDrive,
+    /// A path starting with a Windows drive letter in a relative file URL.
+    FileInvalidWindowsDriveLetter,
+    /// An IPv4 address with an empty part (a trailing dot).
+    Ipv4EmptyPart,
+    /// An IPv4 address with a hex or octal part.
+    Ipv4NonDecimalPart,
+    /// An IPv4 address whose last part is over 255.
+    Ipv4OutOfRangePart,
+}
+
+fn oom<T>(r: Result<T, AllocError>) -> Result<T, UrlError> => match (r) {
+    Ok(v) => Ok(v),
+    Err(_) => Err(UrlError.OutOfMemory),
+};
+
+fn isAlpha(c: u32) -> bool => (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+
+fn lower(c: u32) -> u32 => if (c >= 'A' && c <= 'Z') c + 32 else c;
+
+fn specialPort(scheme: StringView) -> i32? {
+    if (scheme == "http" || scheme == "ws") {
+        return Some(80);
+    }
+    if (scheme == "https" || scheme == "wss") {
+        return Some(443);
+    }
+    if (scheme == "ftp") {
+        return Some(21);
+    }
+    if (scheme == "file") {
+        return Some(-1);
+    }
+    return null;
+}
+
+fn isSpecialScheme(scheme: StringView) -> bool => specialPort(scheme).isSome();
+
+fn isWindowsDriveLetter(s: Slice<u32>) -> bool => s.length == 2 && isAlpha(s[0]) && (s[1] == ':' || s[1] == '|');
+
+fn isNormalizedDriveLetter(s: StringView) -> bool {
+    let b = s.bytes();
+    return b.length == 2 && isAlpha(b[0] as u32) && b[1] == ':';
+}
+
+fn startsWithDriveLetter(s: Slice<u32>) -> bool =>
+    s.length >= 2 && isWindowsDriveLetter(s[..2]) &&
+        (s.length == 2 || s[2] == '/' || s[2] == '\\' || s[2] == '?' || s[2] == '#');
+
+fn isSingleDot(s: StringView) -> bool => s == "." || s.equalsIgnoreAsciiCase("%2e");
+
+fn isDoubleDot(s: StringView) -> bool =>
+    s == ".." || s.equalsIgnoreAsciiCase(".%2e") || s.equalsIgnoreAsciiCase("%2e.") ||
+        s.equalsIgnoreAsciiCase("%2e%2e");
+
+fn copy(s: borrow String) -> Result<String, AllocError> => String.from(s.view());
+
+/// A parsed URL: its components, as the standard keeps them, and its serialization.
+public struct Url {
+    scheme: String;
+    username: String;
+    password: String;
+    hostKind: u8;
+    hostText: String;
+    portNumber: i32;
+    opaque: bool;
+    segments: Vector<String>;
+    queryText: String;
+    hasQuery: bool;
+    fragmentText: String;
+    hasFragment: bool;
+    serialized: String;
+
+    fn blank() -> Url => Url {
+        scheme: String.create(),
+        username: String.create(),
+        password: String.create(),
+        hostKind: HOST_NONE,
+        hostText: String.create(),
+        portNumber: -1,
+        opaque: false,
+        segments: Vector<String>.create(),
+        queryText: String.create(),
+        hasQuery: false,
+        fragmentText: String.create(),
+        hasFragment: false,
+        serialized: String.create(),
+    };
+
+    /// Parses an absolute URL.
+    public fn parse(input: StringView) -> Result<Url, UrlError> {
+        var report = Vector<UrlViolation>.create();
+        let none = Url.blank();
+        return parseUrl(input, borrow none, false, mut report);
+    }
+
+    /// Parses `input` and lists the validation errors that did not stop it.
+    public fn parseReporting(input: StringView, report: borrow mut Vector<UrlViolation>) -> Result<Url, UrlError> {
+        let none = Url.blank();
+        return parseUrl(input, borrow none, false, report);
+    }
+
+    /// Resolves `input`, absolute or relative, against this URL.
+    public fn join(borrow this, input: StringView) -> Result<Url, UrlError> {
+        var report = Vector<UrlViolation>.create();
+        return parseUrl(input, this, true, mut report);
+    }
+
+    /// The same, listing the validation errors.
+    public fn joinReporting(
+        borrow this,
+        input: StringView,
+        report: borrow mut Vector<UrlViolation>,
+    ) -> Result<Url, UrlError> =>
+        parseUrl(input, this, true, report);
+
+    /// The whole URL (`href`).
+    public fn href(borrow this) -> StringView => this.serialized.view();
+
+    /// The scheme, without `:`.
+    public fn protocol(borrow this) -> StringView => this.scheme.view();
+
+    public fn isSpecial(borrow this) -> bool => isSpecialScheme(this.scheme.view());
+
+    public fn userName(borrow this) -> StringView => this.username.view();
+
+    public fn passwordText(borrow this) -> StringView => this.password.view();
+
+    /// Whether the URL has a host (it may be empty, as in `file:///`).
+    public fn hasHost(borrow this) -> bool => this.hostKind != HOST_NONE;
+
+    /// The host as serialized: a domain, `1.2.3.4`, `[::1]`, an opaque host, or empty.
+    public fn host(borrow this) -> StringView => this.hostText.view();
+
+    public fn hostIsIpv4(borrow this) -> bool => this.hostKind == HOST_IPV4;
+
+    public fn hostIsIpv6(borrow this) -> bool => this.hostKind == HOST_IPV6;
+
+    public fn hostIsDomain(borrow this) -> bool => this.hostKind == HOST_DOMAIN;
+
+    /// The port, when it is given and not the scheme's default.
+    public fn port(borrow this) -> u16? => if (this.portNumber < 0) null else Some(truncate<u16>(this.portNumber));
+
+    /// The port, or the scheme's default.
+    public fn portOrDefault(borrow this) -> u16? {
+        if (this.portNumber >= 0) {
+            return Some(truncate<u16>(this.portNumber));
+        }
+        let d = specialPort(this.scheme.view()) ?? { return null; };
+        return if (d < 0) null else Some(truncate<u16>(d));
+    }
+
+    /// Whether the path is opaque (`mailto:a@b`), not a list of segments.
+    public fn hasOpaquePath(borrow this) -> bool => this.opaque;
+
+    /// The path as serialized (`pathname`).
+    public fn path(borrow this) -> Result<String, AllocError> {
+        var out = String.create();
+        appendPath(this, mut out)?;
+        return Ok(out);
+    }
+
+    /// The path's segments (none for an opaque path).
+    public fn segmentCount(borrow this) -> usize => if (this.opaque) 0 else this.segments.length;
+
+    public fn segment(borrow this, i: usize) -> StringView => this.segments[i].view();
+
+    /// The query without `?`, or null when there is none.
+    public fn query(borrow this) -> StringView? => if (this.hasQuery) Some(this.queryText.view()) else null;
+
+    /// The fragment without `#`, or null when there is none.
+    public fn fragment(borrow this) -> StringView? => if (this.hasFragment) Some(this.fragmentText.view()) else null;
+
+    /// The `search` setter: `?` and what follows replaced; empty removes the query.
+    public fn setQuery(borrow mut this, value: StringView) -> Result<void, AllocError> {
+        this.queryText.clear();
+        this.hasQuery = value.length > 0;
+        if (this.hasQuery) {
+            let set = if (this.isSpecial()) SPECIAL_QUERY_SET else QUERY_SET;
+            let start: usize = if (value.startsWith("?")) 1 else 0;
+            for (ch in value[start..].chars()) {
+                if (ch.value != '\t' && ch.value != '\n' && ch.value != '\r') {
+                    encodeInto(mut this.queryText, ch.value, set)?;
+                }
+            }
+        }
+        stripOpaqueSpaces(this)?;
+        return reserialize(this);
+    }
+
+    /// The `hash` setter: the fragment replaced; empty removes it.
+    public fn setFragment(borrow mut this, value: StringView) -> Result<void, AllocError> {
+        this.fragmentText.clear();
+        this.hasFragment = value.length > 0;
+        if (this.hasFragment) {
+            let start: usize = if (value.startsWith("#")) 1 else 0;
+            for (ch in value[start..].chars()) {
+                if (ch.value != '\t' && ch.value != '\n' && ch.value != '\r') {
+                    encodeInto(mut this.fragmentText, ch.value, FRAGMENT_SET)?;
+                }
+            }
+        }
+        stripOpaqueSpaces(this)?;
+        return reserialize(this);
+    }
+}
+
+/// An opaque path loses its trailing spaces once it has neither query nor fragment.
+fn stripOpaqueSpaces(url: borrow mut Url) -> Result<void, AllocError> {
+    if (!url.opaque || url.hasQuery || url.hasFragment) {
+        return Ok();
+    }
+    var text = String.from(url.segments[0].view())?;
+    var end = text.length;
+    while (end > 0 && text.view().bytes()[end - 1] == ' ') {
+        end -= 1;
+    }
+    url.segments[0] = String.from(text.view()[..end])?;
+    return Ok();
+}
+
+fn appendPath(url: borrow Url, out: borrow mut String) -> Result<void, AllocError> {
+    if (url.opaque) {
+        return out.append(url.segments[0].view());
+    }
+    for (k in 0..url.segments.length) {
+        out.append("/")?;
+        out.append(url.segments[k].view())?;
+    }
+    return Ok();
+}
+
+fn reserialize(url: borrow mut Url) -> Result<void, AllocError> {
+    var out = String.from(url.scheme.view())?;
+    out.append(":")?;
+    if (url.hostKind != HOST_NONE) {
+        out.append("//")?;
+        if (url.username.length > 0 || url.password.length > 0) {
+            out.append(url.username.view())?;
+            if (url.password.length > 0) {
+                out.append(":")?;
+                out.append(url.password.view())?;
+            }
+            out.append("@")?;
+        }
+        out.append(url.hostText.view())?;
+        if (url.portNumber >= 0) {
+            out.append(":")?;
+            out.appendNumber(url.portNumber)?;
+        }
+    } else if (!url.opaque && url.segments.length > 1 && url.segments[0].length == 0) {
+        out.append("/.")?;
+    }
+    appendPath(url, mut out)?;
+    if (url.hasQuery) {
+        out.append("?")?;
+        out.append(url.queryText.view())?;
+    }
+    if (url.hasFragment) {
+        out.append("#")?;
+        out.append(url.fragmentText.view())?;
+    }
+    url.serialized = out;
+    return Ok();
+}
+
+fn shorten(url: borrow mut Url) {
+    if (url.scheme.view() == "file" && url.segments.length == 1 && isNormalizedDriveLetter(url.segments[0].view())) {
+        return;
+    }
+    let _ = url.segments.pop();
+}
+
+fn copyBase(
+    url: borrow mut Url,
+    base: borrow Url,
+    authority: bool,
+    path: bool,
+    query: bool,
+) -> Result<void, AllocError> {
+    if (authority) {
+        url.username = copy(borrow base.username)?;
+        url.password = copy(borrow base.password)?;
+        url.hostKind = base.hostKind;
+        url.hostText = copy(borrow base.hostText)?;
+        url.portNumber = base.portNumber;
+    }
+    if (path) {
+        url.segments.clear();
+        for (k in 0..base.segments.length) {
+            url.segments.push(copy(borrow base.segments[k])?)?;
+        }
+        url.opaque = base.opaque;
+    }
+    if (query) {
+        url.queryText = copy(borrow base.queryText)?;
+        url.hasQuery = base.hasQuery;
+    }
+    return Ok();
+}
+
+// The parser's states.
+const SCHEME_START: u8 = 0;
+const SCHEME: u8 = 1;
+const NO_SCHEME: u8 = 2;
+const SPECIAL_RELATIVE_OR_AUTHORITY: u8 = 3;
+const PATH_OR_AUTHORITY: u8 = 4;
+const RELATIVE: u8 = 5;
+const RELATIVE_SLASH: u8 = 6;
+const SPECIAL_AUTHORITY_SLASHES: u8 = 7;
+const SPECIAL_AUTHORITY_IGNORE_SLASHES: u8 = 8;
+const AUTHORITY: u8 = 9;
+const HOST: u8 = 10;
+const PORT: u8 = 11;
+const FILE: u8 = 12;
+const FILE_SLASH: u8 = 13;
+const FILE_HOST: u8 = 14;
+const PATH_START: u8 = 15;
+const PATH: u8 = 16;
+const OPAQUE_PATH: u8 = 17;
+const QUERY: u8 = 18;
+const FRAGMENT: u8 = 19;
+
+const EOF: u32 = 0xFFFFFFFF;
+
+fn note(report: borrow mut Vector<UrlViolation>, v: UrlViolation) -> Result<void, UrlError> =>
+    oom(report.push(v));
+
+/// Notes a path, query, fragment or userinfo code point that is not a URL unit.
+fn checkUnit(input: Slice<u32>, p: usize, report: borrow mut Vector<UrlViolation>) -> Result<void, UrlError> {
+    let c = input[p];
+    if (c == '%') {
+        if (!(p + 2 < input.length && isHex(input[p + 1]) && isHex(input[p + 2]))) {
+            return note(report, UrlViolation.InvalidUrlUnit);
+        }
+        return Ok();
+    }
+    if (!isUrlCodePoint(c)) {
+        return note(report, UrlViolation.InvalidUrlUnit);
+    }
+    return Ok();
+}
+
+fn parseUrl(
+    text: StringView,
+    base: borrow Url,
+    hasBase: bool,
+    report: borrow mut Vector<UrlViolation>,
+) -> Result<Url, UrlError> {
+    // Leading and trailing C0 controls and spaces go, and every tab and newline.
+    var all = oom(codePointsOf(text))?;
+    var first: usize = 0;
+    var last = all.length;
+    while (first < last && all[first] <= 0x20) {
+        first += 1;
+    }
+    while (last > first && all[last - 1] <= 0x20) {
+        last -= 1;
+    }
+    if (first > 0 || last < all.length) {
+        note(report, UrlViolation.C0SpaceIgnored)?;
+    }
+    var input = Vector<u32>.create();
+    var removed = false;
+    for (c in all[first..last]) {
+        if (c == '\t' || c == '\n' || c == '\r') {
+            removed = true;
+        } else {
+            oom(input.push(c))?;
+        }
+    }
+    if (removed) {
+        note(report, UrlViolation.TabOrNewlineIgnored)?;
+    }
+    var url = Url.blank();
+    var state = SCHEME_START;
+    var buffer = Vector<u32>.create();
+    var pathBuffer = String.create();
+    var atSeen = false;
+    var insideBrackets = false;
+    var passwordSeen = false;
+    var p: isize = 0;
+    let n = truncate<isize>(input.length);
+    loop {
+        let c = if (p >= 0 && p < n) input[truncate<usize>(p)] else EOF;
+        let at: usize = if (p < 0) 0 else truncate<usize>(p);
+        let rest = if (p + 1 >= n || p < -1) input[input.length..] else input[truncate<usize>(p + 1)..];
+        let special = isSpecialScheme(url.scheme.view());
+        if (state == SCHEME_START) {
+            if (c != EOF && isAlpha(c)) {
+                oom(buffer.push(lower(c)))?;
+                state = SCHEME;
+            } else {
+                state = NO_SCHEME;
+                p -= 1;
+            }
+        } else if (state == SCHEME) {
+            if (c != EOF && (isAlpha(c) || isDigit(c) || c == '+' || c == '-' || c == '.')) {
+                oom(buffer.push(lower(c)))?;
+            } else if (c == ':') {
+                url.scheme.clear();
+                for (b in buffer[..]) {
+                    let _ = oom(url.scheme.appendChar(b))?;
+                }
+                buffer.clear();
+                let nowSpecial = isSpecialScheme(url.scheme.view());
+                if (url.scheme.view() == "file") {
+                    if (!(rest.length >= 2 && rest[0] == '/' && rest[1] == '/')) {
+                        note(report, UrlViolation.ExpectedFileDoubleSlash)?;
+                    }
+                    state = FILE;
+                } else if (nowSpecial && hasBase && base.scheme.view() == url.scheme.view()) {
+                    state = SPECIAL_RELATIVE_OR_AUTHORITY;
+                } else if (nowSpecial) {
+                    state = SPECIAL_AUTHORITY_SLASHES;
+                } else if (rest.length > 0 && rest[0] == '/') {
+                    state = PATH_OR_AUTHORITY;
+                    p += 1;
+                } else {
+                    url.opaque = true;
+                    oom(url.segments.push(String.create()))?;
+                    state = OPAQUE_PATH;
+                }
+            } else {
+                buffer.clear();
+                state = NO_SCHEME;
+                p = -1;
+            }
+        } else if (state == NO_SCHEME) {
+            if (!hasBase || (base.opaque && c != '#')) {
+                return Err(UrlError.MissingScheme);
+            } else if (base.opaque && c == '#') {
+                url.scheme = oom(copy(borrow base.scheme))?;
+                oom(copyBase(mut url, base, false, true, true))?;
+                url.hasFragment = true;
+                state = FRAGMENT;
+            } else if (base.scheme.view() != "file") {
+                state = RELATIVE;
+                p -= 1;
+            } else {
+                state = FILE;
+                p -= 1;
+            }
+        } else if (state == SPECIAL_RELATIVE_OR_AUTHORITY) {
+            if (c == '/' && rest.length > 0 && rest[0] == '/') {
+                state = SPECIAL_AUTHORITY_IGNORE_SLASHES;
+                p += 1;
+            } else {
+                note(report, UrlViolation.ExpectedDoubleSlash)?;
+                state = RELATIVE;
+                p -= 1;
+            }
+        } else if (state == PATH_OR_AUTHORITY) {
+            if (c == '/') {
+                state = AUTHORITY;
+            } else {
+                state = PATH;
+                p -= 1;
+            }
+        } else if (state == RELATIVE) {
+            url.scheme = oom(copy(borrow base.scheme))?;
+            if (c == '/') {
+                state = RELATIVE_SLASH;
+            } else if (isSpecialScheme(url.scheme.view()) && c == '\\') {
+                note(report, UrlViolation.Backslash)?;
+                state = RELATIVE_SLASH;
+            } else {
+                oom(copyBase(mut url, base, true, true, true))?;
+                if (c == '?') {
+                    url.queryText.clear();
+                    url.hasQuery = true;
+                    state = QUERY;
+                } else if (c == '#') {
+                    url.hasFragment = true;
+                    state = FRAGMENT;
+                } else if (c != EOF) {
+                    url.queryText.clear();
+                    url.hasQuery = false;
+                    shorten(mut url);
+                    state = PATH;
+                    p -= 1;
+                }
+            }
+        } else if (state == RELATIVE_SLASH) {
+            if (special && (c == '/' || c == '\\')) {
+                if (c == '\\') {
+                    note(report, UrlViolation.Backslash)?;
+                }
+                state = SPECIAL_AUTHORITY_IGNORE_SLASHES;
+            } else if (c == '/') {
+                state = AUTHORITY;
+            } else {
+                oom(copyBase(mut url, base, true, false, false))?;
+                state = PATH;
+                p -= 1;
+            }
+        } else if (state == SPECIAL_AUTHORITY_SLASHES) {
+            if (c == '/' && rest.length > 0 && rest[0] == '/') {
+                state = SPECIAL_AUTHORITY_IGNORE_SLASHES;
+                p += 1;
+            } else {
+                note(report, UrlViolation.ExpectedDoubleSlash)?;
+                state = SPECIAL_AUTHORITY_IGNORE_SLASHES;
+                p -= 1;
+            }
+        } else if (state == SPECIAL_AUTHORITY_IGNORE_SLASHES) {
+            if (c != '/' && c != '\\') {
+                state = AUTHORITY;
+                p -= 1;
+            } else {
+                note(report, UrlViolation.ExpectedDoubleSlash)?;
+            }
+        } else if (state == AUTHORITY) {
+            if (c == '@') {
+                note(report, UrlViolation.EmbeddedCredentials)?;
+                if (atSeen) {
+                    note(report, UrlViolation.UnencodedAtSign)?;
+                    var prefixed = Vector<u32>.create();
+                    oom(prefixed.push('%'))?;
+                    oom(prefixed.push('4'))?;
+                    oom(prefixed.push('0'))?;
+                    for (b in buffer[..]) {
+                        oom(prefixed.push(b))?;
+                    }
+                    buffer = prefixed;
+                }
+                atSeen = true;
+                for (b in buffer[..]) {
+                    if (b == ':' && !passwordSeen) {
+                        passwordSeen = true;
+                        continue;
+                    }
+                    if (passwordSeen) {
+                        oom(encodeInto(mut url.password, b, USERINFO_SET))?;
+                    } else {
+                        oom(encodeInto(mut url.username, b, USERINFO_SET))?;
+                    }
+                }
+                buffer.clear();
+            } else if (c == EOF || c == '/' || c == '?' || c == '#' || (special && c == '\\')) {
+                if (atSeen && buffer.length == 0) {
+                    return Err(UrlError.MissingHost);
+                }
+                p -= truncate<isize>(buffer.length) + 1;
+                buffer.clear();
+                state = HOST;
+            } else {
+                oom(buffer.push(c))?;
+            }
+        } else if (state == HOST) {
+            if (c == ':' && !insideBrackets) {
+                if (buffer.length == 0) {
+                    return Err(UrlError.MissingHost);
+                }
+                url.hostText.clear();
+                url.hostKind = oom(parseHost(buffer[..], !special, mut url.hostText, report))? ?? {
+                    return Err(UrlError.InvalidHost);
+                };
+                buffer.clear();
+                state = PORT;
+            } else if (c == EOF || c == '/' || c == '?' || c == '#' || (special && c == '\\')) {
+                p -= 1;
+                if (special && buffer.length == 0) {
+                    return Err(UrlError.MissingHost);
+                }
+                url.hostText.clear();
+                url.hostKind = oom(parseHost(buffer[..], !special, mut url.hostText, report))? ?? {
+                    return Err(UrlError.InvalidHost);
+                };
+                if (buffer.length == 0) {
+                    url.hostKind = HOST_EMPTY;
+                }
+                buffer.clear();
+                state = PATH_START;
+            } else {
+                if (c == '[') {
+                    insideBrackets = true;
+                }
+                if (c == ']') {
+                    insideBrackets = false;
+                }
+                oom(buffer.push(c))?;
+            }
+        } else if (state == PORT) {
+            if (c != EOF && isDigit(c)) {
+                oom(buffer.push(c))?;
+            } else if (c == EOF || c == '/' || c == '?' || c == '#' || (special && c == '\\')) {
+                if (buffer.length > 0) {
+                    var port: u32 = 0;
+                    for (d in buffer[..]) {
+                        port = port * 10 + (d - '0');
+                        if (port > 65535) {
+                            return Err(UrlError.InvalidPort);
+                        }
+                    }
+                    let d = specialPort(url.scheme.view()) ?? -1;
+                    url.portNumber = if (truncate<i32>(port) == d) -1 else truncate<i32>(port);
+                    buffer.clear();
+                }
+                state = PATH_START;
+                p -= 1;
+            } else {
+                return Err(UrlError.InvalidPort);
+            }
+        } else if (state == FILE) {
+            url.scheme.clear();
+            oom(url.scheme.append("file"))?;
+            url.hostKind = HOST_EMPTY;
+            url.hostText.clear();
+            if (c == '/' || c == '\\') {
+                if (c == '\\') {
+                    note(report, UrlViolation.Backslash)?;
+                }
+                state = FILE_SLASH;
+            } else if (hasBase && base.scheme.view() == "file") {
+                url.hostKind = base.hostKind;
+                url.hostText = oom(copy(borrow base.hostText))?;
+                oom(copyBase(mut url, base, false, true, true))?;
+                if (c == '?') {
+                    url.queryText.clear();
+                    url.hasQuery = true;
+                    state = QUERY;
+                } else if (c == '#') {
+                    url.hasFragment = true;
+                    state = FRAGMENT;
+                } else if (c != EOF) {
+                    url.queryText.clear();
+                    url.hasQuery = false;
+                    if (!startsWithDriveLetter(input[at..])) {
+                        shorten(mut url);
+                    } else {
+                        note(report, UrlViolation.FileInvalidWindowsDriveLetter)?;
+                        url.segments.clear();
+                    }
+                    state = PATH;
+                    p -= 1;
+                }
+            } else {
+                state = PATH;
+                p -= 1;
+            }
+        } else if (state == FILE_SLASH) {
+            if (c == '/' || c == '\\') {
+                if (c == '\\') {
+                    note(report, UrlViolation.Backslash)?;
+                }
+                state = FILE_HOST;
+            } else {
+                if (hasBase && base.scheme.view() == "file") {
+                    url.hostKind = base.hostKind;
+                    url.hostText = oom(copy(borrow base.hostText))?;
+                    if (!startsWithDriveLetter(input[at..]) && base.segments.length > 0 &&
+                        isNormalizedDriveLetter(base.segments[0].view())) {
+                        oom(url.segments.push(oom(copy(borrow base.segments[0]))?))?;
+                    }
+                }
+                state = PATH;
+                p -= 1;
+            }
+        } else if (state == FILE_HOST) {
+            if (c == EOF || c == '/' || c == '\\' || c == '?' || c == '#') {
+                p -= 1;
+                if (isWindowsDriveLetter(buffer[..])) {
+                    note(report, UrlViolation.FileWithHostAndWindowsDrive)?;
+                    // The buffer is kept for the path state: the drive letter quirk.
+                    for (b in buffer[..]) {
+                        oom(encodeInto(mut pathBuffer, b, PATH_SET))?;
+                    }
+                    buffer.clear();
+                    state = PATH;
+                } else if (buffer.length == 0) {
+                    url.hostKind = HOST_EMPTY;
+                    url.hostText.clear();
+                    state = PATH_START;
+                } else {
+                    var host = String.create();
+                    let kind = oom(parseHost(buffer[..], !special, mut host, report))? ?? {
+                        return Err(UrlError.InvalidHost);
+                    };
+                    if (host.view() == "localhost") {
+                        host.clear();
+                        url.hostKind = HOST_EMPTY;
+                    } else {
+                        url.hostKind = kind;
+                    }
+                    url.hostText = host;
+                    buffer.clear();
+                    state = PATH_START;
+                }
+            } else {
+                oom(buffer.push(c))?;
+            }
+        } else if (state == PATH_START) {
+            if (special) {
+                if (c == '\\') {
+                    note(report, UrlViolation.Backslash)?;
+                }
+                state = PATH;
+                if (c != '/' && c != '\\') {
+                    p -= 1;
+                }
+            } else if (c == '?') {
+                url.hasQuery = true;
+                state = QUERY;
+            } else if (c == '#') {
+                url.hasFragment = true;
+                state = FRAGMENT;
+            } else if (c != EOF) {
+                state = PATH;
+                if (c != '/') {
+                    p -= 1;
+                }
+            }
+        } else if (state == PATH) {
+            let slash = c == '/' || (special && c == '\\');
+            if (c == EOF || slash || c == '?' || c == '#') {
+                if (special && c == '\\') {
+                    note(report, UrlViolation.Backslash)?;
+                }
+                if (isDoubleDot(pathBuffer.view())) {
+                    shorten(mut url);
+                    if (!slash) {
+                        oom(url.segments.push(String.create()))?;
+                    }
+                } else if (isSingleDot(pathBuffer.view()) && !slash) {
+                    oom(url.segments.push(String.create()))?;
+                } else if (!isSingleDot(pathBuffer.view())) {
+                    var segment = String.create();
+                    let b = pathBuffer.view().bytes();
+                    if (url.scheme.view() == "file" && url.segments.length == 0 && b.length == 2 &&
+                        isAlpha(b[0] as u32) && (b[1] == ':' || b[1] == '|')) {
+                        let _ = oom(segment.appendChar(b[0] as u32))?;
+                        oom(segment.append(":"))?;
+                    } else {
+                        oom(segment.append(pathBuffer.view()))?;
+                    }
+                    oom(url.segments.push(segment))?;
+                }
+                pathBuffer.clear();
+                if (c == '?') {
+                    url.hasQuery = true;
+                    url.queryText.clear();
+                    state = QUERY;
+                }
+                if (c == '#') {
+                    url.hasFragment = true;
+                    state = FRAGMENT;
+                }
+            } else {
+                checkUnit(input[..], at, report)?;
+                oom(encodeInto(mut pathBuffer, c, PATH_SET))?;
+            }
+        } else if (state == OPAQUE_PATH) {
+            if (c == '?') {
+                url.hasQuery = true;
+                state = QUERY;
+            } else if (c == '#') {
+                url.hasFragment = true;
+                state = FRAGMENT;
+            } else if (c == ' ') {
+                if (rest.length > 0 && (rest[0] == '?' || rest[0] == '#')) {
+                    oom(url.segments[0].append("%20"))?;
+                } else {
+                    oom(url.segments[0].append(" "))?;
+                }
+            } else if (c != EOF) {
+                checkUnit(input[..], at, report)?;
+                oom(encodeInto(mut url.segments[0], c, C0_SET))?;
+            }
+        } else if (state == QUERY) {
+            if (c == '#' || c == EOF) {
+                let set = if (special) SPECIAL_QUERY_SET else QUERY_SET;
+                for (b in buffer[..]) {
+                    oom(encodeInto(mut url.queryText, b, set))?;
+                }
+                buffer.clear();
+                if (c == '#') {
+                    url.hasFragment = true;
+                    state = FRAGMENT;
+                }
+            } else {
+                checkUnit(input[..], at, report)?;
+                oom(buffer.push(c))?;
+            }
+        } else if (state == FRAGMENT) {
+            if (c != EOF) {
+                checkUnit(input[..], at, report)?;
+                oom(encodeInto(mut url.fragmentText, c, FRAGMENT_SET))?;
+            }
+        }
+        if (p >= n) {
+            break;
+        }
+        p += 1;
+    }
+    oom(reserialize(mut url))?;
+    return Ok(url);
+}

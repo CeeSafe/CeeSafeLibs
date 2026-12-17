@@ -1,0 +1,8 @@
+[package]
+name = "url"
+version = "0.1.0"
+kind = "library"
+tests = ["tests"]
+
+[dependencies]
+idna = { path = "../idna" }
