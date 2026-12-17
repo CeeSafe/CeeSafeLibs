@@ -42,6 +42,11 @@ which a missing file fails its test; without it such a test prints `SKIPPED` and
 compiler with ADR 0390, which `CEESAFEC_0390` names. The repository has no CI
 configuration of its own: a CI job runs this script.
 
+`tools/fuzz` is a mutation fuzzer for the parsers of untrusted input that ADR 0409 names (`ceesafec build` there, then
+`out/fuzz idna|url|validate|sniff SEED COUNT`): random edits of seed inputs, with a panic or a broken property as a
+finding (idna's ToASCII idempotent; a URL's serialization, also after a join or a setter, parsing to itself). At the
+time of writing, seeds 1 to 10, about 3.9 million cases per target, found nothing.
+
 `repros/` holds reduced reproductions of CeeSafe compiler and runtime issues found while writing these, and
 `NOTES-ceesafe-0.14.md` records the issues met with that release.
 

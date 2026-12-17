@@ -1,0 +1,13 @@
+# Written by ceesafec fetch (spec/tooling.md §4.3). Commit it with ceesafe.toml.
+
+[[package]]
+name = "idna"
+source = "path+../../idna"
+
+[[package]]
+name = "url"
+source = "path+../../url"
+
+[[package]]
+name = "validate"
+source = "path+../../validate"
