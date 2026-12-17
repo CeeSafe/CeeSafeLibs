@@ -1,0 +1,195 @@
+// A file's type from its first bytes: the signatures, in the order of the types, that the Rust crate `infer` 0.19.0
+// checks (its code is not taken: ADR 0409 §4), compared with it on a generated corpus (tools/oracle, `sniff`).
+
+/// What kind of file a `FileType` is, as `infer`'s `MatcherType` groups them; Laravel's `image` rule takes `Image`.
+public enum FileKind {
+    App,
+    Archive,
+    Audio,
+    Book,
+    Doc,
+    Font,
+    Image,
+    Text,
+    Video,
+}
+
+/// A file type found by `FileType.sniff`: its MIME type, usual extension and kind, as `infer` names them.
+@derive(Equal)
+public struct FileType {
+    index: usize;
+
+    /// The type of the file that begins with `bytes` (8 KiB is enough for every signature), or `null`. The first
+    /// type whose signature matches wins, in `infer`'s order: programs, books, images, video, audio, fonts, office
+    /// documents, archives, text.
+    public fn sniff(bytes: Slice<u8>) -> FileType? {
+        for (i in 0..TYPE_COUNT) {
+            if (matches(i, bytes)) {
+                return Some(FileType { index: i });
+            }
+        }
+        return null;
+    }
+
+    /// The MIME type, `image/png`.
+    public fn mime(borrow this) -> StringView<static> => MIMES[this.index];
+
+    /// The extension, without a dot: `png`.
+    public fn extension(borrow this) -> StringView<static> => EXTENSIONS[this.index];
+
+    /// What kind of file it is.
+    public fn kind(borrow this) -> FileKind {
+        let i = this.index;
+        return if (i < 12) FileKind.App
+            else if (i < 14) FileKind.Book
+            else if (i < 30) FileKind.Image
+            else if (i < 39) FileKind.Video
+            else if (i < 51) FileKind.Audio
+            else if (i < 55) FileKind.Font
+            else if (i < 64) FileKind.Doc
+            else if (i < 93) FileKind.Archive
+            else FileKind.Text;
+    }
+
+    /// Whether the type is an image (`infer::is_image`).
+    public fn isImage(borrow this) -> bool => this.index >= 14 && this.index < 30;
+}
+
+const TYPE_COUNT: usize = 96;
+
+static MIMES: [StringView; 96] = [
+    "application/wasm", "application/x-executable", "application/vnd.microsoft.portable-executable",
+    "application/vnd.microsoft.portable-executable", "application/java", "application/x-llvm",
+    "application/x-mach-binary", "application/vnd.android.dex", "application/vnd.android.dey",
+    "application/x-x509-ca-cert", "application/x-executable", "application/x-x509-ca-cert", "application/epub+zip",
+    "application/x-mobipocket-ebook", "image/jpeg", "image/jp2", "image/png", "image/gif", "image/webp",
+    "image/x-canon-cr2", "image/tiff", "image/bmp", "image/vnd.ms-photo", "image/vnd.adobe.photoshop",
+    "image/vnd.microsoft.icon", "image/heif", "image/avif", "image/jxl", "image/openraster", "image/vnd.djvu",
+    "video/mp4", "video/x-m4v", "video/x-matroska", "video/webm", "video/quicktime", "video/x-msvideo",
+    "video/x-ms-wmv", "video/mpeg", "video/x-flv", "audio/midi", "audio/mpeg", "audio/m4a", "audio/opus", "audio/ogg",
+    "audio/x-flac", "audio/x-wav", "audio/amr", "audio/aac", "audio/x-aiff", "audio/x-dsf", "audio/x-ape",
+    "application/font-woff", "application/font-woff", "application/font-sfnt", "application/font-sfnt",
+    "application/msword", "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "application/vnd.ms-excel", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "application/vnd.ms-powerpoint", "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+    "application/vnd.oasis.opendocument.text", "application/vnd.oasis.opendocument.spreadsheet",
+    "application/vnd.oasis.opendocument.presentation", "application/epub+zip", "application/zip", "application/x-tar",
+    "application/x-par2", "application/vnd.rar", "application/gzip", "application/x-bzip2", "application/vnd.bzip3",
+    "application/x-7z-compressed", "application/x-xz", "application/pdf", "application/x-shockwave-flash",
+    "application/rtf", "application/octet-stream", "application/postscript", "application/vnd.sqlite3",
+    "application/x-nintendo-nes-rom", "application/x-google-chrome-extension", "application/vnd.ms-cab-compressed",
+    "application/vnd.debian.binary-package", "application/x-unix-archive", "application/x-compress",
+    "application/x-lzip", "application/x-rpm", "application/dicom", "application/zstd", "application/x-lz4",
+    "application/x-ole-storage", "application/x-cpio", "text/html", "text/xml", "text/x-shellscript",
+];
+
+static EXTENSIONS: [StringView; 96] = [
+    "wasm", "elf", "exe", "dll", "class", "bc", "mach", "dex", "dey", "der", "obj", "pem", "epub", "mobi", "jpg",
+    "jp2", "png", "gif", "webp", "cr2", "tif", "bmp", "jxr", "psd", "ico", "heif", "avif", "jxl", "ora", "djvu",
+    "mp4", "m4v", "mkv", "webm", "mov", "avi", "wmv", "mpg", "flv", "midi", "mp3", "m4a", "opus", "ogg", "flac",
+    "wav", "amr", "aac", "aiff", "dsf", "ape", "woff", "woff2", "ttf", "otf", "doc", "docx", "xls", "xlsx", "ppt",
+    "pptx", "odt", "ods", "odp", "epub", "zip", "tar", "par2", "rar", "gz", "bz2", "bz3", "7z", "xz", "pdf", "swf",
+    "rtf", "eot", "ps", "sqlite", "nes", "crx", "cab", "deb", "ar", "Z", "lz", "rpm", "dcm", "zst", "lz4", "msi",
+    "cpio", "html", "xml", "sh",
+];
+
+/// Whether `b` has the signature of type `i` of the arrays above.
+fn matches(i: usize, b: Slice<u8>) -> bool => match (i) {
+    0 => isWasm(b),
+    1 => isElf(b),
+    2 => isExe(b),
+    3 => isExe(b),
+    4 => isJava(b),
+    5 => isLlvm(b),
+    6 => isMach(b),
+    7 => isDex(b),
+    8 => isDey(b),
+    9 => isDer(b),
+    10 => isCoff(b),
+    11 => isPem(b),
+    12 => isEpub(b),
+    13 => isMobi(b),
+    14 => isJpeg(b),
+    15 => isJpeg2000(b),
+    16 => isPng(b),
+    17 => isGif(b),
+    18 => isWebp(b),
+    19 => isCr2(b),
+    20 => isTiff(b),
+    21 => isBmp(b),
+    22 => isJxr(b),
+    23 => isPsd(b),
+    24 => isIco(b),
+    25 => isHeif(b),
+    26 => isAvif(b),
+    27 => isJxl(b),
+    28 => isOra(b),
+    29 => isDjvu(b),
+    30 => isMp4(b),
+    31 => isM4v(b),
+    32 => isMkv(b),
+    33 => isWebm(b),
+    34 => isMov(b),
+    35 => isAvi(b),
+    36 => isWmv(b),
+    37 => isMpeg(b),
+    38 => isFlv(b),
+    39 => isMidi(b),
+    40 => isMp3(b),
+    41 => isM4a(b),
+    42 => isOggOpus(b),
+    43 => isOgg(b),
+    44 => isFlac(b),
+    45 => isWav(b),
+    46 => isAmr(b),
+    47 => isAac(b),
+    48 => isAiff(b),
+    49 => isDsf(b),
+    50 => isApe(b),
+    51 => isWoff(b),
+    52 => isWoff2(b),
+    53 => isTtf(b),
+    54 => isOtf(b),
+    55 => isDoc(b),
+    56 => isDocx(b),
+    57 => isXls(b),
+    58 => isXlsx(b),
+    59 => isPpt(b),
+    60 => isPptx(b),
+    61 => isOdt(b),
+    62 => isOds(b),
+    63 => isOdp(b),
+    64 => isEpub(b),
+    65 => isZip(b),
+    66 => isTar(b),
+    67 => isPar2(b),
+    68 => isRar(b),
+    69 => isGz(b),
+    70 => isBz2(b),
+    71 => isBz3(b),
+    72 => is7z(b),
+    73 => isXz(b),
+    74 => isPdf(b),
+    75 => isSwf(b),
+    76 => isRtf(b),
+    77 => isEot(b),
+    78 => isPs(b),
+    79 => isSqlite(b),
+    80 => isNes(b),
+    81 => isCrx(b),
+    82 => isCab(b),
+    83 => isDeb(b),
+    84 => isAr(b),
+    85 => isZ(b),
+    86 => isLz(b),
+    87 => isRpm(b),
+    88 => isDcm(b),
+    89 => isZst(b),
+    90 => isLz4(b),
+    91 => isMsi(b),
+    92 => isCpio(b),
+    93 => isHtml(b),
+    94 => isXml(b),
+    95 => isShellScript(b),
+    _ => false,
+};

@@ -1,0 +1,202 @@
+// FileType.sniff against the crate `infer` 0.19.0 and MimeTypes against the npm package mime-types 3.0.2, on the
+// files tools/oracle writes to out/ (out/sniff.txt by `cargo run --bin sniff`, out/mime_types.txt by
+// mime_types.js; not committed: ADR 0409 Q4), and examples.
+
+/// A test whose generated data is absent is SKIPPED, not passed: `ceesafec test` has no skipped outcome for it, so
+/// the notice goes to both streams (`--show-output` shows it) and the test passes, unless
+/// CEESAFELIBS_REQUIRE_ORACLE is set, as tools/oracle_data.sh sets it, where it fails.
+fn skipped(test: StringView, file: StringView, how: StringView) -> Result<void, TestFailure> {
+    let notice = String.format($"SKIPPED {test}: out/{file} is missing; run {how} (see the README)")!;
+    Console.writeLine(notice.view());
+    Console.writeErrorLine(notice.view());
+    if (Environment.variable("CEESAFELIBS_REQUIRE_ORACLE").isSome()) {
+        return Check.fail(notice.view());
+    }
+    return Ok();
+}
+
+fn readFile(path: StringView) -> Vector<u8>? {
+    var file = match (File.open(path)) {
+        Ok(f) => f,
+        Err(_) => { return null; }
+    };
+    var bytes = Vector<u8>.create();
+    var buffer = [0u8; 65536];
+    loop {
+        let n = file.read(mut buffer[..])!;
+        if (n == 0) {
+            break;
+        }
+        bytes.extend(buffer[..n])!;
+    }
+    return Some(bytes);
+}
+
+fn outFile(name: StringView) -> String? {
+    var path = String.from("out/")!;
+    path.append(name)!;
+    let bytes = readFile(path.view()) ?? {
+        var up = String.from("../out/")!;
+        up.append(name)!;
+        readFile(up.view()) ?? { return null; }
+    };
+    return Some(String.from(StringView.fromUtf8(bytes[..])!)!);
+}
+
+fn digit(b: u8) -> u8 => if (b <= '9') b - '0' else b - 'a' + 10;
+
+fn fromHex(text: StringView) -> Vector<u8> {
+    var bytes = Vector<u8>.create();
+    if (text == "-") {
+        return bytes;
+    }
+    let b = text.bytes();
+    var i: usize = 0;
+    while (i + 1 < b.length) {
+        bytes.push(digit(b[i]) * 16 + digit(b[i + 1]))!;
+        i += 2;
+    }
+    return bytes;
+}
+
+fn columnsOf<region r>(line: StringView<r>) -> Vector<StringView<r>> {
+    var columns = Vector<StringView<r>>.create();
+    for (c in line.split("\t")) {
+        columns.push(c)!;
+    }
+    return columns;
+}
+
+@test
+fn sniffAgainstInfer() -> Result<void, TestFailure> {
+    let text = outFile("sniff.txt") ?? {
+        return skipped("sniffAgainstInfer", "sniff.txt", "tools/oracle's sniff or tools/oracle_data.sh");
+    };
+    var count: u64 = 0;
+    var failures: u64 = 0;
+    for (line in text.view().split("\n")) {
+        if (line.length == 0) {
+            continue;
+        }
+        let columns = columnsOf(line);
+        let input = fromHex(columns[0]);
+        let found = FileType.sniff(input[..]);
+        let got = match (found) {
+            Some(t) => {
+                var s = String.from(t.mime())!;
+                s.append("\t")!;
+                s.append(t.extension())!;
+                s
+            }
+            null => String.from("-")!,
+        };
+        let want = line[columns[0].length + 1..];
+        count += 1;
+        if (got.view() != want) {
+            failures += 1;
+            if (failures <= 20) {
+                let head = if (columns[0].length > 96) columns[0][..96] else columns[0];
+                let g = got.view();
+                Console.writeLine($"{head}… ({input.length} bytes): want {want}, got {g}");
+            }
+        }
+    }
+    Console.writeLine($"{count} inputs, {failures} differences");
+    Check.isTrue(count > 5000, "the corpus has its cases")?;
+    return Check.equalU64(0, failures);
+}
+
+@test
+fn mimeTypesAgainstNode() -> Result<void, TestFailure> {
+    let text = outFile("mime_types.txt") ?? {
+        return skipped("mimeTypesAgainstNode", "mime_types.txt", "tools/oracle/mime_types.js or tools/oracle_data.sh");
+    };
+    var count: u64 = 0;
+    var failures: u64 = 0;
+    for (line in text.view().split("\n")) {
+        if (line.length == 0) {
+            continue;
+        }
+        let columns = columnsOf(line);
+        let inputBytes = fromHex(columns[1]);
+        let input = StringView.fromUtf8(inputBytes[..])!;
+        var got = String.create();
+        if (columns[0] == "lookup") {
+            got.append(MimeTypes.forPath(input) ?? "-")!;
+        } else {
+            let all = MimeTypes.extensions(input);
+            for (i in 0..all.length) {
+                if (i > 0) {
+                    got.append(",")!;
+                }
+                got.append(all[i])!;
+            }
+            if (all.length == 0) {
+                got.append("-")!;
+            }
+            got.append("\t")!;
+            got.append(MimeTypes.extension(input) ?? "-")!;
+        }
+        let want = line[columns[0].length + columns[1].length + 2..];
+        count += 1;
+        if (got.view() != want) {
+            failures += 1;
+            if (failures <= 20) {
+                let g = got.view();
+                Console.writeLine($"{line}\n  got {g}");
+            }
+        }
+    }
+    Console.writeLine($"{count} inputs, {failures} differences");
+    Check.isTrue(count > 20000, "the table has its cases")?;
+    return Check.equalU64(0, failures);
+}
+
+@test
+fn filesExamples() -> Result<void, TestFailure> {
+    let png = [0x89u8, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 0x0D];
+    let t = FileType.sniff(png[..])!;
+    Check.equalText("image/png", t.mime())?;
+    Check.equalText("png", t.extension())?;
+    Check.isTrue(t.isImage() && t.kind() == FileKind.Image, "a PNG is an image")?;
+    let pdf = FileType.sniff("%PDF-1.7\n".bytes())!;
+    Check.equalText("application/pdf", pdf.mime())?;
+    Check.isTrue(!pdf.isImage(), "a PDF is not an image")?;
+    Check.equalText("text/html", FileType.sniff("  <!DOCTYPE html><p>".bytes())!.mime())?;
+    Check.isTrue(FileType.sniff("<HTML".bytes()).isNull(), "a tag needs a space or > after it")?;
+    Check.isTrue(FileType.sniff("plain text".bytes()).isNull(), "no signature")?;
+    Check.isTrue(FileType.sniff("".bytes()).isNull(), "nothing")?;
+    Check.equalText("application/pdf", MimeTypes.forExtension("PDF")!)?;
+    Check.equalText("image/jpeg", MimeTypes.forPath("photos/Me.JPG")!)?;
+    Check.equalText("application/gzip", MimeTypes.forPath("a/b.tar.gz")!)?;
+    Check.isTrue(MimeTypes.forPath(".htaccess").isNull() && MimeTypes.forPath("README").isNull(), "no extension")?;
+    Check.equalText("application/xml", MimeTypes.forExtension("xml")!)?;
+    Check.equalText("video/mp4", MimeTypes.forExtension("mp4")!)?;
+    Check.equalText("jpg", MimeTypes.extension("Image/JPEG; q=1")!)?;
+    Check.equalU64(3, MimeTypes.extensions("image/jpeg").length as u64)?;
+    return Check.isTrue(MimeTypes.extension("x/unknown").isNull(), "an unknown type");
+}
+
+/// The compound files of the corpus that `infer` takes for Office documents, few enough for `--sweep alloc`:
+/// reading one allocates as it follows the FAT and the directory.
+@test
+fn sniffCompoundFiles() -> Result<void, TestFailure> {
+    let text = outFile("sniff.txt") ?? {
+        return skipped("sniffCompoundFiles", "sniff.txt", "tools/oracle's sniff or tools/oracle_data.sh");
+    };
+    var count: u64 = 0;
+    for (line in text.view().split("\n")) {
+        if (!line.startsWith("d0cf11e0") || !(line.endsWith("\tdoc") || line.endsWith("\txls") || line.endsWith("\tppt"))) {
+            continue;
+        }
+        let tab = line.indexOf("\t")!;
+        let input = fromHex(line[..tab]);
+        let found = FileType.sniff(input[..]) ?? { return Check.fail("a compound file is not recognised"); };
+        Check.isTrue(line.endsWith(found.extension()), "the same type")?;
+        count += 1;
+        if (count == 3) {
+            break;
+        }
+    }
+    return Check.equalU64(3, count);
+}

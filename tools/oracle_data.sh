@@ -3,11 +3,12 @@
 # runs those packages' tests with CEESAFELIBS_REQUIRE_ORACLE=1, so that a file still missing fails instead of being
 # skipped. ADR 0409 Q4: the data is fetched where the tests run (as CI would), never committed.
 #
-#     tools/oracle_data.sh [package ...]      # default: sigv4 idna url
+#     tools/oracle_data.sh [package ...]      # default: sigv4 idna url validate
 #
-# Needs git, curl and python3 (with venv); the network reaches GitHub, crates.io and PyPI. Downloads go to
+# Needs git, curl, python3 (with venv), node with npm, and cargo; the network reaches GitHub, crates.io, PyPI
+# and npm. Downloads go to
 # out/oracle-data/ at the repository's root (ignored by git). CEESAFEC names the compiler (default ceesafec).
-# Generators that also write committed files (idna's src/tables.cee) must leave them unchanged: the script fails if
+# Generators that also write committed files (idna's src/tables.cee, validate's src/mime_db.cee) must leave them unchanged: the script fails if
 # git shows a change under a package's src/.
 set -eu
 
@@ -21,6 +22,8 @@ mkdir -p "$WORK"
 UNICODETOOLS_COMMIT=2e3bb5013860aca6f16e24e29a46bcdd46327d28   # Unicode 17.0.0's UCD and IDNA files
 URL_CRATE=2.5.9                                                 # its tests/ hold WPT's urltestdata.json, setters
 BOTOCORE=1.45.3
+MIME_TYPES=3.0.2                                                # over mime-db 1.54.0
+MIME_DB=1.54.0
 
 crate() { # name version -> $WORK/name-version
     if [ ! -d "$WORK/$1-$2" ]; then
@@ -61,7 +64,19 @@ gen_sigv4() {
     "$WORK/venv/bin/python" -I "$ROOT/sigv4/tools/oracle/sign.py" 600 > "$ROOT/sigv4/out/vectors.txt"
 }
 
-packages=${*:-sigv4 idna url}
+gen_validate() {
+    if [ ! -d "$WORK/node/node_modules/mime-types" ]; then
+        mkdir -p "$WORK/node"
+        (cd "$WORK/node" && npm install --silent --no-save --prefix . "mime-types@$MIME_TYPES" "mime-db@$MIME_DB")
+    fi
+    python3 -I "$ROOT/validate/tools/gen_mime_db.py" "$WORK/node/node_modules/mime-db/db.json"
+    mkdir -p "$ROOT/validate/out"
+    NODE_PATH="$WORK/node/node_modules" node "$ROOT/validate/tools/oracle/mime_types.js" > "$ROOT/validate/out/mime_types.txt"
+    (cd "$ROOT/validate/tools/oracle" && CARGO_TARGET_DIR="$WORK/validate-target" \
+        cargo run -q --release -j 2 --bin sniff -- "$ROOT/validate/out/sniff.txt")
+}
+
+packages=${*:-sigv4 idna url validate}
 for p in $packages; do
     echo "== $p: fetching and generating"
     "gen_$p"
