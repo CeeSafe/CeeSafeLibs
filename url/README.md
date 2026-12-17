@@ -47,7 +47,9 @@ tests read; they are not committed (ADR 0409). All 869 parser cases agree on eve
 them the 67 the crate `url` 2.5.9 lists as its expected failures; so do the 39 `href`, `search` and `hash` setter
 cases. A third test has examples (IDNA hosts, IPv4 and IPv6, ports, `join`, the reports, form encoding). All pass
 natively and with `--interp` (about a minute); `--sweep alloc` on the examples finds no failure. Without the files
-the first two say so and pass.
+the first two print `SKIPPED` (shown with `ceesafec test --show-output`) and pass, since `ceesafec test` has no
+skipped outcome for a native test; with `CEESAFELIBS_REQUIRE_ORACLE` set they fail. `tools/oracle_data.sh url` at the
+repository's root fetches the data, generates the files and runs the tests with it set.
 
 ## Licence
 

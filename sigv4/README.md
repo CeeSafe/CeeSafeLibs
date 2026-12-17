@@ -70,10 +70,14 @@ venv/bin/python -I tools/oracle/sign.py 600 > out/vectors.txt
 ```
 
 botocore is Apache-2.0, so its output is made where the tests run and is not committed (ADR 0404). `ceesafec test`
-reads `out/vectors.txt` when it is there (and says so when it is not), and also checks Amazon S3's documented
+reads `out/vectors.txt` when it is there, and also checks Amazon S3's documented
 examples of a signed `GET` and a presigned URL, the expiry limits, the timestamp and signing a request twice. All 5
 tests pass natively, with all 600 botocore cases equal; with `--interp` too, given `--timeout 600` (the 600 cases
 take about a minute there). `ceesafec test --sweep alloc` on the example and retry tests finds no failure.
+Without the files the botocore test prints `SKIPPED` (shown with `ceesafec test --show-output`) and pass, since
+`ceesafec test` has no skipped outcome for a native test; with `CEESAFELIBS_REQUIRE_ORACLE` set it fails.
+`tools/oracle_data.sh sigv4` at the repository's root fetches the data, generates the files and runs the tests with
+it set.
 
 ## Licence
 

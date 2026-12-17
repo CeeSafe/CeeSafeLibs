@@ -1,6 +1,19 @@
 // The vectors in out/vectors.txt, which tools/oracle/sign.py writes by signing random requests with botocore
 // 1.45.3 (they are made where the tests run, not committed: ADR 0404), and examples from AWS's documentation.
 
+/// A test whose generated data is absent is SKIPPED, not passed: `ceesafec test` has no skipped outcome for it, so
+/// the notice goes to both streams (`--show-output` shows it) and the test passes, unless
+/// CEESAFELIBS_REQUIRE_ORACLE is set, as tools/oracle_data.sh sets it, where it fails.
+fn skipped(test: StringView, file: StringView, how: StringView) -> Result<void, TestFailure> {
+    let notice = String.format($"SKIPPED {test}: out/{file} is missing; run {how} (see the README)")!;
+    Console.writeLine(notice.view());
+    Console.writeErrorLine(notice.view());
+    if (Environment.variable("CEESAFELIBS_REQUIRE_ORACLE").isSome()) {
+        return Check.fail(notice.view());
+    }
+    return Ok();
+}
+
 fn at(seconds: i64) -> UnixTime => UnixTime { seconds: seconds, nanoseconds: 0 };
 
 fn field<region r>(line: StringView<r>, name: StringView) -> StringView<r>? {
@@ -122,8 +135,7 @@ fn run(c: borrow Case) -> u64 {
 @test
 fn botocoreVectors() -> Result<void, TestFailure> {
     let text = readAll("out/vectors.txt") ?? readAll("../out/vectors.txt") ?? {
-        Console.writeLine("out/vectors.txt is missing: run tools/oracle/sign.py (see the README) to test against botocore");
-        return Ok();
+        return skipped("botocoreVectors", "vectors.txt", "tools/oracle/sign.py or tools/oracle_data.sh");
     };
     var c = blank();
     var cases: u64 = 0;

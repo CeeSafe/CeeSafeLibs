@@ -55,7 +55,10 @@ ceesafec test
 All 6,389 lines of IdnaTestV2.txt agree for ToUnicode and ToASCII with every check on (an error where the file has a
 status, the same text where it has none; ToUnicode's X4_2 ignored, as the `idna` crate does), and all 100,170
 normalizations of NormalizationTest.txt. A third test has examples (STD3, hyphens, lengths, the URL options,
-Punycode and its overflow). Without the files the first two say so and pass. All three pass natively (in
+Punycode and its overflow). Without the files the first two print `SKIPPED` (shown with `ceesafec test
+--show-output`) and pass, since `ceesafec test` has no skipped outcome for a native test; with
+`CEESAFELIBS_REQUIRE_ORACLE` set they fail. `tools/oracle_data.sh idna` at the repository's root fetches the data,
+generates the files and runs the tests with it set. All three pass natively (in
 seconds) and with `--interp` given `--timeout 900` (about eight minutes); `--sweep alloc` on the examples finds no
 failure.
 

@@ -1,6 +1,19 @@
 // Unicode's conformance files, which tools/gen_idna.py copies to out/ with the data it reads (they are not
 // committed: ADR 0409), and examples.
 
+/// A test whose generated data is absent is SKIPPED, not passed: `ceesafec test` has no skipped outcome for it, so
+/// the notice goes to both streams (`--show-output` shows it) and the test passes, unless
+/// CEESAFELIBS_REQUIRE_ORACLE is set, as tools/oracle_data.sh sets it, where it fails.
+fn skipped(test: StringView, file: StringView, how: StringView) -> Result<void, TestFailure> {
+    let notice = String.format($"SKIPPED {test}: out/{file} is missing; run {how} (see the README)")!;
+    Console.writeLine(notice.view());
+    Console.writeErrorLine(notice.view());
+    if (Environment.variable("CEESAFELIBS_REQUIRE_ORACLE").isSome()) {
+        return Check.fail(notice.view());
+    }
+    return Ok();
+}
+
 fn readAll(path: StringView) -> String? {
     var file = match (File.open(path)) {
         Ok(f) => f,
@@ -113,8 +126,7 @@ fn agrees(got: borrow Result<String, IdnaError>, want: StringView, status: Strin
 @test
 fn idnaTestV2() -> Result<void, TestFailure> {
     let text = conformanceFile("IdnaTestV2.txt") ?? {
-        Console.writeLine("out/IdnaTestV2.txt is missing: run tools/gen_idna.py (see the README)");
-        return Ok();
+        return skipped("idnaTestV2", "IdnaTestV2.txt", "tools/gen_idna.py or tools/oracle_data.sh");
     };
     var count: u64 = 0;
     var failures: u64 = 0;
@@ -167,8 +179,7 @@ fn codePoints(field: StringView) -> Vector<u32> {
 @test
 fn normalizationTest() -> Result<void, TestFailure> {
     let text = conformanceFile("NormalizationTest.txt") ?? {
-        Console.writeLine("out/NormalizationTest.txt is missing: run tools/gen_idna.py (see the README)");
-        return Ok();
+        return skipped("normalizationTest", "NormalizationTest.txt", "tools/gen_idna.py or tools/oracle_data.sh");
     };
     var count: u64 = 0;
     var failures: u64 = 0;

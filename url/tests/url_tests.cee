@@ -1,6 +1,19 @@
 // The Web Platform Tests' URL cases, which tools/wpt.py turns into out/urltests.txt and out/setters.txt (not
 // committed: ADR 0409), and examples.
 
+/// A test whose generated data is absent is SKIPPED, not passed: `ceesafec test` has no skipped outcome for it, so
+/// the notice goes to both streams (`--show-output` shows it) and the test passes, unless
+/// CEESAFELIBS_REQUIRE_ORACLE is set, as tools/oracle_data.sh sets it, where it fails.
+fn skipped(test: StringView, file: StringView, how: StringView) -> Result<void, TestFailure> {
+    let notice = String.format($"SKIPPED {test}: out/{file} is missing; run {how} (see the README)")!;
+    Console.writeLine(notice.view());
+    Console.writeErrorLine(notice.view());
+    if (Environment.variable("CEESAFELIBS_REQUIRE_ORACLE").isSome()) {
+        return Check.fail(notice.view());
+    }
+    return Ok();
+}
+
 fn readAll(path: StringView) -> String? {
     var file = match (File.open(path)) {
         Ok(f) => f,
@@ -112,8 +125,7 @@ fn result(input: StringView, base: StringView, hasBase: bool) -> Result<Url, Url
 @test
 fn wptParsing() -> Result<void, TestFailure> {
     let text = testFile("urltests.txt") ?? {
-        Console.writeLine("out/urltests.txt is missing: run tools/wpt.py (see the README)");
-        return Ok();
+        return skipped("wptParsing", "urltests.txt", "tools/wpt.py or tools/oracle_data.sh");
     };
     var count: u64 = 0;
     var failures: u64 = 0;
@@ -171,8 +183,7 @@ fn wptParsing() -> Result<void, TestFailure> {
 @test
 fn wptSetters() -> Result<void, TestFailure> {
     let text = testFile("setters.txt") ?? {
-        Console.writeLine("out/setters.txt is missing: run tools/wpt.py (see the README)");
-        return Ok();
+        return skipped("wptSetters", "setters.txt", "tools/wpt.py or tools/oracle_data.sh");
     };
     var count: u64 = 0;
     var failures: u64 = 0;

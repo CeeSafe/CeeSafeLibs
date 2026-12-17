@@ -33,6 +33,12 @@ Everything is CeeSafe: there is no C in the repository. `tls` and `pkey` call Op
 `src/ffi.cee`, without OpenSSL's headers) and link `libssl` and `libcrypto`. On macOS the manifests point at
 Homebrew's `openssl@3`; on Linux, install `libssl3` (or `libssl-dev`).
 
+Some tests compare with data that is fetched or generated where they run rather than committed (Unicode's and the
+Web Platform Tests' conformance files, botocore's signatures; ADR 0409 Q4). `tools/oracle_data.sh [package ...]`
+fetches it all into each package's `out/` and runs those packages' tests with `CEESAFELIBS_REQUIRE_ORACLE=1`, under
+which a missing file fails its test; without it such a test prints `SKIPPED` and passes. The repository has no CI
+configuration of its own: a CI job runs this script.
+
 `repros/` holds reduced reproductions of CeeSafe compiler and runtime issues found while writing these, and
 `NOTES-ceesafe-0.14.md` records the issues met with that release.
 
