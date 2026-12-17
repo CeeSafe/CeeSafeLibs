@@ -1,0 +1,276 @@
+/// Where a value came from, in clap's order: a later source wins when globals meet.
+const FROM_DEFAULT: u8 = 0;
+const FROM_ENV: u8 = 1;
+const FROM_COMMAND_LINE: u8 = 2;
+
+struct Matched {
+    id: String;
+    values: Vector<String>;
+    source: u8;
+
+    fn clone(borrow this) -> Result<Matched, AllocError> =>
+        Ok(Matched { id: String.from(this.id.view())?, values: cloneList(borrow this.values)?, source: this.source });
+}
+
+/// What `Command.parse` found: each argument's values, and the subcommand chosen, with its own matches.
+public struct Matches {
+    entries: Vector<Matched>;
+    ids: Vector<String>;
+    kinds: Vector<u8>;
+    displays: Vector<String>;
+    subName: String;
+    hasSub: bool;
+    sub: Vector<Matches>;
+
+    fn create() -> Matches => Matches {
+        entries: Vector<Matched>.create(),
+        ids: Vector<String>.create(),
+        kinds: Vector<u8>.create(),
+        displays: Vector<String>.create(),
+        subName: String.create(),
+        hasSub: false,
+        sub: Vector<Matches>.create(),
+    };
+
+    fn find(borrow this, id: StringView) -> usize? {
+        for (k in 0..this.entries.length) {
+            if (this.entries[k].id.view() == id) {
+                return Some(k);
+            }
+        }
+        return null;
+    }
+
+    /// The values of `id`, from the command line, the environment or the default; empty when it has none.
+    public fn values(borrow this, id: StringView) -> Result<Vector<StringView>, AllocError> {
+        var out = Vector<StringView>.create();
+        match (this.find(id)) {
+            Some(k) => {
+                let e = borrow this.entries[k];
+                for (j in 0..e.values.length) {
+                    out.push(e.values[j].view())?;
+                }
+            }
+            null => {}
+        }
+        return Ok(out);
+    }
+
+    /// The (last) value of `id`, or null.
+    public fn value(borrow this, id: StringView) -> StringView? {
+        let k = this.find(id) ?? { return null; };
+        let e = borrow this.entries[k];
+        if (e.values.length == 0) {
+            return null;
+        }
+        return Some(e.values[e.values.length - 1].view());
+    }
+
+    /// Whether the flag `id` was given.
+    public fn flag(borrow this, id: StringView) -> bool => this.value(id) == Some("true");
+
+    /// How often the counter `id` was given.
+    public fn count(borrow this, id: StringView) -> u32 {
+        let v = this.value(id) ?? { return 0; };
+        var n: u32 = 0;
+        for (b in v.bytes()) {
+            n = n * 10 + ((b - '0') as u32);
+        }
+        return n;
+    }
+
+    /// Whether `id` was given on the command line or by its environment variable (not only by its default).
+    public fn isPresent(borrow this, id: StringView) -> bool {
+        let k = this.find(id) ?? { return false; };
+        return this.entries[k].source != FROM_DEFAULT;
+    }
+
+    /// The value of `id` read as a `T`, or null when it has none; a value `T` cannot read is an `Invalid` error
+    /// with clap's message.
+    public fn parse<T: FromArg + Send>(borrow this, id: StringView) -> Result<T?, ArgError> {
+        let text = this.value(id) ?? { return Ok(null); };
+        match (T.fromArg(text)) {
+            Ok(v) => { return Ok(Some(v)); }
+            Err(reason) => {
+                var m = alloc(String.from("error: invalid value '"))?;
+                alloc(m.append(text))?;
+                alloc(m.append("' for '"))?;
+                for (k in 0..this.ids.length) {
+                    if (this.ids[k].view() == id) {
+                        alloc(m.append(this.displays[k].view()))?;
+                    }
+                }
+                alloc(m.append("': "))?;
+                alloc(m.append(reason))?;
+                alloc(m.append("\n\nFor more information, try '--help'.\n"))?;
+                return Err(ArgError.of(ArgErrorKind.Invalid, m));
+            }
+        }
+    }
+
+    /// The name of the subcommand given, or null.
+    public fn subcommandName(borrow this) -> StringView? => if (this.hasSub) Some(this.subName.view()) else null;
+
+    /// The subcommand's matches; call it only when `subcommandName` is not null.
+    public fn subcommand(borrow this) -> borrow Matches => borrow this.sub[0];
+
+    /// Every argument of the command, one line each (`name=value|value`, `flag=true`, `count=2`, `-` when none),
+    /// and the subcommand's below it, indented: what the table tests compare with clap's.
+    public fn describe(borrow this, out: borrow mut String, indent: StringView) -> Result<void, AllocError> {
+        for (k in 0..this.ids.length) {
+            out.append(indent)?;
+            let id = this.ids[k].view();
+            out.append(id)?;
+            out.append("=")?;
+            match (this.kinds[k]) {
+                1 => { out.append(if (this.flag(id)) "true" else "false")?; }
+                2 => { out.appendNumber(this.count(id))?; }
+                _ => {
+                    match (this.find(id)) {
+                        Some(e) => {
+                            let vals = borrow this.entries[e].values;
+                            for (j in 0..vals.length) {
+                                if (j > 0) {
+                                    out.append("|")?;
+                                }
+                                out.append(vals[j].view())?;
+                            }
+                        }
+                        null => { out.append("-")?; }
+                    }
+                }
+            }
+            out.append("\n")?;
+        }
+        if (this.hasSub) {
+            out.append(indent)?;
+            out.append("subcommand ")?;
+            out.append(this.subName.view())?;
+            out.append("\n")?;
+            var deeper = String.from(indent)?;
+            deeper.append("  ")?;
+            this.sub[0].describe(out, deeper.view())?;
+        }
+        return Ok();
+    }
+}
+
+/// A type a value can be read as: `Matches.parse<T>`. The error is the reason clap gives after the value.
+public interface FromArg {
+    fn fromArg(text: StringView) -> Result<Self, StringView>;
+}
+
+/// Rust's integer parsing: an optional sign (`-` only for signed types), then decimal digits, at most `limit` in
+/// magnitude (`limit + 1` when negative, for a signed type's minimum). Gives the sign and the magnitude.
+fn parseInteger(text: StringView, signed: bool, limit: u64) -> Result<(bool, u64), StringView> {
+    if (text.length == 0) {
+        return Err("cannot parse integer from empty string");
+    }
+    let b = text.bytes();
+    var i: usize = 0;
+    var negative = false;
+    if (b[0] == '+' || (b[0] == '-' && signed)) {
+        negative = b[0] == '-';
+        i = 1;
+        if (b.length == 1) {
+            return Err("invalid digit found in string");
+        }
+    }
+    let bound = if (negative) limit + 1 else limit;
+    let tooBig = if (negative) "number too small to fit in target type" else "number too large to fit in target type";
+    var n: u64 = 0;
+    var over = false;
+    while (i < b.length) {
+        let c = b[i];
+        if (c < '0' || c > '9') {
+            return Err("invalid digit found in string");
+        }
+        let d = (c - '0') as u64;
+        if (n > (bound - d) / 10) {
+            over = true;
+        } else {
+            n = n * 10 + d;
+        }
+        i += 1;
+    }
+    if (over) {
+        return Err(tooBig);
+    }
+    return Ok((negative, n));
+}
+
+fn signedValue(text: StringView, limit: u64) -> Result<i64, StringView> {
+    let (negative, n) = parseInteger(text, true, limit)?;
+    if (negative) {
+        return Ok(if (n == 9223372036854775808u64) -9223372036854775807 - 1 else -truncate<i64>(n));
+    }
+    return Ok(truncate<i64>(n));
+}
+
+impl FromArg for i64 {
+    fn fromArg(text: StringView) -> Result<i64, StringView> => signedValue(text, 9223372036854775807u64);
+}
+
+impl FromArg for i32 {
+    fn fromArg(text: StringView) -> Result<i32, StringView> => Ok(truncate<i32>(signedValue(text, 2147483647u64)?));
+}
+
+impl FromArg for u64 {
+    fn fromArg(text: StringView) -> Result<u64, StringView> {
+        let (_, n) = parseInteger(text, false, 18446744073709551615u64)?;
+        return Ok(n);
+    }
+}
+
+impl FromArg for u32 {
+    fn fromArg(text: StringView) -> Result<u32, StringView> {
+        let (_, n) = parseInteger(text, false, 4294967295u64)?;
+        return Ok(truncate<u32>(n));
+    }
+}
+
+impl FromArg for u16 {
+    fn fromArg(text: StringView) -> Result<u16, StringView> {
+        let (_, n) = parseInteger(text, false, 65535u64)?;
+        return Ok(truncate<u16>(n));
+    }
+}
+
+impl FromArg for u8 {
+    fn fromArg(text: StringView) -> Result<u8, StringView> {
+        let (_, n) = parseInteger(text, false, 255u64)?;
+        return Ok(truncate<u8>(n));
+    }
+}
+
+impl FromArg for usize {
+    fn fromArg(text: StringView) -> Result<usize, StringView> {
+        let (_, n) = parseInteger(text, false, 18446744073709551615u64)?;
+        return Ok(truncate<usize>(n));
+    }
+}
+
+impl FromArg for f64 {
+    fn fromArg(text: StringView) -> Result<f64, StringView> {
+        return Ok(text.parseFloat<f64>() ?? { return Err("invalid float literal"); });
+    }
+}
+
+impl FromArg for bool {
+    fn fromArg(text: StringView) -> Result<bool, StringView> {
+        if (text == "true") {
+            return Ok(true);
+        }
+        if (text == "false") {
+            return Ok(false);
+        }
+        return Err("expected `true` or `false`");
+    }
+}
+
+impl FromArg for String {
+    fn fromArg(text: StringView) -> Result<String, StringView> => match (String.from(text)) {
+        Ok(s) => Ok(s),
+        Err(_) => Err("out of memory"),
+    };
+}

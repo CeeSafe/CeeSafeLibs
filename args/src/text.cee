@@ -1,0 +1,227 @@
+// Text layout as clap's help writer does it: widths, wrapping at spaces, and the similarity behind its suggestions.
+
+/// clap's display width without its `unicode` feature: the characters, less ANSI escape sequences.
+fn displayWidth(text: StringView) -> usize {
+    var width: usize = 0;
+    var control = false;
+    for (c in text.chars()) {
+        let ch = c.value;
+        if (ch < 0x20 || ch == 0x7F) {
+            control = true;
+        } else if (control && ch == 'm' as u32) {
+            control = false;
+            continue;
+        }
+        if (!control) {
+            width += 1;
+        }
+    }
+    return width;
+}
+
+fn isBlank(text: StringView) -> bool {
+    for (b in text.bytes()) {
+        if (b != ' ' && b != '\t' && b != '\n' && b != '\r') {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn trimEndView(text: StringView) -> StringView {
+    var end = text.length;
+    let b = text.bytes();
+    while (end > 0 && (b[end - 1] == ' ' || b[end - 1] == '\t' || b[end - 1] == '\n' || b[end - 1] == '\r')) {
+        end -= 1;
+    }
+    return text[..end];
+}
+
+/// clap's `LineWrapper` over the words of one line: each word keeps its trailing spaces; a line break goes before
+/// a word that would pass `width`, and the word before it loses its trailing spaces.
+struct LineWrapper {
+    width: usize;
+    lineWidth: usize;
+    hasIndentation: bool;
+    indentation: String;
+
+    fn create(width: usize) -> LineWrapper =>
+        LineWrapper { width: width, lineWidth: 0, hasIndentation: false, indentation: String.create() };
+
+    fn reset(borrow mut this) {
+        this.lineWidth = 0;
+        this.hasIndentation = false;
+        this.indentation.clear();
+    }
+
+    fn wrap(borrow mut this, line: StringView, out: borrow mut String) -> Result<void, AllocError> {
+        var words = Vector<StringView>.create();
+        splitWords(line, mut words)?;
+        var firstWord = false;
+        if (!this.hasIndentation) {
+            firstWord = true;
+            if (words.length > 0) {
+                this.hasIndentation = true;
+                if (words[0].trim().length == 0) {
+                    this.indentation.append(words[0])?;
+                }
+            }
+        }
+        // Pieces to write; a word before a break is written trimmed.
+        var pieces = Vector<StringView>.create();
+        for (k in 0..words.length) {
+            let word = words[k];
+            let trimmed = trimEndView(word);
+            let wordWidth = displayWidth(trimmed);
+            let delta = word.length - trimmed.length;
+            if (firstWord && wordWidth > 0) {
+                firstWord = false;
+            } else if (this.width < this.lineWidth + wordWidth) {
+                if (pieces.length > 0) {
+                    let last = pieces.length - 1;
+                    pieces[last] = trimEndView(pieces[last]);
+                }
+                this.lineWidth = 0;
+                pieces.push("\n")?;
+                if (this.hasIndentation) {
+                    pieces.push(this.indentation.view())?;
+                    this.lineWidth += this.indentation.length;
+                }
+            }
+            this.lineWidth += wordWidth + delta;
+            pieces.push(word)?;
+        }
+        for (k in 0..pieces.length) {
+            out.append(pieces[k])?;
+        }
+        return Ok();
+    }
+}
+
+/// clap's `find_words_ascii_space`: runs of non-spaces, each with the spaces after it.
+fn splitWords<region r>(line: StringView<r>, out: borrow mut Vector<StringView<r>>) -> Result<void, AllocError> {
+    let b = line.bytes();
+    var start: usize = 0;
+    var inSpace = false;
+    for (i in 0..b.length) {
+        let space = b[i] == ' ';
+        if (inSpace && !space) {
+            out.push(line[start..i])?;
+            start = i;
+        }
+        inSpace = space;
+    }
+    if (start < b.length) {
+        out.push(line[start..])?;
+    }
+    return Ok();
+}
+
+/// clap's `StyledStr::wrap`: each line wrapped at `width`, then trailing whitespace removed.
+fn wrapText(text: StringView, width: usize) -> Result<String, AllocError> {
+    var out = String.create();
+    var wrapper = LineWrapper.create(width);
+    var first = true;
+    var rest = text;
+    while (rest.length > 0) {
+        let end = match (rest.indexOf("\n")) {
+            Some(n) => n + 1,
+            null => rest.length,
+        };
+        if (!first) {
+            wrapper.reset();
+        }
+        first = false;
+        wrapper.wrap(rest[..end], mut out)?;
+        rest = rest[end..];
+    }
+    return String.from(trimEndView(out.view()));
+}
+
+/// Jaro similarity, as `strsim::jaro`.
+fn jaro(a: StringView, b: StringView) -> f64 {
+    var x = Vector<u32>.create();
+    var y = Vector<u32>.create();
+    for (c in a.chars()) {
+        if (x.push(c.value).isErr()) {
+            return 0.0;
+        }
+    }
+    for (c in b.chars()) {
+        if (y.push(c.value).isErr()) {
+            return 0.0;
+        }
+    }
+    if (x.length == 0 && y.length == 0) {
+        return 1.0;
+    }
+    if (x.length == 0 || y.length == 0) {
+        return 0.0;
+    }
+    let longer = if (x.length > y.length) x.length else y.length;
+    var window = longer / 2;
+    window = if (window > 0) window - 1 else 0;
+    var flags = Vector<bool>.create();
+    if (flags.resize(y.length, false).isErr()) {
+        return 0.0;
+    }
+    var aFlags = Vector<bool>.create();
+    if (aFlags.resize(x.length, false).isErr()) {
+        return 0.0;
+    }
+    var matches: usize = 0;
+    for (i in 0..x.length) {
+        let lo = if (i > window) i - window else 0;
+        let hi = if (i + window + 1 < y.length) i + window + 1 else y.length;
+        var j = lo;
+        while (j < hi) {
+            if (!flags[j] && x[i] == y[j]) {
+                flags[j] = true;
+                aFlags[i] = true;
+                matches += 1;
+                break;
+            }
+            j += 1;
+        }
+    }
+    if (matches == 0) {
+        return 0.0;
+    }
+    var transpositions: usize = 0;
+    var k: usize = 0;
+    for (i in 0..x.length) {
+        if (aFlags[i]) {
+            while (!flags[k]) {
+                k += 1;
+            }
+            if (x[i] != y[k]) {
+                transpositions += 1;
+            }
+            k += 1;
+        }
+    }
+    let m = round<f64>(matches);
+    let t = round<f64>(transpositions / 2);
+    return (m / round<f64>(x.length) + m / round<f64>(y.length) + (m - t) / m) / 3.0;
+}
+
+/// clap's `did_you_mean`: the candidates more than 0.7 similar, least similar first; among equals, later ones last.
+fn similar(
+    word: StringView,
+    candidates: borrow Vector<String>,
+    out: borrow mut Vector<usize>,
+) -> Result<void, AllocError> {
+    var scores = Vector<f64>.create();
+    for (k in 0..candidates.length) {
+        let confidence = jaro(word, candidates[k].view());
+        if (confidence > 0.7) {
+            var pos: usize = 0;
+            while (pos < scores.length && !(scores[pos] > confidence)) {
+                pos += 1;
+            }
+            scores.insert(pos, confidence)?;
+            out.insert(pos, k)?;
+        }
+    }
+    return Ok();
+}

@@ -1,0 +1,3542 @@
+### publish 80 | --help
+error DisplayHelp
+Publish draft posts.
+
+Usage: publish [OPTIONS] <ids>...
+
+Arguments:
+  <ids>...  The posts to publish
+
+Options:
+  -f, --force              Publish even if not reviewed
+      --min-votes <VOTES>  [default: 0]
+      --status <status>    The status to set [possible values: draft, published]
+  -h, --help               Print help
+### publish 100 | --help
+error DisplayHelp
+Publish draft posts.
+
+Usage: publish [OPTIONS] <ids>...
+
+Arguments:
+  <ids>...  The posts to publish
+
+Options:
+  -f, --force              Publish even if not reviewed
+      --min-votes <VOTES>  [default: 0]
+      --status <status>    The status to set [possible values: draft, published]
+  -h, --help               Print help
+### serve 80 | --help
+error DisplayHelp
+Serve the application on the PHP development server
+
+Usage: serve [OPTIONS]
+
+Options:
+      --host <host>     The host address to serve the application on [default:
+                        127.0.0.1]
+  -p, --port <port>     The port to serve the application on [default: 8000]
+      --tries <N>       The max number of ports to attempt to serve from
+      --no-reload       Do not reload the development server on .env file
+                        changes
+  -q, --quiet           Do not output any message
+  -v, --verbose...      Increase the verbosity of messages: 1 for normal output,
+                        2 for more verbose output and 3 for debug
+  -n, --no-interaction  Do not ask any interactive question
+      --env <ENV>       The environment the command should run under
+  -h, --help            Print help
+### serve 100 | --help
+error DisplayHelp
+Serve the application on the PHP development server
+
+Usage: serve [OPTIONS]
+
+Options:
+      --host <host>     The host address to serve the application on [default: 127.0.0.1]
+  -p, --port <port>     The port to serve the application on [default: 8000]
+      --tries <N>       The max number of ports to attempt to serve from
+      --no-reload       Do not reload the development server on .env file changes
+  -q, --quiet           Do not output any message
+  -v, --verbose...      Increase the verbosity of messages: 1 for normal output, 2 for more verbose
+                        output and 3 for debug
+  -n, --no-interaction  Do not ask any interactive question
+      --env <ENV>       The environment the command should run under
+  -h, --help            Print help
+### migrate 80 | --help
+error DisplayHelp
+Run the database migrations
+
+Usage: migrate [OPTIONS]
+
+Options:
+      --database <database>  The database connection to use [env:
+                             ARGS_DATABASE=pgsql]
+      --force                Force the operation to run when in production
+      --path <path>          The path(s) to the migrations files to be executed
+      --realpath             Indicate any provided migration file paths are
+                             pre-resolved absolute paths
+      --pretend              Dump the SQL queries that would be run
+      --seed                 Indicates if the seed task should be re-run
+      --seeder <seeder>      The class name of the root seeder
+      --step <N>             Force the migrations to be run so they can be
+                             rolled back individually
+  -h, --help                 Print help
+### migrate 100 | --help
+error DisplayHelp
+Run the database migrations
+
+Usage: migrate [OPTIONS]
+
+Options:
+      --database <database>  The database connection to use [env: ARGS_DATABASE=pgsql]
+      --force                Force the operation to run when in production
+      --path <path>          The path(s) to the migrations files to be executed
+      --realpath             Indicate any provided migration file paths are pre-resolved absolute
+                             paths
+      --pretend              Dump the SQL queries that would be run
+      --seed                 Indicates if the seed task should be re-run
+      --seeder <seeder>      The class name of the root seeder
+      --step <N>             Force the migrations to be run so they can be rolled back individually
+  -h, --help                 Print help
+### make:model 80 | --help
+error DisplayHelp
+Create a new Eloquent model class
+
+Usage: make:model [OPTIONS] <name>
+
+Arguments:
+  <name>  The name of the model
+
+Options:
+  -a, --all          Generate a migration, seeder, factory, policy, resource
+                     controller, and form request classes for the model
+  -c, --controller   Create a new controller for the model
+  -f, --factory      Create a new factory for the model
+      --force        Create the class even if the model already exists
+  -m, --migration    Create a new migration file for the model [alias:
+                     --migrate]
+  -p, --pivot        Indicates if the generated model should be a custom
+                     intermediate table model
+      --morph-pivot  Indicates if the generated model should be a custom
+                     polymorphic intermediate table model
+  -r, --resource     Indicates if the generated controller should be a resource
+                     controller
+      --test <test>  Generate an accompanying test for the model [possible
+                     values: pest, phpunit]
+  -h, --help         Print help
+### make:model 100 | --help
+error DisplayHelp
+Create a new Eloquent model class
+
+Usage: make:model [OPTIONS] <name>
+
+Arguments:
+  <name>  The name of the model
+
+Options:
+  -a, --all          Generate a migration, seeder, factory, policy, resource controller, and form
+                     request classes for the model
+  -c, --controller   Create a new controller for the model
+  -f, --factory      Create a new factory for the model
+      --force        Create the class even if the model already exists
+  -m, --migration    Create a new migration file for the model [alias: --migrate]
+  -p, --pivot        Indicates if the generated model should be a custom intermediate table model
+      --morph-pivot  Indicates if the generated model should be a custom polymorphic intermediate
+                     table model
+  -r, --resource     Indicates if the generated controller should be a resource controller
+      --test <test>  Generate an accompanying test for the model [possible values: pest, phpunit]
+  -h, --help         Print help
+### cp 80 | --help
+error DisplayHelp
+Copy a file
+
+Usage: cp [OPTIONS] <source> [target] [mode]
+
+Arguments:
+  <source>  The file to copy
+  [target]  Where to copy it
+  [mode]    The new file's mode [default: 644]
+
+Options:
+  -R, --recursive   
+  -v, --verbose...  
+  -h, --help        Print help
+### cp 100 | --help
+error DisplayHelp
+Copy a file
+
+Usage: cp [OPTIONS] <source> [target] [mode]
+
+Arguments:
+  <source>  The file to copy
+  [target]  Where to copy it
+  [mode]    The new file's mode [default: 644]
+
+Options:
+  -R, --recursive   
+  -v, --verbose...  
+  -h, --help        Print help
+### tag 80 | --help
+error DisplayHelp
+Tag things
+
+Usage: tag [OPTIONS] [things]...
+
+Arguments:
+  [things]...  
+
+Options:
+  -t, --tag <TAG>      A tag; repeat for more
+  -a, --a              
+  -b, --b              
+  -c, --c              
+  -l, --level <LEVEL>  [default: 1]
+  -d, --dry-run        [aliases: --simulate, --noop]
+  -h, --help           Print help
+### tag 100 | --help
+error DisplayHelp
+Tag things
+
+Usage: tag [OPTIONS] [things]...
+
+Arguments:
+  [things]...  
+
+Options:
+  -t, --tag <TAG>      A tag; repeat for more
+  -a, --a              
+  -b, --b              
+  -c, --c              
+  -l, --level <LEVEL>  [default: 1]
+  -d, --dry-run        [aliases: --simulate, --noop]
+  -h, --help           Print help
+### exec 80 | --help
+error DisplayHelp
+Run a program
+
+Usage: exec <program> [arguments]...
+
+Arguments:
+  <program>       
+  [arguments]...  
+
+Options:
+  -h, --help  Print help
+### exec 100 | --help
+error DisplayHelp
+Run a program
+
+Usage: exec <program> [arguments]...
+
+Arguments:
+  <program>       
+  [arguments]...  
+
+Options:
+  -h, --help  Print help
+### git 80 | --help
+error DisplayHelp
+A version control system
+
+Usage: git [OPTIONS] [COMMAND]
+
+Commands:
+  remote  Manage the set of tracked repositories
+  status  Show the working tree status
+
+Options:
+  -v, --verbose...        Be more verbose
+  -C, --directory <PATH>  
+  -h, --help              Print help
+  -V, --version           Print version
+### git 100 | --help
+error DisplayHelp
+A version control system
+
+Usage: git [OPTIONS] [COMMAND]
+
+Commands:
+  remote  Manage the set of tracked repositories
+  status  Show the working tree status
+
+Options:
+  -v, --verbose...        Be more verbose
+  -C, --directory <PATH>  
+  -h, --help              Print help
+  -V, --version           Print version
+### about 80 | --help
+error DisplayHelp
+Display basic information about your application
+
+Usage: about [OPTIONS]
+
+Options:
+      --only <only>  The section to display
+      --json         Output the information as JSON
+  -h, --help         Print help
+  -V, --version      Print version
+### about 100 | --help
+error DisplayHelp
+Display basic information about your application
+
+Usage: about [OPTIONS]
+
+Options:
+      --only <only>  The section to display
+      --json         Output the information as JSON
+  -h, --help         Print help
+  -V, --version      Print version
+### nothing 80 | --help
+error DisplayHelp
+A command without arguments
+
+Usage: nothing
+
+Options:
+  -h, --help  Print help
+### nothing 100 | --help
+error DisplayHelp
+A command without arguments
+
+Usage: nothing
+
+Options:
+  -h, --help  Print help
+### wrap 80 | --help
+error DisplayHelp
+A command whose help is long enough to need wrapping at narrow widths: it goes
+on and on, describing what it does in great and unnecessary detail
+
+Usage: wrap [OPTIONS] <input>
+
+Arguments:
+  <input>  The input file, which is read from start to end and whose every line
+           is considered with care before anything is written
+
+Options:
+  -o, --output-directory-for-generated-files <DIRECTORY>
+          Where generated files go; the directory is created when it does not
+          exist yet, along with its parents
+      --x
+          Short
+      --mode <mode>
+          How hard to try [default: thorough] [possible values: fast, thorough,
+          paranoid]
+  -h, --help
+          Print help
+### wrap 100 | --help
+error DisplayHelp
+A command whose help is long enough to need wrapping at narrow widths: it goes on and on, describing
+what it does in great and unnecessary detail
+
+Usage: wrap [OPTIONS] <input>
+
+Arguments:
+  <input>  The input file, which is read from start to end and whose every line is considered with
+           care before anything is written
+
+Options:
+  -o, --output-directory-for-generated-files <DIRECTORY>
+          Where generated files go; the directory is created when it does not exist yet, along with
+          its parents
+      --x
+          Short
+      --mode <mode>
+          How hard to try [default: thorough] [possible values: fast, thorough, paranoid]
+  -h, --help
+          Print help
+### wrap 40 | --help
+error DisplayHelp
+A command whose help is long enough to
+need wrapping at narrow widths: it goes
+on and on, describing what it does in
+great and unnecessary detail
+
+Usage: wrap [OPTIONS] <input>
+
+Arguments:
+  <input>  The input file, which is read
+           from start to end and whose
+           every line is considered with
+           care before anything is
+           written
+
+Options:
+  -o, --output-directory-for-generated-files <DIRECTORY>  Where
+                                                          generated
+                                                          files
+                                                          go;
+                                                          the
+                                                          directory
+                                                          is
+                                                          created
+                                                          when
+                                                          it
+                                                          does
+                                                          not
+                                                          exist
+                                                          yet,
+                                                          along
+                                                          with
+                                                          its
+                                                          parents
+      --x                                                 Short
+      --mode <mode>                                       How
+                                                          hard
+                                                          to
+                                                          try
+                                                          [default:
+                                                          thorough]
+                                                          [possible
+                                                          values:
+                                                          fast,
+                                                          thorough,
+                                                          paranoid]
+  -h, --help                                              Print
+                                                          help
+### serve 40 | --help
+error DisplayHelp
+Serve the application on the PHP
+development server
+
+Usage: serve [OPTIONS]
+
+Options:
+      --host <host>
+          The host address to serve the
+          application on [default:
+          127.0.0.1]
+  -p, --port <port>
+          The port to serve the
+          application on [default: 8000]
+      --tries <N>
+          The max number of ports to
+          attempt to serve from
+      --no-reload
+          Do not reload the development
+          server on .env file changes
+  -q, --quiet
+          Do not output any message
+  -v, --verbose...
+          Increase the verbosity of
+          messages: 1 for normal output,
+          2 for more verbose output and
+          3 for debug
+  -n, --no-interaction
+          Do not ask any interactive
+          question
+      --env <ENV>
+          The environment the command
+          should run under
+  -h, --help
+          Print help
+### make:model 40 | --help
+error DisplayHelp
+Create a new Eloquent model class
+
+Usage: make:model [OPTIONS] <name>
+
+Arguments:
+  <name>  The name of the model
+
+Options:
+  -a, --all
+          Generate a migration, seeder,
+          factory, policy, resource
+          controller, and form request
+          classes for the model
+  -c, --controller
+          Create a new controller for
+          the model
+  -f, --factory
+          Create a new factory for the
+          model
+      --force
+          Create the class even if the
+          model already exists
+  -m, --migration
+          Create a new migration file
+          for the model [alias:
+          --migrate]
+  -p, --pivot
+          Indicates if the generated
+          model should be a custom
+          intermediate table model
+      --morph-pivot
+          Indicates if the generated
+          model should be a custom
+          polymorphic intermediate table
+          model
+  -r, --resource
+          Indicates if the generated
+          controller should be a
+          resource controller
+      --test <test>
+          Generate an accompanying test
+          for the model [possible
+          values: pest, phpunit]
+  -h, --help
+          Print help
+### migrate 40 | --help
+error DisplayHelp
+Run the database migrations
+
+Usage: migrate [OPTIONS]
+
+Options:
+      --database <database>
+          The database connection to use
+          [env: ARGS_DATABASE=pgsql]
+      --force
+          Force the operation to run
+          when in production
+      --path <path>
+          The path(s) to the migrations
+          files to be executed
+      --realpath
+          Indicate any provided
+          migration file paths are
+          pre-resolved absolute paths
+      --pretend
+          Dump the SQL queries that
+          would be run
+      --seed
+          Indicates if the seed task
+          should be re-run
+      --seeder <seeder>
+          The class name of the root
+          seeder
+      --step <N>
+          Force the migrations to be run
+          so they can be rolled back
+          individually
+  -h, --help
+          Print help
+### wrap 60 | --help
+error DisplayHelp
+A command whose help is long enough to need wrapping at
+narrow widths: it goes on and on, describing what it does in
+great and unnecessary detail
+
+Usage: wrap [OPTIONS] <input>
+
+Arguments:
+  <input>  The input file, which is read from start to end
+           and whose every line is considered with care
+           before anything is written
+
+Options:
+  -o, --output-directory-for-generated-files <DIRECTORY>
+          Where generated files go; the directory is created
+          when it does not exist yet, along with its parents
+      --x
+          Short
+      --mode <mode>
+          How hard to try [default: thorough] [possible
+          values: fast, thorough, paranoid]
+  -h, --help
+          Print help
+### serve 60 | --help
+error DisplayHelp
+Serve the application on the PHP development server
+
+Usage: serve [OPTIONS]
+
+Options:
+      --host <host>     The host address to serve the
+                        application on [default: 127.0.0.1]
+  -p, --port <port>     The port to serve the application on
+                        [default: 8000]
+      --tries <N>       The max number of ports to attempt
+                        to serve from
+      --no-reload       Do not reload the development server
+                        on .env file changes
+  -q, --quiet           Do not output any message
+  -v, --verbose...      Increase the verbosity of messages:
+                        1 for normal output, 2 for more
+                        verbose output and 3 for debug
+  -n, --no-interaction  Do not ask any interactive question
+      --env <ENV>       The environment the command should
+                        run under
+  -h, --help            Print help
+### make:model 60 | --help
+error DisplayHelp
+Create a new Eloquent model class
+
+Usage: make:model [OPTIONS] <name>
+
+Arguments:
+  <name>  The name of the model
+
+Options:
+  -a, --all          Generate a migration, seeder, factory,
+                     policy, resource controller, and form
+                     request classes for the model
+  -c, --controller   Create a new controller for the model
+  -f, --factory      Create a new factory for the model
+      --force        Create the class even if the model
+                     already exists
+  -m, --migration    Create a new migration file for the
+                     model [alias: --migrate]
+  -p, --pivot        Indicates if the generated model should
+                     be a custom intermediate table model
+      --morph-pivot  Indicates if the generated model should
+                     be a custom polymorphic intermediate
+                     table model
+  -r, --resource     Indicates if the generated controller
+                     should be a resource controller
+      --test <test>  Generate an accompanying test for the
+                     model [possible values: pest, phpunit]
+  -h, --help         Print help
+### migrate 60 | --help
+error DisplayHelp
+Run the database migrations
+
+Usage: migrate [OPTIONS]
+
+Options:
+      --database <database>
+          The database connection to use [env:
+          ARGS_DATABASE=pgsql]
+      --force
+          Force the operation to run when in production
+      --path <path>
+          The path(s) to the migrations files to be executed
+      --realpath
+          Indicate any provided migration file paths are
+          pre-resolved absolute paths
+      --pretend
+          Dump the SQL queries that would be run
+      --seed
+          Indicates if the seed task should be re-run
+      --seeder <seeder>
+          The class name of the root seeder
+      --step <N>
+          Force the migrations to be run so they can be
+          rolled back individually
+  -h, --help
+          Print help
+### wrap 120 | --help
+error DisplayHelp
+A command whose help is long enough to need wrapping at narrow widths: it goes on and on, describing what it does in
+great and unnecessary detail
+
+Usage: wrap [OPTIONS] <input>
+
+Arguments:
+  <input>  The input file, which is read from start to end and whose every line is considered with care before anything
+           is written
+
+Options:
+  -o, --output-directory-for-generated-files <DIRECTORY>
+          Where generated files go; the directory is created when it does not exist yet, along with its parents
+      --x
+          Short
+      --mode <mode>
+          How hard to try [default: thorough] [possible values: fast, thorough, paranoid]
+  -h, --help
+          Print help
+### serve 120 | --help
+error DisplayHelp
+Serve the application on the PHP development server
+
+Usage: serve [OPTIONS]
+
+Options:
+      --host <host>     The host address to serve the application on [default: 127.0.0.1]
+  -p, --port <port>     The port to serve the application on [default: 8000]
+      --tries <N>       The max number of ports to attempt to serve from
+      --no-reload       Do not reload the development server on .env file changes
+  -q, --quiet           Do not output any message
+  -v, --verbose...      Increase the verbosity of messages: 1 for normal output, 2 for more verbose output and 3 for
+                        debug
+  -n, --no-interaction  Do not ask any interactive question
+      --env <ENV>       The environment the command should run under
+  -h, --help            Print help
+### make:model 120 | --help
+error DisplayHelp
+Create a new Eloquent model class
+
+Usage: make:model [OPTIONS] <name>
+
+Arguments:
+  <name>  The name of the model
+
+Options:
+  -a, --all          Generate a migration, seeder, factory, policy, resource controller, and form request classes for
+                     the model
+  -c, --controller   Create a new controller for the model
+  -f, --factory      Create a new factory for the model
+      --force        Create the class even if the model already exists
+  -m, --migration    Create a new migration file for the model [alias: --migrate]
+  -p, --pivot        Indicates if the generated model should be a custom intermediate table model
+      --morph-pivot  Indicates if the generated model should be a custom polymorphic intermediate table model
+  -r, --resource     Indicates if the generated controller should be a resource controller
+      --test <test>  Generate an accompanying test for the model [possible values: pest, phpunit]
+  -h, --help         Print help
+### migrate 120 | --help
+error DisplayHelp
+Run the database migrations
+
+Usage: migrate [OPTIONS]
+
+Options:
+      --database <database>  The database connection to use [env: ARGS_DATABASE=pgsql]
+      --force                Force the operation to run when in production
+      --path <path>          The path(s) to the migrations files to be executed
+      --realpath             Indicate any provided migration file paths are pre-resolved absolute paths
+      --pretend              Dump the SQL queries that would be run
+      --seed                 Indicates if the seed task should be re-run
+      --seeder <seeder>      The class name of the root seeder
+      --step <N>             Force the migrations to be run so they can be rolled back individually
+  -h, --help                 Print help
+### wrap 200 | --help
+error DisplayHelp
+A command whose help is long enough to need wrapping at narrow widths: it goes on and on, describing what it does in great and unnecessary detail
+
+Usage: wrap [OPTIONS] <input>
+
+Arguments:
+  <input>  The input file, which is read from start to end and whose every line is considered with care before anything is written
+
+Options:
+  -o, --output-directory-for-generated-files <DIRECTORY>  Where generated files go; the directory is created when it does not exist yet, along with its parents
+      --x                                                 Short
+      --mode <mode>                                       How hard to try [default: thorough] [possible values: fast, thorough, paranoid]
+  -h, --help                                              Print help
+### serve 200 | --help
+error DisplayHelp
+Serve the application on the PHP development server
+
+Usage: serve [OPTIONS]
+
+Options:
+      --host <host>     The host address to serve the application on [default: 127.0.0.1]
+  -p, --port <port>     The port to serve the application on [default: 8000]
+      --tries <N>       The max number of ports to attempt to serve from
+      --no-reload       Do not reload the development server on .env file changes
+  -q, --quiet           Do not output any message
+  -v, --verbose...      Increase the verbosity of messages: 1 for normal output, 2 for more verbose output and 3 for debug
+  -n, --no-interaction  Do not ask any interactive question
+      --env <ENV>       The environment the command should run under
+  -h, --help            Print help
+### make:model 200 | --help
+error DisplayHelp
+Create a new Eloquent model class
+
+Usage: make:model [OPTIONS] <name>
+
+Arguments:
+  <name>  The name of the model
+
+Options:
+  -a, --all          Generate a migration, seeder, factory, policy, resource controller, and form request classes for the model
+  -c, --controller   Create a new controller for the model
+  -f, --factory      Create a new factory for the model
+      --force        Create the class even if the model already exists
+  -m, --migration    Create a new migration file for the model [alias: --migrate]
+  -p, --pivot        Indicates if the generated model should be a custom intermediate table model
+      --morph-pivot  Indicates if the generated model should be a custom polymorphic intermediate table model
+  -r, --resource     Indicates if the generated controller should be a resource controller
+      --test <test>  Generate an accompanying test for the model [possible values: pest, phpunit]
+  -h, --help         Print help
+### migrate 200 | --help
+error DisplayHelp
+Run the database migrations
+
+Usage: migrate [OPTIONS]
+
+Options:
+      --database <database>  The database connection to use [env: ARGS_DATABASE=pgsql]
+      --force                Force the operation to run when in production
+      --path <path>          The path(s) to the migrations files to be executed
+      --realpath             Indicate any provided migration file paths are pre-resolved absolute paths
+      --pretend              Dump the SQL queries that would be run
+      --seed                 Indicates if the seed task should be re-run
+      --seeder <seeder>      The class name of the root seeder
+      --step <N>             Force the migrations to be run so they can be rolled back individually
+  -h, --help                 Print help
+### git 80 | remote --help
+error DisplayHelp
+Manage the set of tracked repositories
+
+Usage: git remote [OPTIONS] [COMMAND]
+
+Commands:
+  add     Add a remote named <name> for the repository at <url>
+  remove  Remove the remote named <name>
+
+Options:
+  -v, --verbose...        Be more verbose
+  -C, --directory <PATH>  
+  -h, --help              Print help
+### git 80 | remote add --help
+error DisplayHelp
+Add a remote named <name> for the repository at <url>
+
+Usage: git remote add [OPTIONS] <name> <url>
+
+Arguments:
+  <name>  
+  <url>   
+
+Options:
+  -f, --fetch             Run git fetch <name> immediately after the remote
+                          information is set up
+  -v, --verbose...        Be more verbose
+  -C, --directory <PATH>  
+  -t, --track <BRANCH>    
+  -h, --help              Print help
+### git 80 | remote remove -h
+error DisplayHelp
+Remove the remote named <name>
+
+Usage: git remote remove [OPTIONS] <name>
+
+Arguments:
+  <name>  
+
+Options:
+  -v, --verbose...        Be more verbose
+  -C, --directory <PATH>  
+  -h, --help              Print help
+### git 80 | status --help
+error DisplayHelp
+Show the working tree status
+
+Usage: git status [OPTIONS]
+
+Options:
+  -s, --short                  Give the output in the short-format
+  -v, --verbose...             Be more verbose
+  -C, --directory <PATH>       
+      --porcelain <porcelain>  [possible values: v1, v2]
+  -h, --help                   Print help
+### git 80 | -h
+error DisplayHelp
+A version control system
+
+Usage: git [OPTIONS] [COMMAND]
+
+Commands:
+  remote  Manage the set of tracked repositories
+  status  Show the working tree status
+
+Options:
+  -v, --verbose...        Be more verbose
+  -C, --directory <PATH>  
+  -h, --help              Print help
+  -V, --version           Print version
+### git 100 | remote --help
+error DisplayHelp
+Manage the set of tracked repositories
+
+Usage: git remote [OPTIONS] [COMMAND]
+
+Commands:
+  add     Add a remote named <name> for the repository at <url>
+  remove  Remove the remote named <name>
+
+Options:
+  -v, --verbose...        Be more verbose
+  -C, --directory <PATH>  
+  -h, --help              Print help
+### git 100 | remote add --help
+error DisplayHelp
+Add a remote named <name> for the repository at <url>
+
+Usage: git remote add [OPTIONS] <name> <url>
+
+Arguments:
+  <name>  
+  <url>   
+
+Options:
+  -f, --fetch             Run git fetch <name> immediately after the remote information is set up
+  -v, --verbose...        Be more verbose
+  -C, --directory <PATH>  
+  -t, --track <BRANCH>    
+  -h, --help              Print help
+### git 100 | remote remove -h
+error DisplayHelp
+Remove the remote named <name>
+
+Usage: git remote remove [OPTIONS] <name>
+
+Arguments:
+  <name>  
+
+Options:
+  -v, --verbose...        Be more verbose
+  -C, --directory <PATH>  
+  -h, --help              Print help
+### git 100 | status --help
+error DisplayHelp
+Show the working tree status
+
+Usage: git status [OPTIONS]
+
+Options:
+  -s, --short                  Give the output in the short-format
+  -v, --verbose...             Be more verbose
+  -C, --directory <PATH>       
+      --porcelain <porcelain>  [possible values: v1, v2]
+  -h, --help                   Print help
+### git 100 | -h
+error DisplayHelp
+A version control system
+
+Usage: git [OPTIONS] [COMMAND]
+
+Commands:
+  remote  Manage the set of tracked repositories
+  status  Show the working tree status
+
+Options:
+  -v, --verbose...        Be more verbose
+  -C, --directory <PATH>  
+  -h, --help              Print help
+  -V, --version           Print version
+### git 50 | remote --help
+error DisplayHelp
+Manage the set of tracked repositories
+
+Usage: git remote [OPTIONS] [COMMAND]
+
+Commands:
+  add     Add a remote named <name> for the
+          repository at <url>
+  remove  Remove the remote named <name>
+
+Options:
+  -v, --verbose...        Be more verbose
+  -C, --directory <PATH>  
+  -h, --help              Print help
+### git 50 | remote add --help
+error DisplayHelp
+Add a remote named <name> for the repository at
+<url>
+
+Usage: git remote add [OPTIONS] <name> <url>
+
+Arguments:
+  <name>  
+  <url>   
+
+Options:
+  -f, --fetch
+          Run git fetch <name> immediately after
+          the remote information is set up
+  -v, --verbose...
+          Be more verbose
+  -C, --directory <PATH>
+          
+  -t, --track <BRANCH>
+          
+  -h, --help
+          Print help
+### git 50 | remote remove -h
+error DisplayHelp
+Remove the remote named <name>
+
+Usage: git remote remove [OPTIONS] <name>
+
+Arguments:
+  <name>  
+
+Options:
+  -v, --verbose...        Be more verbose
+  -C, --directory <PATH>  
+  -h, --help              Print help
+### git 50 | status --help
+error DisplayHelp
+Show the working tree status
+
+Usage: git status [OPTIONS]
+
+Options:
+  -s, --short
+          Give the output in the short-format
+  -v, --verbose...
+          Be more verbose
+  -C, --directory <PATH>
+          
+      --porcelain <porcelain>
+          [possible values: v1, v2]
+  -h, --help
+          Print help
+### git 50 | -h
+error DisplayHelp
+A version control system
+
+Usage: git [OPTIONS] [COMMAND]
+
+Commands:
+  remote  Manage the set of tracked repositories
+  status  Show the working tree status
+
+Options:
+  -v, --verbose...        Be more verbose
+  -C, --directory <PATH>  
+  -h, --help              Print help
+  -V, --version           Print version
+### about 80 | -V
+error DisplayVersion
+about 11.0.0
+### about 80 | --version
+error DisplayVersion
+about 11.0.0
+### git 80 | --version
+error DisplayVersion
+git 2.43.0
+### git 80 | remote -V
+error UnknownArgument
+error: unexpected argument '-V' found
+
+Usage: git remote [OPTIONS] [COMMAND]
+
+For more information, try '--help'.
+### nothing 80 | -V
+error UnknownArgument
+error: unexpected argument '-V' found
+
+Usage: nothing
+
+For more information, try '--help'.
+### about 80 | -h
+error DisplayHelp
+Display basic information about your application
+
+Usage: about [OPTIONS]
+
+Options:
+      --only <only>  The section to display
+      --json         Output the information as JSON
+  -h, --help         Print help
+  -V, --version      Print version
+### publish 80 | -h
+error DisplayHelp
+Publish draft posts.
+
+Usage: publish [OPTIONS] <ids>...
+
+Arguments:
+  <ids>...  The posts to publish
+
+Options:
+  -f, --force              Publish even if not reviewed
+      --min-votes <VOTES>  [default: 0]
+      --status <status>    The status to set [possible values: draft, published]
+  -h, --help               Print help
+### publish 80 | 1
+ok
+ids=1
+force=false
+min-votes=0
+status=-
+### publish 80 | 1 2 3
+ok
+ids=1|2|3
+force=false
+min-votes=0
+status=-
+### publish 80 | 1 2 --force
+ok
+ids=1|2
+force=true
+min-votes=0
+status=-
+### publish 80 | --force 1
+ok
+ids=1
+force=true
+min-votes=0
+status=-
+### publish 80 | -f 1
+ok
+ids=1
+force=true
+min-votes=0
+status=-
+### publish 80 | 1 -f -f
+error ArgumentConflict
+error: the argument '--force' cannot be used multiple times
+
+Usage: publish [OPTIONS] <ids>...
+
+For more information, try '--help'.
+### publish 80 | 1 --force --force
+error ArgumentConflict
+error: the argument '--force' cannot be used multiple times
+
+Usage: publish [OPTIONS] <ids>...
+
+For more information, try '--help'.
+### publish 80 | 1 --forc
+error UnknownArgument
+error: unexpected argument '--forc' found
+
+  tip: a similar argument exists: '--force'
+
+Usage: publish --force <ids>...
+
+For more information, try '--help'.
+### publish 80 | 1 --frce
+error UnknownArgument
+error: unexpected argument '--frce' found
+
+  tip: a similar argument exists: '--force'
+
+Usage: publish --force <ids>...
+
+For more information, try '--help'.
+### publish 80 | 1 --statu draft
+error UnknownArgument
+error: unexpected argument '--statu' found
+
+  tip: a similar argument exists: '--status'
+
+Usage: publish --status <status> <ids>...
+
+For more information, try '--help'.
+### publish 80 | 1 --status draft
+ok
+ids=1
+force=false
+min-votes=0
+status=draft
+### publish 80 | 1 --status=published
+ok
+ids=1
+force=false
+min-votes=0
+status=published
+### publish 80 | 1 --status x
+error InvalidValue
+error: invalid value 'x' for '--status <status>'
+  [possible values: draft, published]
+
+For more information, try '--help'.
+### publish 80 | 1 --status draf
+error InvalidValue
+error: invalid value 'draf' for '--status <status>'
+  [possible values: draft, published]
+
+  tip: a similar value exists: 'draft'
+
+For more information, try '--help'.
+### publish 80 | 1 --status
+error InvalidValue
+error: a value is required for '--status <status>' but none was supplied
+  [possible values: draft, published]
+
+For more information, try '--help'.
+### publish 80 | 1 --status=
+error InvalidValue
+error: a value is required for '--status <status>' but none was supplied
+  [possible values: draft, published]
+
+For more information, try '--help'.
+### publish 80 | --status draft
+error MissingRequiredArgument
+error: the following required arguments were not provided:
+  <ids>...
+
+Usage: publish --status <status> <ids>...
+
+For more information, try '--help'.
+### publish 80 |
+error MissingRequiredArgument
+error: the following required arguments were not provided:
+  <ids>...
+
+Usage: publish <ids>...
+
+For more information, try '--help'.
+### publish 80 | --force
+error MissingRequiredArgument
+error: the following required arguments were not provided:
+  <ids>...
+
+Usage: publish --force <ids>...
+
+For more information, try '--help'.
+### publish 80 | 1 --min-votes 3
+ok
+ids=1
+force=false
+min-votes=3
+status=-
+### publish 80 | 1 --min-votes=3
+ok
+ids=1
+force=false
+min-votes=3
+status=-
+### publish 80 | 1 --min-votes -3
+ok
+ids=1
+force=false
+min-votes=-3
+status=-
+### publish 80 | 1 --min-votes 1 --min-votes 2
+error ArgumentConflict
+error: the argument '--min-votes <VOTES>' cannot be used multiple times
+
+Usage: publish [OPTIONS] <ids>...
+
+For more information, try '--help'.
+### publish 80 | 1 --force=yes
+error TooManyValues
+error: unexpected value 'yes' for '--force' found; no more were expected
+
+Usage: publish --force <ids>...
+
+For more information, try '--help'.
+### publish 80 | 1 --force=
+error TooManyValues
+error: unexpected value '' for '--force' found; no more were expected
+
+Usage: publish --force <ids>...
+
+For more information, try '--help'.
+### publish 80 | -- --force
+ok
+ids=--force
+force=false
+min-votes=0
+status=-
+### publish 80 | 1 -- -2 --x
+ok
+ids=1|-2|--x
+force=false
+min-votes=0
+status=-
+### publish 80 | 1 -x
+error UnknownArgument
+error: unexpected argument '-x' found
+
+  tip: to pass '-x' as a value, use '-- -x'
+
+Usage: publish [OPTIONS] <ids>...
+
+For more information, try '--help'.
+### publish 80 | 1 -fx
+error UnknownArgument
+error: unexpected argument '-x' found
+
+  tip: to pass '-x' as a value, use '-- -x'
+
+Usage: publish [OPTIONS] <ids>...
+
+For more information, try '--help'.
+### publish 80 | -3
+ok
+ids=-3
+force=false
+min-votes=0
+status=-
+### publish 80 | 1 -
+ok
+ids=1|-
+force=false
+min-votes=0
+status=-
+### publish 80 | 1 --
+ok
+ids=1
+force=false
+min-votes=0
+status=-
+### publish 80 | 1 -- --
+ok
+ids=1|--
+force=false
+min-votes=0
+status=-
+### publish 80 | --help 1
+error DisplayHelp
+Publish draft posts.
+
+Usage: publish [OPTIONS] <ids>...
+
+Arguments:
+  <ids>...  The posts to publish
+
+Options:
+  -f, --force              Publish even if not reviewed
+      --min-votes <VOTES>  [default: 0]
+      --status <status>    The status to set [possible values: draft, published]
+  -h, --help               Print help
+### publish 80 | 1 --help --forc
+error DisplayHelp
+Publish draft posts.
+
+Usage: publish [OPTIONS] <ids>...
+
+Arguments:
+  <ids>...  The posts to publish
+
+Options:
+  -f, --force              Publish even if not reviewed
+      --min-votes <VOTES>  [default: 0]
+      --status <status>    The status to set [possible values: draft, published]
+  -h, --help               Print help
+### publish 80 | 1 --min
+error UnknownArgument
+error: unexpected argument '--min' found
+
+  tip: a similar argument exists: '--min-votes'
+
+Usage: publish --min-votes <VOTES> <ids>...
+
+For more information, try '--help'.
+### publish 80 | 1 --vote 2
+error UnknownArgument
+error: unexpected argument '--vote' found
+
+  tip: to pass '--vote' as a value, use '-- --vote'
+
+Usage: publish <ids>...
+
+For more information, try '--help'.
+### publish 80 | 1 --min-votes
+error InvalidValue
+error: a value is required for '--min-votes <VOTES>' but none was supplied
+
+For more information, try '--help'.
+### publish 80 | --min-votes 2
+error MissingRequiredArgument
+error: the following required arguments were not provided:
+  <ids>...
+
+Usage: publish --min-votes <VOTES> <ids>...
+
+For more information, try '--help'.
+### publish 80 | 1 -f=x
+error UnknownArgument
+error: unexpected argument '-=' found
+
+  tip: to pass '-=' as a value, use '-- -='
+
+Usage: publish [OPTIONS] <ids>...
+
+For more information, try '--help'.
+### publish 80 | 1 --status published --status draft
+error ArgumentConflict
+error: the argument '--status <status>' cannot be used multiple times
+
+Usage: publish [OPTIONS] <ids>...
+
+For more information, try '--help'.
+### publish 80 | x y z --force --min-votes 7 --status draft
+ok
+ids=x|y|z
+force=true
+min-votes=7
+status=draft
+### publish 80 | 1 --unknown=3
+error UnknownArgument
+error: unexpected argument '--unknown' found
+
+  tip: to pass '--unknown' as a value, use '-- --unknown'
+
+Usage: publish <ids>...
+
+For more information, try '--help'.
+### publish 80 | 1 ---force
+error UnknownArgument
+error: unexpected argument '---force' found
+
+  tip: a similar argument exists: '--force'
+
+Usage: publish --force <ids>...
+
+For more information, try '--help'.
+### publish 80 | --=x 1
+error UnknownArgument
+error: unexpected argument '--' found
+
+  tip: to pass '--' as a value, use '-- --'
+
+Usage: publish [OPTIONS] <ids>...
+
+For more information, try '--help'.
+### publish 80 | 1 2 -- 3 -f
+ok
+ids=1|2|3|-f
+force=false
+min-votes=0
+status=-
+### publish 80 | -f -- -f
+ok
+ids=-f
+force=true
+min-votes=0
+status=-
+### publish 80 | 1 --Force
+error UnknownArgument
+error: unexpected argument '--Force' found
+
+  tip: a similar argument exists: '--force'
+
+Usage: publish --force <ids>...
+
+For more information, try '--help'.
+### publish 80 | 1 -F
+error UnknownArgument
+error: unexpected argument '-F' found
+
+  tip: to pass '-F' as a value, use '-- -F'
+
+Usage: publish [OPTIONS] <ids>...
+
+For more information, try '--help'.
+### publish 80 | 1 --help=x
+error TooManyValues
+error: unexpected value 'x' for '--help' found; no more were expected
+
+Usage: publish --help <ids>...
+
+For more information, try '--help'.
+### serve 80 |
+ok
+host=127.0.0.1
+port=8000
+tries=-
+no-reload=false
+quiet=false
+verbose=0
+no-interaction=false
+env=-
+### serve 80 | --port 9000
+ok
+host=127.0.0.1
+port=9000
+tries=-
+no-reload=false
+quiet=false
+verbose=0
+no-interaction=false
+env=-
+### serve 80 | -p 9000
+ok
+host=127.0.0.1
+port=9000
+tries=-
+no-reload=false
+quiet=false
+verbose=0
+no-interaction=false
+env=-
+### serve 80 | -p9000
+ok
+host=127.0.0.1
+port=9000
+tries=-
+no-reload=false
+quiet=false
+verbose=0
+no-interaction=false
+env=-
+### serve 80 | -p=9000
+ok
+host=127.0.0.1
+port=9000
+tries=-
+no-reload=false
+quiet=false
+verbose=0
+no-interaction=false
+env=-
+### serve 80 | --port=9000
+ok
+host=127.0.0.1
+port=9000
+tries=-
+no-reload=false
+quiet=false
+verbose=0
+no-interaction=false
+env=-
+### serve 80 | --host 0.0.0.0 --port 8080
+ok
+host=0.0.0.0
+port=8080
+tries=-
+no-reload=false
+quiet=false
+verbose=0
+no-interaction=false
+env=-
+### serve 80 | -vvv
+ok
+host=127.0.0.1
+port=8000
+tries=-
+no-reload=false
+quiet=false
+verbose=3
+no-interaction=false
+env=-
+### serve 80 | -v -v
+ok
+host=127.0.0.1
+port=8000
+tries=-
+no-reload=false
+quiet=false
+verbose=2
+no-interaction=false
+env=-
+### serve 80 | -vq
+ok
+host=127.0.0.1
+port=8000
+tries=-
+no-reload=false
+quiet=true
+verbose=1
+no-interaction=false
+env=-
+### serve 80 | -qv
+ok
+host=127.0.0.1
+port=8000
+tries=-
+no-reload=false
+quiet=true
+verbose=1
+no-interaction=false
+env=-
+### serve 80 | -q -n -v
+ok
+host=127.0.0.1
+port=8000
+tries=-
+no-reload=false
+quiet=true
+verbose=1
+no-interaction=true
+env=-
+### serve 80 | --verbose --verbose
+ok
+host=127.0.0.1
+port=8000
+tries=-
+no-reload=false
+quiet=false
+verbose=2
+no-interaction=false
+env=-
+### serve 80 | -vvvp 80
+ok
+host=127.0.0.1
+port=80
+tries=-
+no-reload=false
+quiet=false
+verbose=3
+no-interaction=false
+env=-
+### serve 80 | -pv
+ok
+host=127.0.0.1
+port=v
+tries=-
+no-reload=false
+quiet=false
+verbose=0
+no-interaction=false
+env=-
+### serve 80 | --tries
+error InvalidValue
+error: a value is required for '--tries <N>' but none was supplied
+
+For more information, try '--help'.
+### serve 80 | --tries 3 --tries 4
+error ArgumentConflict
+error: the argument '--tries <N>' cannot be used multiple times
+
+Usage: serve [OPTIONS]
+
+For more information, try '--help'.
+### serve 80 | --no-reload
+ok
+host=127.0.0.1
+port=8000
+tries=-
+no-reload=true
+quiet=false
+verbose=0
+no-interaction=false
+env=-
+### serve 80 | --no-reload=true
+error TooManyValues
+error: unexpected value 'true' for '--no-reload' found; no more were expected
+
+Usage: serve --no-reload
+
+For more information, try '--help'.
+### serve 80 | --reload
+error UnknownArgument
+error: unexpected argument '--reload' found
+
+  tip: a similar argument exists: '--no-reload'
+
+Usage: serve --no-reload
+
+For more information, try '--help'.
+### serve 80 | --prt 3
+error UnknownArgument
+error: unexpected argument '--prt' found
+
+  tip: a similar argument exists: '--port'
+
+Usage: serve --port <port>
+
+For more information, try '--help'.
+### serve 80 | --hots x
+error UnknownArgument
+error: unexpected argument '--hots' found
+
+  tip: a similar argument exists: '--host'
+
+Usage: serve --host <host>
+
+For more information, try '--help'.
+### serve 80 | --env production
+ok
+host=127.0.0.1
+port=8000
+tries=-
+no-reload=false
+quiet=false
+verbose=0
+no-interaction=false
+env=production
+### serve 80 | --env
+error InvalidValue
+error: a value is required for '--env <ENV>' but none was supplied
+
+For more information, try '--help'.
+### serve 80 | -x
+error UnknownArgument
+error: unexpected argument '-x' found
+
+Usage: serve [OPTIONS]
+
+For more information, try '--help'.
+### serve 80 | extra
+error UnknownArgument
+error: unexpected argument 'extra' found
+
+Usage: serve [OPTIONS]
+
+For more information, try '--help'.
+### serve 80 | -- extra
+error UnknownArgument
+error: unexpected argument 'extra' found
+
+Usage: serve [OPTIONS]
+
+For more information, try '--help'.
+### serve 80 | --verbose=2
+error TooManyValues
+error: unexpected value '2' for '--verbose...' found; no more were expected
+
+Usage: serve --verbose...
+
+For more information, try '--help'.
+### serve 80 | -p
+error InvalidValue
+error: a value is required for '--port <port>' but none was supplied
+
+For more information, try '--help'.
+### serve 80 | -p -3
+ok
+host=127.0.0.1
+port=-3
+tries=-
+no-reload=false
+quiet=false
+verbose=0
+no-interaction=false
+env=-
+### serve 80 | --port -3
+ok
+host=127.0.0.1
+port=-3
+tries=-
+no-reload=false
+quiet=false
+verbose=0
+no-interaction=false
+env=-
+### serve 80 | -n -q -vv --env=local --tries=10
+ok
+host=127.0.0.1
+port=8000
+tries=10
+no-reload=false
+quiet=true
+verbose=2
+no-interaction=true
+env=local
+### serve 80 | --quiet --quiet
+error ArgumentConflict
+error: the argument '--quiet' cannot be used multiple times
+
+Usage: serve [OPTIONS]
+
+For more information, try '--help'.
+### serve 80 | --port 1 --port 2
+error ArgumentConflict
+error: the argument '--port <port>' cannot be used multiple times
+
+Usage: serve [OPTIONS]
+
+For more information, try '--help'.
+### serve 80 | --hos=x
+error UnknownArgument
+error: unexpected argument '--hos' found
+
+  tip: a similar argument exists: '--host'
+
+Usage: serve --host <host>
+
+For more information, try '--help'.
+### serve 80 | --no-interact
+error UnknownArgument
+error: unexpected argument '--no-interact' found
+
+  tip: a similar argument exists: '--no-interaction'
+
+Usage: serve --no-interaction
+
+For more information, try '--help'.
+### migrate 80 |
+ok
+database=pgsql
+force=false
+path=-
+realpath=false
+pretend=false
+seed=false
+seeder=-
+step=-
+graceful=false
+### migrate 80 | --database mysql
+ok
+database=mysql
+force=false
+path=-
+realpath=false
+pretend=false
+seed=false
+seeder=-
+step=-
+graceful=false
+### migrate 80 | --pretend
+ok
+database=pgsql
+force=false
+path=-
+realpath=false
+pretend=true
+seed=false
+seeder=-
+step=-
+graceful=false
+### migrate 80 | --force
+ok
+database=pgsql
+force=true
+path=-
+realpath=false
+pretend=false
+seed=false
+seeder=-
+step=-
+graceful=false
+### migrate 80 | --pretend --force
+error ArgumentConflict
+error: the argument '--pretend' cannot be used with '--force'
+
+Usage: migrate --pretend --database <database>
+
+For more information, try '--help'.
+### migrate 80 | --force --pretend
+error ArgumentConflict
+error: the argument '--force' cannot be used with '--pretend'
+
+Usage: migrate --force --database <database>
+
+For more information, try '--help'.
+### migrate 80 | --realpath
+error MissingRequiredArgument
+error: the following required arguments were not provided:
+  --path <path>
+
+Usage: migrate --path <path> --realpath --database <database>
+
+For more information, try '--help'.
+### migrate 80 | --realpath --path a
+ok
+database=pgsql
+force=false
+path=a
+realpath=true
+pretend=false
+seed=false
+seeder=-
+step=-
+graceful=false
+### migrate 80 | --path a --path b --realpath
+ok
+database=pgsql
+force=false
+path=a|b
+realpath=true
+pretend=false
+seed=false
+seeder=-
+step=-
+graceful=false
+### migrate 80 | --seeder X
+error MissingRequiredArgument
+error: the following required arguments were not provided:
+  --seed
+
+Usage: migrate --seed --seeder <seeder> --database <database>
+
+For more information, try '--help'.
+### migrate 80 | --seeder X --seed
+ok
+database=pgsql
+force=false
+path=-
+realpath=false
+pretend=false
+seed=true
+seeder=X
+step=-
+graceful=false
+### migrate 80 | --seed
+ok
+database=pgsql
+force=false
+path=-
+realpath=false
+pretend=false
+seed=true
+seeder=-
+step=-
+graceful=false
+### migrate 80 | --step 3
+ok
+database=pgsql
+force=false
+path=-
+realpath=false
+pretend=false
+seed=false
+seeder=-
+step=3
+graceful=false
+### migrate 80 | --step=
+ok
+database=pgsql
+force=false
+path=-
+realpath=false
+pretend=false
+seed=false
+seeder=-
+step=
+graceful=false
+### migrate 80 | --step
+error InvalidValue
+error: a value is required for '--step <N>' but none was supplied
+
+For more information, try '--help'.
+### migrate 80 | --graceful
+ok
+database=pgsql
+force=false
+path=-
+realpath=false
+pretend=false
+seed=false
+seeder=-
+step=-
+graceful=true
+### migrate 80 | --graceful --pretend --force
+error ArgumentConflict
+error: the argument '--pretend' cannot be used with '--force'
+
+Usage: migrate --pretend --database <database>
+
+For more information, try '--help'.
+### migrate 80 | --path
+error InvalidValue
+error: a value is required for '--path <path>' but none was supplied
+
+For more information, try '--help'.
+### migrate 80 | --path=
+ok
+database=pgsql
+force=false
+path=
+realpath=false
+pretend=false
+seed=false
+seeder=-
+step=-
+graceful=false
+### migrate 80 | --pretend --realpath
+error MissingRequiredArgument
+error: the following required arguments were not provided:
+  --path <path>
+
+Usage: migrate --path <path> --pretend --realpath --database <database>
+
+For more information, try '--help'.
+### migrate 80 | --database
+error InvalidValue
+error: a value is required for '--database <database>' but none was supplied
+
+For more information, try '--help'.
+### migrate 80 | --database=
+ok
+database=
+force=false
+path=-
+realpath=false
+pretend=false
+seed=false
+seeder=-
+step=-
+graceful=false
+### migrate 80 | --databse x
+error UnknownArgument
+error: unexpected argument '--databse' found
+
+  tip: a similar argument exists: '--database'
+
+Usage: migrate --database <database>
+
+For more information, try '--help'.
+### migrate 80 | --forc
+error UnknownArgument
+error: unexpected argument '--forc' found
+
+  tip: a similar argument exists: '--force'
+
+Usage: migrate --force
+
+For more information, try '--help'.
+### migrate 80 | --pretend --force --realpath
+error ArgumentConflict
+error: the argument '--pretend' cannot be used with '--force'
+
+Usage: migrate --path <path> --pretend --realpath --database <database>
+
+For more information, try '--help'.
+### migrate 80 | --seeder=Y --pretend
+error MissingRequiredArgument
+error: the following required arguments were not provided:
+  --seed
+
+Usage: migrate --seed --seeder <seeder> --pretend --database <database>
+
+For more information, try '--help'.
+### migrate 80 | --path a --step 1 --step 2
+error ArgumentConflict
+error: the argument '--step <N>' cannot be used multiple times
+
+Usage: migrate [OPTIONS]
+
+For more information, try '--help'.
+### migrate 80 | -f
+error UnknownArgument
+error: unexpected argument '-f' found
+
+Usage: migrate [OPTIONS]
+
+For more information, try '--help'.
+### migrate 80 | --path=a --path=b
+ok
+database=pgsql
+force=false
+path=a|b
+realpath=false
+pretend=false
+seed=false
+seeder=-
+step=-
+graceful=false
+### migrate 80 | --real
+error UnknownArgument
+error: unexpected argument '--real' found
+
+  tip: a similar argument exists: '--realpath'
+
+Usage: migrate --realpath
+
+For more information, try '--help'.
+### migrate 80 | --seed=1
+error TooManyValues
+error: unexpected value '1' for '--seed' found; no more were expected
+
+Usage: migrate --seed
+
+For more information, try '--help'.
+### make:model 80 | User
+ok
+name=User
+all=false
+controller=false
+factory=false
+force=false
+migration=false
+pivot=false
+morph-pivot=false
+resource=false
+test=-
+### make:model 80 | User -m
+ok
+name=User
+all=false
+controller=false
+factory=false
+force=false
+migration=true
+pivot=false
+morph-pivot=false
+resource=false
+test=-
+### make:model 80 | User --migration
+ok
+name=User
+all=false
+controller=false
+factory=false
+force=false
+migration=true
+pivot=false
+morph-pivot=false
+resource=false
+test=-
+### make:model 80 | User --migrate
+ok
+name=User
+all=false
+controller=false
+factory=false
+force=false
+migration=true
+pivot=false
+morph-pivot=false
+resource=false
+test=-
+### make:model 80 | User -mcr
+ok
+name=User
+all=false
+controller=true
+factory=false
+force=false
+migration=true
+pivot=false
+morph-pivot=false
+resource=true
+test=-
+### make:model 80 | User -r
+error MissingRequiredArgument
+error: the following required arguments were not provided:
+  --controller
+
+Usage: make:model --controller --resource <name>
+
+For more information, try '--help'.
+### make:model 80 | User --resource
+error MissingRequiredArgument
+error: the following required arguments were not provided:
+  --controller
+
+Usage: make:model --controller --resource <name>
+
+For more information, try '--help'.
+### make:model 80 | User -p --morph-pivot
+error ArgumentConflict
+error: the argument '--pivot' cannot be used with '--morph-pivot'
+
+Usage: make:model --pivot <name>
+
+For more information, try '--help'.
+### make:model 80 | User --morph-pivot -p
+error ArgumentConflict
+error: the argument '--morph-pivot' cannot be used with '--pivot'
+
+Usage: make:model --morph-pivot <name>
+
+For more information, try '--help'.
+### make:model 80 | User -a
+ok
+name=User
+all=true
+controller=false
+factory=false
+force=false
+migration=false
+pivot=false
+morph-pivot=false
+resource=false
+test=-
+### make:model 80 | User --test pest
+ok
+name=User
+all=false
+controller=false
+factory=false
+force=false
+migration=false
+pivot=false
+morph-pivot=false
+resource=false
+test=pest
+### make:model 80 | User --test=phpunit
+ok
+name=User
+all=false
+controller=false
+factory=false
+force=false
+migration=false
+pivot=false
+morph-pivot=false
+resource=false
+test=phpunit
+### make:model 80 | User --test jest
+error InvalidValue
+error: invalid value 'jest' for '--test <test>'
+  [possible values: pest, phpunit]
+
+  tip: a similar value exists: 'pest'
+
+For more information, try '--help'.
+### make:model 80 | User --test php
+error InvalidValue
+error: invalid value 'php' for '--test <test>'
+  [possible values: pest, phpunit]
+
+  tip: a similar value exists: 'phpunit'
+
+For more information, try '--help'.
+### make:model 80 |
+error MissingRequiredArgument
+error: the following required arguments were not provided:
+  <name>
+
+Usage: make:model <name>
+
+For more information, try '--help'.
+### make:model 80 | -m
+error MissingRequiredArgument
+error: the following required arguments were not provided:
+  <name>
+
+Usage: make:model --migration <name>
+
+For more information, try '--help'.
+### make:model 80 | User Post
+error UnknownArgument
+error: unexpected argument 'Post' found
+
+Usage: make:model [OPTIONS] <name>
+
+For more information, try '--help'.
+### make:model 80 | User -mcr extra
+error UnknownArgument
+error: unexpected argument 'extra' found
+
+Usage: make:model [OPTIONS] <name>
+
+For more information, try '--help'.
+### make:model 80 | User --tset pest
+error UnknownArgument
+error: unexpected argument '--tset' found
+
+  tip: a similar argument exists: '--test'
+
+Usage: make:model --test <test> <name>
+
+For more information, try '--help'.
+### make:model 80 | User --migrat
+error UnknownArgument
+error: unexpected argument '--migrat' found
+
+  tip: a similar argument exists: '--migrate'
+
+Usage: make:model --migration <name>
+
+For more information, try '--help'.
+### make:model 80 | User --pivot --resource
+error MissingRequiredArgument
+error: the following required arguments were not provided:
+  --controller
+
+Usage: make:model --controller --pivot --resource <name>
+
+For more information, try '--help'.
+### make:model 80 | --force User
+ok
+name=User
+all=false
+controller=false
+factory=false
+force=true
+migration=false
+pivot=false
+morph-pivot=false
+resource=false
+test=-
+### make:model 80 | User -mfcp
+ok
+name=User
+all=false
+controller=true
+factory=true
+force=false
+migration=true
+pivot=true
+morph-pivot=false
+resource=false
+test=-
+### make:model 80 | User -x
+error UnknownArgument
+error: unexpected argument '-x' found
+
+  tip: to pass '-x' as a value, use '-- -x'
+
+Usage: make:model [OPTIONS] <name>
+
+For more information, try '--help'.
+### make:model 80 | User --test
+error InvalidValue
+error: a value is required for '--test <test>' but none was supplied
+  [possible values: pest, phpunit]
+
+For more information, try '--help'.
+### make:model 80 | User -h
+error DisplayHelp
+Create a new Eloquent model class
+
+Usage: make:model [OPTIONS] <name>
+
+Arguments:
+  <name>  The name of the model
+
+Options:
+  -a, --all          Generate a migration, seeder, factory, policy, resource
+                     controller, and form request classes for the model
+  -c, --controller   Create a new controller for the model
+  -f, --factory      Create a new factory for the model
+      --force        Create the class even if the model already exists
+  -m, --migration    Create a new migration file for the model [alias:
+                     --migrate]
+  -p, --pivot        Indicates if the generated model should be a custom
+                     intermediate table model
+      --morph-pivot  Indicates if the generated model should be a custom
+                     polymorphic intermediate table model
+  -r, --resource     Indicates if the generated controller should be a resource
+                     controller
+      --test <test>  Generate an accompanying test for the model [possible
+                     values: pest, phpunit]
+  -h, --help         Print help
+### make:model 80 | -- -User
+ok
+name=-User
+all=false
+controller=false
+factory=false
+force=false
+migration=false
+pivot=false
+morph-pivot=false
+resource=false
+test=-
+### make:model 80 | User --migrate --migration
+error ArgumentConflict
+error: the argument '--migration' cannot be used multiple times
+
+Usage: make:model [OPTIONS] <name>
+
+For more information, try '--help'.
+### cp 80 | a
+ok
+source=a
+target=-
+mode=644
+recursive=false
+verbose=0
+### cp 80 | a b
+ok
+source=a
+target=b
+mode=644
+recursive=false
+verbose=0
+### cp 80 | a b 755
+ok
+source=a
+target=b
+mode=755
+recursive=false
+verbose=0
+### cp 80 | a b c d
+error UnknownArgument
+error: unexpected argument 'd' found
+
+Usage: cp [OPTIONS] <source> [target] [mode]
+
+For more information, try '--help'.
+### cp 80 |
+error MissingRequiredArgument
+error: the following required arguments were not provided:
+  <source>
+
+Usage: cp <source> [target] [mode]
+
+For more information, try '--help'.
+### cp 80 | -R a b
+ok
+source=a
+target=b
+mode=644
+recursive=true
+verbose=0
+### cp 80 | a -R b
+ok
+source=a
+target=b
+mode=644
+recursive=true
+verbose=0
+### cp 80 | a b -vv
+ok
+source=a
+target=b
+mode=644
+recursive=false
+verbose=2
+### cp 80 | -v
+error MissingRequiredArgument
+error: the following required arguments were not provided:
+  <source>
+
+Usage: cp --verbose... <source> [target] [mode]
+
+For more information, try '--help'.
+### cp 80 | -- -a -b
+ok
+source=-a
+target=-b
+mode=644
+recursive=false
+verbose=0
+### cp 80 | a -- -b
+ok
+source=a
+target=-b
+mode=644
+recursive=false
+verbose=0
+### cp 80 | -R
+error MissingRequiredArgument
+error: the following required arguments were not provided:
+  <source>
+
+Usage: cp --recursive <source> [target] [mode]
+
+For more information, try '--help'.
+### cp 80 | a --verbose
+ok
+source=a
+target=-
+mode=644
+recursive=false
+verbose=1
+### cp 80 | a -3
+ok
+source=a
+target=-3
+mode=644
+recursive=false
+verbose=0
+### cp 80 | -3 -4 -5
+ok
+source=-3
+target=-4
+mode=-5
+recursive=false
+verbose=0
+### cp 80 | - -
+ok
+source=-
+target=-
+mode=644
+recursive=false
+verbose=0
+### cp 80 | a b -R -R
+error ArgumentConflict
+error: the argument '--recursive' cannot be used multiple times
+
+Usage: cp [OPTIONS] <source> [target] [mode]
+
+For more information, try '--help'.
+### cp 80 | --recursive a
+ok
+source=a
+target=-
+mode=644
+recursive=true
+verbose=0
+### cp 80 | a b --mode 7
+error UnknownArgument
+error: unexpected argument '--mode' found
+
+  tip: to pass '--mode' as a value, use '-- --mode'
+
+Usage: cp <source> <target> [mode]
+
+For more information, try '--help'.
+### tag 80 |
+ok
+things=-
+tag=-
+a=false
+b=false
+c=false
+level=1
+dry-run=false
+### tag 80 | a b c
+ok
+things=a|b|c
+tag=-
+a=false
+b=false
+c=false
+level=1
+dry-run=false
+### tag 80 | -t x
+ok
+things=-
+tag=x
+a=false
+b=false
+c=false
+level=1
+dry-run=false
+### tag 80 | -t x -t y
+ok
+things=-
+tag=x|y
+a=false
+b=false
+c=false
+level=1
+dry-run=false
+### tag 80 | --tag x --tag=y -tz
+ok
+things=-
+tag=x|y|z
+a=false
+b=false
+c=false
+level=1
+dry-run=false
+### tag 80 | -abc
+ok
+things=-
+tag=-
+a=true
+b=true
+c=true
+level=1
+dry-run=false
+### tag 80 | -abct x
+ok
+things=-
+tag=x
+a=true
+b=true
+c=true
+level=1
+dry-run=false
+### tag 80 | -abctx
+ok
+things=-
+tag=x
+a=true
+b=true
+c=true
+level=1
+dry-run=false
+### tag 80 | -abct=x
+ok
+things=-
+tag=x
+a=true
+b=true
+c=true
+level=1
+dry-run=false
+### tag 80 | -abct x -l -3 -- -y
+ok
+things=-y
+tag=x
+a=true
+b=true
+c=true
+level=-3
+dry-run=false
+### tag 80 | -l
+error InvalidValue
+error: a value is required for '--level <LEVEL>' but none was supplied
+
+For more information, try '--help'.
+### tag 80 | -l 5
+ok
+things=-
+tag=-
+a=false
+b=false
+c=false
+level=5
+dry-run=false
+### tag 80 | -l5
+ok
+things=-
+tag=-
+a=false
+b=false
+c=false
+level=5
+dry-run=false
+### tag 80 | -l=5
+ok
+things=-
+tag=-
+a=false
+b=false
+c=false
+level=5
+dry-run=false
+### tag 80 | -l -l
+error InvalidValue
+error: a value is required for '--level <LEVEL>' but none was supplied
+
+For more information, try '--help'.
+### tag 80 | -l 1 -l 2
+error ArgumentConflict
+error: the argument '--level <LEVEL>' cannot be used multiple times
+
+Usage: tag [OPTIONS] [things]...
+
+For more information, try '--help'.
+### tag 80 | -d
+ok
+things=-
+tag=-
+a=false
+b=false
+c=false
+level=1
+dry-run=true
+### tag 80 | --dry-run
+ok
+things=-
+tag=-
+a=false
+b=false
+c=false
+level=1
+dry-run=true
+### tag 80 | --simulate
+ok
+things=-
+tag=-
+a=false
+b=false
+c=false
+level=1
+dry-run=true
+### tag 80 | --noop
+ok
+things=-
+tag=-
+a=false
+b=false
+c=false
+level=1
+dry-run=true
+### tag 80 | --simulat
+error UnknownArgument
+error: unexpected argument '--simulat' found
+
+  tip: a similar argument exists: '--simulate'
+
+Usage: tag --dry-run [things]...
+
+For more information, try '--help'.
+### tag 80 | --dry-run --noop
+error ArgumentConflict
+error: the argument '--dry-run' cannot be used multiple times
+
+Usage: tag [OPTIONS] [things]...
+
+For more information, try '--help'.
+### tag 80 | -ad
+ok
+things=-
+tag=-
+a=true
+b=false
+c=false
+level=1
+dry-run=true
+### tag 80 | -ab -ab
+error ArgumentConflict
+error: the argument '--a' cannot be used multiple times
+
+Usage: tag [OPTIONS] [things]...
+
+For more information, try '--help'.
+### tag 80 | -q
+error UnknownArgument
+error: unexpected argument '-q' found
+
+  tip: to pass '-q' as a value, use '-- -q'
+
+Usage: tag [OPTIONS] [things]...
+
+For more information, try '--help'.
+### tag 80 | -tq
+ok
+things=-
+tag=q
+a=false
+b=false
+c=false
+level=1
+dry-run=false
+### tag 80 | x -t
+error InvalidValue
+error: a value is required for '--tag <TAG>' but none was supplied
+
+For more information, try '--help'.
+### tag 80 | x -- -t
+ok
+things=x|-t
+tag=-
+a=false
+b=false
+c=false
+level=1
+dry-run=false
+### tag 80 | --tag
+error InvalidValue
+error: a value is required for '--tag <TAG>' but none was supplied
+
+For more information, try '--help'.
+### tag 80 | -ttt
+ok
+things=-
+tag=tt
+a=false
+b=false
+c=false
+level=1
+dry-run=false
+### tag 80 | --a
+ok
+things=-
+tag=-
+a=true
+b=false
+c=false
+level=1
+dry-run=false
+### tag 80 | --b --c
+ok
+things=-
+tag=-
+a=false
+b=true
+c=true
+level=1
+dry-run=false
+### tag 80 | -- --
+ok
+things=--
+tag=-
+a=false
+b=false
+c=false
+level=1
+dry-run=false
+### tag 80 | a -- b -- c
+ok
+things=a|b|--|c
+tag=-
+a=false
+b=false
+c=false
+level=1
+dry-run=false
+### tag 80 | -t -3
+ok
+things=-
+tag=-3
+a=false
+b=false
+c=false
+level=1
+dry-run=false
+### tag 80 | -t -x
+error UnknownArgument
+error: unexpected argument '-x' found
+
+  tip: to pass '-x' as a value, use '-- -x'
+
+Usage: tag [OPTIONS] [things]...
+
+For more information, try '--help'.
+### tag 80 | -t --
+error InvalidValue
+error: a value is required for '--tag <TAG>' but none was supplied
+
+For more information, try '--help'.
+### tag 80 | -t=-x
+ok
+things=-
+tag=-x
+a=false
+b=false
+c=false
+level=1
+dry-run=false
+### tag 80 | -a=1
+error UnknownArgument
+error: unexpected argument '-=' found
+
+  tip: to pass '-=' as a value, use '-- -='
+
+Usage: tag [OPTIONS] [things]...
+
+For more information, try '--help'.
+### tag 80 | --level=-2
+ok
+things=-
+tag=-
+a=false
+b=false
+c=false
+level=-2
+dry-run=false
+### exec 80 | ls
+ok
+program=ls
+arguments=-
+### exec 80 | ls -la --color
+ok
+program=ls
+arguments=-la|--color
+### exec 80 | ls -- -la
+ok
+program=ls
+arguments=-la
+### exec 80 |
+error MissingRequiredArgument
+error: the following required arguments were not provided:
+  <program>
+
+Usage: exec <program> [arguments]...
+
+For more information, try '--help'.
+### exec 80 | -- ls
+ok
+program=ls
+arguments=-
+### exec 80 | ls --help
+error DisplayHelp
+Run a program
+
+Usage: exec <program> [arguments]...
+
+Arguments:
+  <program>       
+  [arguments]...  
+
+Options:
+  -h, --help  Print help
+### exec 80 | --help
+error DisplayHelp
+Run a program
+
+Usage: exec <program> [arguments]...
+
+Arguments:
+  <program>       
+  [arguments]...  
+
+Options:
+  -h, --help  Print help
+### exec 80 | ls -h
+error DisplayHelp
+Run a program
+
+Usage: exec <program> [arguments]...
+
+Arguments:
+  <program>       
+  [arguments]...  
+
+Options:
+  -h, --help  Print help
+### exec 80 | -h ls
+error DisplayHelp
+Run a program
+
+Usage: exec <program> [arguments]...
+
+Arguments:
+  <program>       
+  [arguments]...  
+
+Options:
+  -h, --help  Print help
+### exec 80 | ls -x -y
+ok
+program=ls
+arguments=-x|-y
+### exec 80 | ls a b c
+ok
+program=ls
+arguments=a|b|c
+### exec 80 | -x
+error UnknownArgument
+error: unexpected argument '-x' found
+
+  tip: to pass '-x' as a value, use '-- -x'
+
+Usage: exec <program> [arguments]...
+
+For more information, try '--help'.
+### exec 80 | --x
+error UnknownArgument
+error: unexpected argument '--x' found
+
+  tip: to pass '--x' as a value, use '-- --x'
+
+Usage: exec <program> [arguments]...
+
+For more information, try '--help'.
+### exec 80 | ls -- --
+ok
+program=ls
+arguments=--
+### exec 80 | ls --
+ok
+program=ls
+arguments=-
+### exec 80 | -- -- x
+ok
+program=--
+arguments=x
+### git 80 |
+ok
+verbose=0
+directory=-
+### git 80 | status
+ok
+verbose=0
+directory=-
+subcommand status
+  short=false
+  porcelain=-
+  verbose=0
+  directory=-
+### git 80 | status -s
+ok
+verbose=0
+directory=-
+subcommand status
+  short=true
+  porcelain=-
+  verbose=0
+  directory=-
+### git 80 | status --short
+ok
+verbose=0
+directory=-
+subcommand status
+  short=true
+  porcelain=-
+  verbose=0
+  directory=-
+### git 80 | status --porcelain v1
+ok
+verbose=0
+directory=-
+subcommand status
+  short=false
+  porcelain=v1
+  verbose=0
+  directory=-
+### git 80 | status --porcelain v3
+error InvalidValue
+error: invalid value 'v3' for '--porcelain <porcelain>'
+  [possible values: v1, v2]
+
+For more information, try '--help'.
+### git 80 | status --porcelain=v2 -s
+ok
+verbose=0
+directory=-
+subcommand status
+  short=true
+  porcelain=v2
+  verbose=0
+  directory=-
+### git 80 | -v status
+ok
+verbose=1
+directory=-
+subcommand status
+  short=false
+  porcelain=-
+  verbose=1
+  directory=-
+### git 80 | status -v
+ok
+verbose=1
+directory=-
+subcommand status
+  short=false
+  porcelain=-
+  verbose=1
+  directory=-
+### git 80 | -vv status -v
+ok
+verbose=1
+directory=-
+subcommand status
+  short=false
+  porcelain=-
+  verbose=1
+  directory=-
+### git 80 | -C /x status
+ok
+verbose=0
+directory=/x
+subcommand status
+  short=false
+  porcelain=-
+  verbose=0
+  directory=/x
+### git 80 | status -C /x
+ok
+verbose=0
+directory=/x
+subcommand status
+  short=false
+  porcelain=-
+  verbose=0
+  directory=/x
+### git 80 | -C /a status -C /b
+ok
+verbose=0
+directory=/b
+subcommand status
+  short=false
+  porcelain=-
+  verbose=0
+  directory=/b
+### git 80 | remote
+ok
+verbose=0
+directory=-
+subcommand remote
+  verbose=0
+  directory=-
+### git 80 | remote add o u
+ok
+verbose=0
+directory=-
+subcommand remote
+  verbose=0
+  directory=-
+  subcommand add
+    name=o
+    url=u
+    fetch=false
+    track=-
+    verbose=0
+    directory=-
+### git 80 | remote add o u -f
+ok
+verbose=0
+directory=-
+subcommand remote
+  verbose=0
+  directory=-
+  subcommand add
+    name=o
+    url=u
+    fetch=true
+    track=-
+    verbose=0
+    directory=-
+### git 80 | remote add o u -t main -t dev
+ok
+verbose=0
+directory=-
+subcommand remote
+  verbose=0
+  directory=-
+  subcommand add
+    name=o
+    url=u
+    fetch=false
+    track=main|dev
+    verbose=0
+    directory=-
+### git 80 | remote add o
+error MissingRequiredArgument
+error: the following required arguments were not provided:
+  <url>
+
+Usage: git remote add <name> <url>
+
+For more information, try '--help'.
+### git 80 | remote add
+error MissingRequiredArgument
+error: the following required arguments were not provided:
+  <name>
+  <url>
+
+Usage: git remote add <name> <url>
+
+For more information, try '--help'.
+### git 80 | remote add o u v
+error UnknownArgument
+error: unexpected argument 'v' found
+
+Usage: git remote add [OPTIONS] <name> <url>
+
+For more information, try '--help'.
+### git 80 | remote remove o
+ok
+verbose=0
+directory=-
+subcommand remote
+  verbose=0
+  directory=-
+  subcommand remove
+    name=o
+    verbose=0
+    directory=-
+### git 80 | remote remove
+error MissingRequiredArgument
+error: the following required arguments were not provided:
+  <name>
+
+Usage: git remote remove <name>
+
+For more information, try '--help'.
+### git 80 | remote rm o
+error InvalidSubcommand
+error: unrecognized subcommand 'rm'
+
+  tip: a similar subcommand exists: 'remove'
+
+Usage: git remote [OPTIONS] [COMMAND]
+
+For more information, try '--help'.
+### git 80 | remot
+error InvalidSubcommand
+error: unrecognized subcommand 'remot'
+
+  tip: a similar subcommand exists: 'remote'
+
+Usage: git [OPTIONS] [COMMAND]
+
+For more information, try '--help'.
+### git 80 | stat
+error InvalidSubcommand
+error: unrecognized subcommand 'stat'
+
+  tip: a similar subcommand exists: 'status'
+
+Usage: git [OPTIONS] [COMMAND]
+
+For more information, try '--help'.
+### git 80 | statu -s
+error InvalidSubcommand
+error: unrecognized subcommand 'statu'
+
+  tip: a similar subcommand exists: 'status'
+
+Usage: git [OPTIONS] [COMMAND]
+
+For more information, try '--help'.
+### git 80 | -v
+ok
+verbose=1
+directory=-
+### git 80 | -x
+error UnknownArgument
+error: unexpected argument '-x' found
+
+Usage: git [OPTIONS] [COMMAND]
+
+For more information, try '--help'.
+### git 80 | --verbos
+error UnknownArgument
+error: unexpected argument '--verbos' found
+
+  tip: a similar argument exists: '--verbose'
+
+Usage: git --verbose...
+
+For more information, try '--help'.
+### git 80 | --shor status
+error UnknownArgument
+error: unexpected argument '--shor' found
+
+  tip: 'status --short' exists
+
+Usage: git [OPTIONS] [COMMAND]
+
+For more information, try '--help'.
+### git 80 | --porcelain status
+error UnknownArgument
+error: unexpected argument '--porcelain' found
+
+  tip: 'status --porcelain' exists
+
+Usage: git [OPTIONS] [COMMAND]
+
+For more information, try '--help'.
+### git 80 | --fetch remote add o u
+error UnknownArgument
+error: unexpected argument '--fetch' found
+
+Usage: git [OPTIONS] [COMMAND]
+
+For more information, try '--help'.
+### git 80 | x
+error InvalidSubcommand
+error: unrecognized subcommand 'x'
+
+Usage: git [OPTIONS] [COMMAND]
+
+For more information, try '--help'.
+### git 80 | -- status
+error UnknownArgument
+error: unexpected argument 'status' found
+
+  tip: subcommand 'status' exists; to use it, remove the '--' before it
+
+Usage: git [OPTIONS] [COMMAND]
+
+For more information, try '--help'.
+### git 80 | remote -- add
+error UnknownArgument
+error: unexpected argument 'add' found
+
+  tip: subcommand 'add' exists; to use it, remove the '--' before it
+
+Usage: git remote [OPTIONS] [COMMAND]
+
+For more information, try '--help'.
+### git 80 | remote add -- o u
+ok
+verbose=0
+directory=-
+subcommand remote
+  verbose=0
+  directory=-
+  subcommand add
+    name=o
+    url=u
+    fetch=false
+    track=-
+    verbose=0
+    directory=-
+### git 80 | remote add o u -v -C /x
+ok
+verbose=1
+directory=/x
+subcommand remote
+  verbose=1
+  directory=/x
+  subcommand add
+    name=o
+    url=u
+    fetch=false
+    track=-
+    verbose=1
+    directory=/x
+### git 80 | -vC /x remote -v add o u -v
+ok
+verbose=1
+directory=/x
+subcommand remote
+  verbose=1
+  directory=/x
+  subcommand add
+    name=o
+    url=u
+    fetch=false
+    track=-
+    verbose=1
+    directory=/x
+### git 80 | remote add --fetch=1 o u
+error TooManyValues
+error: unexpected value '1' for '--fetch' found; no more were expected
+
+Usage: git remote add --fetch <name> <url>
+
+For more information, try '--help'.
+### git 80 | remote add o u --trak x
+error UnknownArgument
+error: unexpected argument '--trak' found
+
+  tip: a similar argument exists: '--track'
+
+Usage: git remote add --track <BRANCH> <name> <url>
+
+For more information, try '--help'.
+### git 80 | status status
+error UnknownArgument
+error: unexpected argument 'status' found
+
+Usage: git status [OPTIONS]
+
+For more information, try '--help'.
+### git 80 | -C
+error InvalidValue
+error: a value is required for '--directory <PATH>' but none was supplied
+
+For more information, try '--help'.
+### git 80 | -C status
+ok
+verbose=0
+directory=status
+### git 80 | --directory=/x
+ok
+verbose=0
+directory=/x
+### git 80 | -V
+error DisplayVersion
+git 2.43.0
+### git 80 | remote -h
+error DisplayHelp
+Manage the set of tracked repositories
+
+Usage: git remote [OPTIONS] [COMMAND]
+
+Commands:
+  add     Add a remote named <name> for the repository at <url>
+  remove  Remove the remote named <name>
+
+Options:
+  -v, --verbose...        Be more verbose
+  -C, --directory <PATH>  
+  -h, --help              Print help
+### git 80 | status --porcelain
+error InvalidValue
+error: a value is required for '--porcelain <porcelain>' but none was supplied
+  [possible values: v1, v2]
+
+For more information, try '--help'.
+### git 80 | remote add -f -f o u
+error ArgumentConflict
+error: the argument '--fetch' cannot be used multiple times
+
+Usage: git remote add [OPTIONS] <name> <url>
+
+For more information, try '--help'.
+### git 80 | help
+error InvalidSubcommand
+error: unrecognized subcommand 'help'
+
+Usage: git [OPTIONS] [COMMAND]
+
+For more information, try '--help'.
+### git 80 | remote help
+error InvalidSubcommand
+error: unrecognized subcommand 'help'
+
+Usage: git remote [OPTIONS] [COMMAND]
+
+For more information, try '--help'.
+### about 80 |
+ok
+only=-
+json=false
+### about 80 | --json
+ok
+only=-
+json=true
+### about 80 | --only env
+ok
+only=env
+json=false
+### about 80 | --only=env --json
+ok
+only=env
+json=true
+### about 80 | --json --json
+error ArgumentConflict
+error: the argument '--json' cannot be used multiple times
+
+Usage: about [OPTIONS]
+
+For more information, try '--help'.
+### about 80 | --only
+error InvalidValue
+error: a value is required for '--only <only>' but none was supplied
+
+For more information, try '--help'.
+### about 80 | --onl x
+error UnknownArgument
+error: unexpected argument '--onl' found
+
+  tip: a similar argument exists: '--only'
+
+Usage: about --only <only>
+
+For more information, try '--help'.
+### about 80 | --js
+error UnknownArgument
+error: unexpected argument '--js' found
+
+  tip: a similar argument exists: '--json'
+
+Usage: about --json
+
+For more information, try '--help'.
+### about 80 | x
+error UnknownArgument
+error: unexpected argument 'x' found
+
+Usage: about [OPTIONS]
+
+For more information, try '--help'.
+### about 80 | -j
+error UnknownArgument
+error: unexpected argument '-j' found
+
+Usage: about [OPTIONS]
+
+For more information, try '--help'.
+### about 80 | --only a --only b
+error ArgumentConflict
+error: the argument '--only <only>' cannot be used multiple times
+
+Usage: about [OPTIONS]
+
+For more information, try '--help'.
+### nothing 80 |
+ok
+### nothing 80 | x
+error UnknownArgument
+error: unexpected argument 'x' found
+
+Usage: nothing
+
+For more information, try '--help'.
+### nothing 80 | -x
+error UnknownArgument
+error: unexpected argument '-x' found
+
+Usage: nothing
+
+For more information, try '--help'.
+### nothing 80 | --x
+error UnknownArgument
+error: unexpected argument '--x' found
+
+Usage: nothing
+
+For more information, try '--help'.
+### nothing 80 | --
+ok
+### nothing 80 | -- x
+error UnknownArgument
+error: unexpected argument 'x' found
+
+Usage: nothing
+
+For more information, try '--help'.
+### nothing 80 | --help=1
+error TooManyValues
+error: unexpected value '1' for '--help' found; no more were expected
+
+Usage: nothing --help
+
+For more information, try '--help'.
+### nothing 80 | -hV
+error DisplayHelp
+A command without arguments
+
+Usage: nothing
+
+Options:
+  -h, --help  Print help
+### wrap 80 | in
+ok
+input=in
+output-directory-for-generated-files=-
+x=false
+mode=thorough
+### wrap 80 | in -x
+error UnknownArgument
+error: unexpected argument '-x' found
+
+  tip: to pass '-x' as a value, use '-- -x'
+
+Usage: wrap [OPTIONS] <input>
+
+For more information, try '--help'.
+### wrap 80 | in --output-directory-for-generated-files d
+ok
+input=in
+output-directory-for-generated-files=d
+x=false
+mode=thorough
+### wrap 80 | in -o d
+ok
+input=in
+output-directory-for-generated-files=d
+x=false
+mode=thorough
+### wrap 80 | in --mode fast
+ok
+input=in
+output-directory-for-generated-files=-
+x=false
+mode=fast
+### wrap 80 | in --mode slow
+error InvalidValue
+error: invalid value 'slow' for '--mode <mode>'
+  [possible values: fast, thorough, paranoid]
+
+For more information, try '--help'.
+### wrap 80 | in --mode thorogh
+error InvalidValue
+error: invalid value 'thorogh' for '--mode <mode>'
+  [possible values: fast, thorough, paranoid]
+
+  tip: a similar value exists: 'thorough'
+
+For more information, try '--help'.
+### wrap 80 |
+error MissingRequiredArgument
+error: the following required arguments were not provided:
+  <input>
+
+Usage: wrap <input>
+
+For more information, try '--help'.
+### wrap 80 | --mode
+error InvalidValue
+error: a value is required for '--mode <mode>' but none was supplied
+  [possible values: fast, thorough, paranoid]
+
+For more information, try '--help'.
+### wrap 80 | in --output-directory
+error UnknownArgument
+error: unexpected argument '--output-directory' found
+
+  tip: a similar argument exists: '--output-directory-for-generated-files'
+
+Usage: wrap --output-directory-for-generated-files <DIRECTORY> <input>
+
+For more information, try '--help'.
+### wrap 80 | in -x -x
+error UnknownArgument
+error: unexpected argument '-x' found
+
+  tip: to pass '-x' as a value, use '-- -x'
+
+Usage: wrap [OPTIONS] <input>
+
+For more information, try '--help'.
+### wrap 80 | in --mode=fast --mode=paranoid
+error ArgumentConflict
+error: the argument '--mode <mode>' cannot be used multiple times
+
+Usage: wrap [OPTIONS] <input>
+
+For more information, try '--help'.
+### wrap 80 | -o
+error InvalidValue
+error: a value is required for '--output-directory-for-generated-files <DIRECTORY>' but none was supplied
+
+For more information, try '--help'.
+### shlex | a b c
+[a]
+[b]
+[c]
+### shlex | 'a b' c
+[a b]
+[c]
+### shlex | "a b" c
+[a b]
+[c]
+### shlex | a\ b
+[a b]
+### shlex | "a \"q\" b"
+[a "q" b]
+### shlex | 'it''s'
+[its]
+### shlex | a#b c
+[a#b]
+[c]
+### shlex | a #comment
+[a]
+### shlex | #all
+### shlex | "unclosed
+error
+### shlex | 'unclosed
+error
+### shlex | a\
+error
+### shlex | "\$x \\ \a"
+[$x \ \a]
+### shlex |   spaced   out  
+[spaced]
+[out]
+### shlex | 
+### shlex | --x='1 2' -y
+[--x=1 2]
+[-y]
+### shlex | ""
+[]
+### shlex | ''
+[]
+### shlex | a''b
+[ab]
+### shlex | "a"'b'c
+[abc]
+### shlex | tab	here
+[tab]
+[here]
+### shlex | new\nline
+[newnline]

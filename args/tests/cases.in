@@ -1,0 +1,384 @@
+publish 80 | --help
+publish 100 | --help
+serve 80 | --help
+serve 100 | --help
+migrate 80 | --help
+migrate 100 | --help
+make:model 80 | --help
+make:model 100 | --help
+cp 80 | --help
+cp 100 | --help
+tag 80 | --help
+tag 100 | --help
+exec 80 | --help
+exec 100 | --help
+git 80 | --help
+git 100 | --help
+about 80 | --help
+about 100 | --help
+nothing 80 | --help
+nothing 100 | --help
+wrap 80 | --help
+wrap 100 | --help
+wrap 40 | --help
+serve 40 | --help
+make:model 40 | --help
+migrate 40 | --help
+wrap 60 | --help
+serve 60 | --help
+make:model 60 | --help
+migrate 60 | --help
+wrap 120 | --help
+serve 120 | --help
+make:model 120 | --help
+migrate 120 | --help
+wrap 200 | --help
+serve 200 | --help
+make:model 200 | --help
+migrate 200 | --help
+git 80 | remote --help
+git 80 | remote add --help
+git 80 | remote remove -h
+git 80 | status --help
+git 80 | -h
+git 100 | remote --help
+git 100 | remote add --help
+git 100 | remote remove -h
+git 100 | status --help
+git 100 | -h
+git 50 | remote --help
+git 50 | remote add --help
+git 50 | remote remove -h
+git 50 | status --help
+git 50 | -h
+about 80 | -V
+about 80 | --version
+git 80 | --version
+git 80 | remote -V
+nothing 80 | -V
+about 80 | -h
+publish 80 | -h
+publish 80 | 1
+publish 80 | 1 2 3
+publish 80 | 1 2 --force
+publish 80 | --force 1
+publish 80 | -f 1
+publish 80 | 1 -f -f
+publish 80 | 1 --force --force
+publish 80 | 1 --forc
+publish 80 | 1 --frce
+publish 80 | 1 --statu draft
+publish 80 | 1 --status draft
+publish 80 | 1 --status=published
+publish 80 | 1 --status x
+publish 80 | 1 --status draf
+publish 80 | 1 --status
+publish 80 | 1 --status=
+publish 80 | --status draft
+publish 80 |
+publish 80 | --force
+publish 80 | 1 --min-votes 3
+publish 80 | 1 --min-votes=3
+publish 80 | 1 --min-votes -3
+publish 80 | 1 --min-votes 1 --min-votes 2
+publish 80 | 1 --force=yes
+publish 80 | 1 --force=
+publish 80 | -- --force
+publish 80 | 1 -- -2 --x
+publish 80 | 1 -x
+publish 80 | 1 -fx
+publish 80 | -3
+publish 80 | 1 -
+publish 80 | 1 --
+publish 80 | 1 -- --
+publish 80 | --help 1
+publish 80 | 1 --help --forc
+publish 80 | 1 --min
+publish 80 | 1 --vote 2
+publish 80 | 1 --min-votes
+publish 80 | --min-votes 2
+publish 80 | 1 -f=x
+publish 80 | 1 --status published --status draft
+publish 80 | x y z --force --min-votes 7 --status draft
+publish 80 | 1 --unknown=3
+publish 80 | 1 ---force
+publish 80 | --=x 1
+publish 80 | 1 2 -- 3 -f
+publish 80 | -f -- -f
+publish 80 | 1 --Force
+publish 80 | 1 -F
+publish 80 | 1 --help=x
+serve 80 |
+serve 80 | --port 9000
+serve 80 | -p 9000
+serve 80 | -p9000
+serve 80 | -p=9000
+serve 80 | --port=9000
+serve 80 | --host 0.0.0.0 --port 8080
+serve 80 | -vvv
+serve 80 | -v -v
+serve 80 | -vq
+serve 80 | -qv
+serve 80 | -q -n -v
+serve 80 | --verbose --verbose
+serve 80 | -vvvp 80
+serve 80 | -pv
+serve 80 | --tries
+serve 80 | --tries 3 --tries 4
+serve 80 | --no-reload
+serve 80 | --no-reload=true
+serve 80 | --reload
+serve 80 | --prt 3
+serve 80 | --hots x
+serve 80 | --env production
+serve 80 | --env
+serve 80 | -x
+serve 80 | extra
+serve 80 | -- extra
+serve 80 | --verbose=2
+serve 80 | -p
+serve 80 | -p -3
+serve 80 | --port -3
+serve 80 | -n -q -vv --env=local --tries=10
+serve 80 | --quiet --quiet
+serve 80 | --port 1 --port 2
+serve 80 | --hos=x
+serve 80 | --no-interact
+migrate 80 |
+migrate 80 | --database mysql
+migrate 80 | --pretend
+migrate 80 | --force
+migrate 80 | --pretend --force
+migrate 80 | --force --pretend
+migrate 80 | --realpath
+migrate 80 | --realpath --path a
+migrate 80 | --path a --path b --realpath
+migrate 80 | --seeder X
+migrate 80 | --seeder X --seed
+migrate 80 | --seed
+migrate 80 | --step 3
+migrate 80 | --step=
+migrate 80 | --step
+migrate 80 | --graceful
+migrate 80 | --graceful --pretend --force
+migrate 80 | --path
+migrate 80 | --path=
+migrate 80 | --pretend --realpath
+migrate 80 | --database
+migrate 80 | --database=
+migrate 80 | --databse x
+migrate 80 | --forc
+migrate 80 | --pretend --force --realpath
+migrate 80 | --seeder=Y --pretend
+migrate 80 | --path a --step 1 --step 2
+migrate 80 | -f
+migrate 80 | --path=a --path=b
+migrate 80 | --real
+migrate 80 | --seed=1
+make:model 80 | User
+make:model 80 | User -m
+make:model 80 | User --migration
+make:model 80 | User --migrate
+make:model 80 | User -mcr
+make:model 80 | User -r
+make:model 80 | User --resource
+make:model 80 | User -p --morph-pivot
+make:model 80 | User --morph-pivot -p
+make:model 80 | User -a
+make:model 80 | User --test pest
+make:model 80 | User --test=phpunit
+make:model 80 | User --test jest
+make:model 80 | User --test php
+make:model 80 |
+make:model 80 | -m
+make:model 80 | User Post
+make:model 80 | User -mcr extra
+make:model 80 | User --tset pest
+make:model 80 | User --migrat
+make:model 80 | User --pivot --resource
+make:model 80 | --force User
+make:model 80 | User -mfcp
+make:model 80 | User -x
+make:model 80 | User --test
+make:model 80 | User -h
+make:model 80 | -- -User
+make:model 80 | User --migrate --migration
+cp 80 | a
+cp 80 | a b
+cp 80 | a b 755
+cp 80 | a b c d
+cp 80 |
+cp 80 | -R a b
+cp 80 | a -R b
+cp 80 | a b -vv
+cp 80 | -v
+cp 80 | -- -a -b
+cp 80 | a -- -b
+cp 80 | -R
+cp 80 | a --verbose
+cp 80 | a -3
+cp 80 | -3 -4 -5
+cp 80 | - -
+cp 80 | a b -R -R
+cp 80 | --recursive a
+cp 80 | a b --mode 7
+tag 80 |
+tag 80 | a b c
+tag 80 | -t x
+tag 80 | -t x -t y
+tag 80 | --tag x --tag=y -tz
+tag 80 | -abc
+tag 80 | -abct x
+tag 80 | -abctx
+tag 80 | -abct=x
+tag 80 | -abct x -l -3 -- -y
+tag 80 | -l
+tag 80 | -l 5
+tag 80 | -l5
+tag 80 | -l=5
+tag 80 | -l -l
+tag 80 | -l 1 -l 2
+tag 80 | -d
+tag 80 | --dry-run
+tag 80 | --simulate
+tag 80 | --noop
+tag 80 | --simulat
+tag 80 | --dry-run --noop
+tag 80 | -ad
+tag 80 | -ab -ab
+tag 80 | -q
+tag 80 | -tq
+tag 80 | x -t
+tag 80 | x -- -t
+tag 80 | --tag
+tag 80 | -ttt
+tag 80 | --a
+tag 80 | --b --c
+tag 80 | -- --
+tag 80 | a -- b -- c
+tag 80 | -t -3
+tag 80 | -t -x
+tag 80 | -t --
+tag 80 | -t=-x
+tag 80 | -a=1
+tag 80 | --level=-2
+exec 80 | ls
+exec 80 | ls -la --color
+exec 80 | ls -- -la
+exec 80 |
+exec 80 | -- ls
+exec 80 | ls --help
+exec 80 | --help
+exec 80 | ls -h
+exec 80 | -h ls
+exec 80 | ls -x -y
+exec 80 | ls a b c
+exec 80 | -x
+exec 80 | --x
+exec 80 | ls -- --
+exec 80 | ls --
+exec 80 | -- -- x
+git 80 |
+git 80 | status
+git 80 | status -s
+git 80 | status --short
+git 80 | status --porcelain v1
+git 80 | status --porcelain v3
+git 80 | status --porcelain=v2 -s
+git 80 | -v status
+git 80 | status -v
+git 80 | -vv status -v
+git 80 | -C /x status
+git 80 | status -C /x
+git 80 | -C /a status -C /b
+git 80 | remote
+git 80 | remote add o u
+git 80 | remote add o u -f
+git 80 | remote add o u -t main -t dev
+git 80 | remote add o
+git 80 | remote add
+git 80 | remote add o u v
+git 80 | remote remove o
+git 80 | remote remove
+git 80 | remote rm o
+git 80 | remot
+git 80 | stat
+git 80 | statu -s
+git 80 | -v
+git 80 | -x
+git 80 | --verbos
+git 80 | --shor status
+git 80 | --porcelain status
+git 80 | --fetch remote add o u
+git 80 | x
+git 80 | -- status
+git 80 | remote -- add
+git 80 | remote add -- o u
+git 80 | remote add o u -v -C /x
+git 80 | -vC /x remote -v add o u -v
+git 80 | remote add --fetch=1 o u
+git 80 | remote add o u --trak x
+git 80 | status status
+git 80 | -C
+git 80 | -C status
+git 80 | --directory=/x
+git 80 | -V
+git 80 | remote -h
+git 80 | status --porcelain
+git 80 | remote add -f -f o u
+git 80 | help
+git 80 | remote help
+about 80 |
+about 80 | --json
+about 80 | --only env
+about 80 | --only=env --json
+about 80 | --json --json
+about 80 | --only
+about 80 | --onl x
+about 80 | --js
+about 80 | x
+about 80 | -j
+about 80 | --only a --only b
+nothing 80 |
+nothing 80 | x
+nothing 80 | -x
+nothing 80 | --x
+nothing 80 | --
+nothing 80 | -- x
+nothing 80 | --help=1
+nothing 80 | -hV
+wrap 80 | in
+wrap 80 | in -x
+wrap 80 | in --output-directory-for-generated-files d
+wrap 80 | in -o d
+wrap 80 | in --mode fast
+wrap 80 | in --mode slow
+wrap 80 | in --mode thorogh
+wrap 80 |
+wrap 80 | --mode
+wrap 80 | in --output-directory
+wrap 80 | in -x -x
+wrap 80 | in --mode=fast --mode=paranoid
+wrap 80 | -o
+shlex | a b c
+shlex | 'a b' c
+shlex | "a b" c
+shlex | a\ b
+shlex | "a \"q\" b"
+shlex | 'it''s'
+shlex | a#b c
+shlex | a #comment
+shlex | #all
+shlex | "unclosed
+shlex | 'unclosed
+shlex | a\
+shlex | "\$x \\ \a"
+shlex |   spaced   out  
+shlex | 
+shlex | --x='1 2' -y
+shlex | ""
+shlex | ''
+shlex | a''b
+shlex | "a"'b'c
+shlex | tab	here
+shlex | new\nline

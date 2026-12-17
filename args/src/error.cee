@@ -1,0 +1,54 @@
+/// What `parse` found wrong, or that the user asked for help or the version (clap's `ErrorKind` in brackets).
+public enum ArgErrorKind {
+    /// An argument, option or subcommand nobody declared (`UnknownArgument`, `InvalidSubcommand`).
+    Unknown,
+    /// An option at the end, or before another option, without its value (`InvalidValue` with no value).
+    MissingValue,
+    /// A required argument or option, or one another requires, was not given (`MissingRequiredArgument`).
+    MissingRequired,
+    /// A value `Matches.parse` could not read as its type (`ValueValidation`).
+    Invalid,
+    /// A value that is not one of the declared choices (`InvalidValue`).
+    NotAChoice,
+    /// Two options that conflict, or a single-valued option given twice (`ArgumentConflict`).
+    Conflict,
+    /// A value given to a flag (`--force=yes`), or more values than declared (`TooManyValues`).
+    UnexpectedValue,
+    /// `-h` or `--help`: `describe` gives the help (`DisplayHelp`).
+    Help,
+    /// `-V` or `--version`: `describe` gives the version line (`DisplayVersion`).
+    Version,
+    /// Memory ran out, or a declaration could not be stored.
+    Alloc,
+}
+
+/// An error of `parse` or `Matches.parse`, with clap's message (or the help or version text) already written.
+public struct ArgError {
+    kind: ArgErrorKind;
+    message: String;
+
+    fn of(kind: ArgErrorKind, message: String) -> ArgError => ArgError { kind: kind, message: message };
+
+    fn alloc() -> ArgError => ArgError { kind: ArgErrorKind.Alloc, message: String.create() };
+
+    public fn errorKind(borrow this) -> ArgErrorKind => this.kind;
+
+    /// clap's text: `error: …`, its tips, the usage and `For more information, try '--help'.`, each line ending in a
+    /// line break; for `Help` the help, for `Version` the name and version.
+    public fn describe(borrow this) -> StringView => match (this.kind) {
+        ArgErrorKind.Alloc => "error: out of memory\n",
+        _ => this.message.view(),
+    };
+
+    /// Whether this is an answer (help or version) rather than a mistake: clap prints those to stdout and exits 0.
+    public fn isDisplay(borrow this) -> bool => match (this.kind) {
+        ArgErrorKind.Help => true,
+        ArgErrorKind.Version => true,
+        _ => false,
+    };
+}
+
+fn alloc<T>(r: Result<T, AllocError>) -> Result<T, ArgError> => match (r) {
+    Ok(v) => Ok(v),
+    Err(_) => Err(ArgError.alloc()),
+};
