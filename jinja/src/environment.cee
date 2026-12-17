@@ -1,0 +1,358 @@
+// The environment: templates by name, the settings they render with, and the filters, tests and functions a host
+// adds to the built-in ones.
+
+/// How `{{ }}` escapes what it prints.
+public enum AutoEscape {
+    /// HTML for templates named `*.html`, `*.htm` and `*.xml`, nothing for others (MiniJinja's default).
+    ByName,
+    /// HTML, whatever the name.
+    Html,
+    /// Nothing.
+    Off,
+}
+
+/// What an undefined value may be used for (MiniJinja's `UndefinedBehavior`).
+public enum Undefined {
+    /// Printed as nothing, iterated as empty, false in an `if` (MiniJinja's default).
+    Lenient,
+    /// False in an `if`, but an error when printed or iterated.
+    SemiStrict,
+    /// An error wherever it is used, except by `is defined` and `default`.
+    Strict,
+}
+
+/// Where templates come from when they were not added: a directory of views, for example.
+public interface TemplateLoader {
+    /// The source of the template `name`, or null when there is none.
+    fn load(borrow this, name: StringView) -> Result<String?, TemplateError>;
+}
+
+/// A filter a host adds: `{{ value | name(args) }}`.
+public interface Filter {
+    fn apply(
+        borrow this,
+        state: borrow State,
+        value: borrow Value,
+        args: borrow Arguments,
+    ) -> Result<Value, TemplateError>;
+}
+
+/// A test a host adds: `{% if value is name(args) %}`.
+public interface Test {
+    fn check(
+        borrow this,
+        state: borrow State,
+        value: borrow Value,
+        args: borrow Arguments,
+    ) -> Result<bool, TemplateError>;
+}
+
+/// A function a host adds: `{{ name(args) }}`.
+public interface Function {
+    fn call(borrow this, state: borrow State, args: borrow Arguments) -> Result<Value, TemplateError>;
+}
+
+struct NamedFilter {
+    name: String;
+    filter: Box<dyn Filter>;
+}
+
+struct NamedTest {
+    name: String;
+    test: Box<dyn Test>;
+}
+
+struct NamedFunction {
+    name: String;
+    function: Box<dyn Function>;
+}
+
+/// A parsed template, kept by an environment and rendered with `Environment.renderTemplate`.
+public struct Template {
+    program: Arc<Program>;
+
+    /// The template's name.
+    public fn name(borrow this) -> StringView => this.program.get().templateName();
+}
+
+/// Templates and how they render.
+public struct Environment {
+    templates: Vector<Arc<Program>>;
+    loader: (Box<dyn TemplateLoader>)?;
+    autoEscape: AutoEscape;
+    undefined: Undefined;
+    syntax: Syntax;
+    filters: Vector<NamedFilter>;
+    tests: Vector<NamedTest>;
+    functions: Vector<NamedFunction>;
+    globals: ValueMap;
+    fuel: u64;
+
+    /// An environment with no templates and MiniJinja's defaults.
+    public fn create() -> Environment => Environment {
+        templates: Vector<Arc<Program>>.create(),
+        loader: null,
+        autoEscape: AutoEscape.ByName,
+        undefined: Undefined.Lenient,
+        syntax: Syntax.defaults(),
+        filters: Vector<NamedFilter>.create(),
+        tests: Vector<NamedTest>.create(),
+        functions: Vector<NamedFunction>.create(),
+        globals: ValueMap.create(),
+        fuel: 0,
+    };
+
+    /// Where templates not added with `addTemplate` are looked for.
+    public fn setLoader(borrow mut this, loader: Box<dyn TemplateLoader>) {
+        this.loader = Some(loader);
+    }
+
+    public fn setAutoEscape(borrow mut this, mode: AutoEscape) {
+        this.autoEscape = mode;
+    }
+
+    public fn setUndefined(borrow mut this, mode: Undefined) {
+        this.undefined = mode;
+    }
+
+    /// How whitespace around tags is treated, for templates parsed from now on.
+    public fn setSyntax(borrow mut this, syntax: Syntax) {
+        this.syntax = syntax;
+    }
+
+    /// At most `steps` statements and loop iterations per render, 0 for no limit.
+    public fn setFuel(borrow mut this, steps: u64) {
+        this.fuel = steps;
+    }
+
+    /// A value every template sees by `name`, below the render's context.
+    public fn addGlobal(borrow mut this, name: StringView, value: Value) -> Result<void, AllocError> =>
+        this.globals.set(name, value);
+
+    /// Adds or replaces the filter `name`.
+    public fn addFilter(borrow mut this, name: StringView, filter: Box<dyn Filter>) -> Result<void, AllocError> {
+        for (i in 0..this.filters.length) {
+            if (this.filters[i].name.view() == name) {
+                this.filters[i].filter = filter;
+                return Ok();
+            }
+        }
+        this.filters.push(NamedFilter { name: String.from(name)?, filter: filter })?;
+        return Ok();
+    }
+
+    /// Adds or replaces the test `name`.
+    public fn addTest(borrow mut this, name: StringView, test: Box<dyn Test>) -> Result<void, AllocError> {
+        for (i in 0..this.tests.length) {
+            if (this.tests[i].name.view() == name) {
+                this.tests[i].test = test;
+                return Ok();
+            }
+        }
+        this.tests.push(NamedTest { name: String.from(name)?, test: test })?;
+        return Ok();
+    }
+
+    /// Adds or replaces the function `name`.
+    public fn addFunction(borrow mut this, name: StringView, function: Box<dyn Function>) -> Result<void, AllocError> {
+        for (i in 0..this.functions.length) {
+            if (this.functions[i].name.view() == name) {
+                this.functions[i].function = function;
+                return Ok();
+            }
+        }
+        this.functions.push(NamedFunction { name: String.from(name)?, function: function })?;
+        return Ok();
+    }
+
+    /// Parses `source` as the template `name`, replacing one of that name.
+    public fn addTemplate(borrow mut this, name: StringView, source: StringView) -> Result<void, TemplateError> {
+        let program = parse(name, oom(String.from(source))?, this.syntax)?;
+        let shared = oom(Arc.create(program))?;
+        for (i in 0..this.templates.length) {
+            if (this.templates[i].get().templateName() == name) {
+                this.templates[i] = shared;
+                return Ok();
+            }
+        }
+        oom(this.templates.push(shared))?;
+        return Ok();
+    }
+
+    /// Takes away the template `name`.
+    public fn removeTemplate(borrow mut this, name: StringView) {
+        for (i in 0..this.templates.length) {
+            if (this.templates[i].get().templateName() == name) {
+                let _ = this.templates.remove(i);
+                return;
+            }
+        }
+    }
+
+    /// The template `name`: one added, or else the loader's, which is parsed and kept.
+    public fn loadTemplate(borrow mut this, name: StringView) -> Result<Template, TemplateError> {
+        match (this.added(name)) {
+            Some(p) => { return Ok(Template { program: p }); }
+            null => {}
+        }
+        let program = this.fromLoader(name)?;
+        oom(this.templates.push(program.clone()))?;
+        return Ok(Template { program: program });
+    }
+
+    /// The template `name`, added or from the loader; one from the loader is parsed again on each call.
+    public fn template(borrow this, name: StringView) -> Result<Template, TemplateError> {
+        match (this.added(name)) {
+            Some(p) => { return Ok(Template { program: p }); }
+            null => {}
+        }
+        return Ok(Template { program: this.fromLoader(name)? });
+    }
+
+    fn added(borrow this, name: StringView) -> (Arc<Program>)? {
+        for (i in 0..this.templates.length) {
+            if (this.templates[i].get().templateName() == name) {
+                return Some(this.templates[i].clone());
+            }
+        }
+        return null;
+    }
+
+    fn fromLoader(borrow this, name: StringView) -> Result<Arc<Program>, TemplateError> {
+        match (borrow this.loader) {
+            Some(l) => {
+                match (l.load(name)?) {
+                    Some(source) => {
+                        let program = parse(name, source, this.syntax)?;
+                        return oom(Arc.create(program));
+                    }
+                    null => {}
+                }
+            }
+            null => {}
+        }
+        var e = TemplateError.create(ErrorKind.TemplateNotFound, "template ");
+        let _ = e.detail.append(name);
+        let _ = e.detail.append(" does not exist");
+        return Err(e);
+    }
+
+    /// Renders the template `name` with `context`, a map of the names it sees.
+    public fn render(borrow this, name: StringView, context: borrow Value) -> Result<String, TemplateError> {
+        let t = this.template(name)?;
+        return this.renderTemplate(t, context);
+    }
+
+    /// Renders a template.
+    public fn renderTemplate(
+        borrow this,
+        template: borrow Template,
+        context: borrow Value,
+    ) -> Result<String, TemplateError> {
+        var r = Renderer.create(this, context.clone());
+        var out = String.create();
+        r.renderRoot(template.program.clone(), mut out)?;
+        return Ok(out);
+    }
+
+    /// Renders `source`, a template that is not kept, as one named `<string>`.
+    public fn renderString(borrow this, source: StringView, context: borrow Value) -> Result<String, TemplateError> {
+        let program = parse("<string>", oom(String.from(source))?, this.syntax)?;
+        let t = Template { program: oom(Arc.create(program))? };
+        return this.renderTemplate(t, context);
+    }
+
+    /// The value of the expression `source` with `context`: `user.age >= 18`.
+    public fn evaluate(borrow this, source: StringView, context: borrow Value) -> Result<Value, TemplateError> {
+        var text = oom(String.from("{{ "))?;
+        oom(text.append(source))?;
+        oom(text.append(" }}"))?;
+        let program = parse("<expression>", text, this.syntax)?;
+        let p = oom(Arc.create(program))?;
+        let body = p.get().body;
+        if (body.count != 1) {
+            return Err(TemplateError.create(ErrorKind.SyntaxError, "not one expression"));
+        }
+        let s = p.get().bodies[body.start];
+        let e = p.get().stmts[s].x;
+        var r = Renderer.create(this, context.clone());
+        r.current = Some(p.clone());
+        return Ok(r.eval(p.get(), e)?);
+    }
+}
+
+/// A call's arguments: positional, then named.
+public struct Arguments {
+    positional: Vector<Value>;
+    names: Vector<String>;
+    values: Vector<Value>;
+
+    /// No arguments.
+    public fn create() -> Arguments =>
+        Arguments {
+            positional: Vector<Value>.create(),
+            names: Vector<String>.create(),
+            values: Vector<Value>.create(),
+        };
+
+    /// How many positional arguments.
+    public fn count(borrow this) -> usize => this.positional.length;
+
+    /// The positional argument `i`, if given.
+    public fn at(borrow this, i: usize) -> (borrow(this) Value)? {
+        if (i < this.positional.length) {
+            return Some(borrow this.positional[i]);
+        }
+        return null;
+    }
+
+    /// The named argument `name`, if given.
+    public fn named(borrow this, name: StringView) -> (borrow(this) Value)? {
+        for (i in 0..this.names.length) {
+            if (this.names[i].view() == name) {
+                return Some(borrow this.values[i]);
+            }
+        }
+        return null;
+    }
+
+    /// Argument `i`, given by position or as `name`.
+    public fn get(borrow this, i: usize, name: StringView) -> (borrow(this) Value)? {
+        match (this.at(i)) {
+            Some(v) => { return Some(v); }
+            null => { return this.named(name); }
+        }
+    }
+
+    /// How many named arguments.
+    public fn namedCount(borrow this) -> usize => this.names.length;
+
+    /// The name of named argument `i`.
+    public fn nameAt(borrow this, i: usize) -> StringView => this.names[i].view();
+
+    /// The value of named argument `i`.
+    public fn namedAt(borrow this, i: usize) -> borrow(this) Value => borrow this.values[i];
+
+    /// Adds a positional argument.
+    public fn push(borrow mut this, value: Value) -> Result<void, AllocError> => this.positional.push(value);
+
+    /// Adds a named argument.
+    public fn pushNamed(borrow mut this, name: StringView, value: Value) -> Result<void, AllocError> {
+        this.names.push(String.from(name)?)?;
+        match (this.values.push(value)) {
+            Ok => { return Ok(); }
+            Err(e) => {
+                let _ = this.names.pop();
+                return Err(e);
+            }
+        }
+    }
+}
+
+/// `r`, with running out of memory as a `TemplateError`.
+fn oom<T>(r: Result<T, AllocError>) -> Result<T, TemplateError> {
+    match (r) {
+        Ok(v) => { return Ok(v); }
+        Err(e) => { return Err(TemplateError.create(ErrorKind.OutOfMemory, "")); }
+    }
+}

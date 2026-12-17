@@ -1,0 +1,662 @@
+// Values: what a template's expressions compute. Lists, maps and strings are shared through `Arc`, so a `set`, a
+// loop's variable or a macro's argument does not copy them.
+
+import json.JsonValue;
+import json.JsonNumber;
+
+/// A value in a template.
+public enum Value {
+    /// A name or attribute that is not there.
+    Undefined,
+    None,
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+    Str(Text),
+    List(Arc<Vector<Value>>),
+    Map(Arc<ValueMap>),
+    /// A macro, a `caller`, or a template's `super`.
+    Macro(Arc<MacroValue>),
+    /// A `namespace()`, whose attributes `set` may change.
+    Namespace(Arc<Mutex<ValueMap>>),
+    /// A `for` loop's `loop`.
+    Loop(Arc<LoopValue>),
+    /// An item of `groupby`'s result: `[grouper, list]`, whose attributes are `grouper` and `list`.
+    Group(Arc<Vector<Value>>),
+    /// A function by its name: a built-in one, or one the environment has.
+    Function(Arc<String>),
+}
+
+/// A string value; `safe` when it is not to be escaped again.
+public struct Text {
+    text: Arc<String>;
+    safe: bool;
+
+    /// The text.
+    public fn view(borrow this) -> StringView => this.text.get().view();
+
+    /// Whether it is marked safe.
+    public fn isSafe(borrow this) -> bool => this.safe;
+}
+
+/// A map from values (usually strings) to values, in the order the keys were first put.
+public struct ValueMap {
+    keys: Vector<Value>;
+    values: Vector<Value>;
+
+    /// An empty map.
+    public fn create() -> ValueMap => ValueMap { keys: Vector<Value>.create(), values: Vector<Value>.create() };
+
+    /// How many entries.
+    public fn length(borrow this) -> usize => this.keys.length;
+
+    /// The key of entry `i`.
+    public fn keyAt(borrow this, i: usize) -> borrow(this) Value => borrow this.keys[i];
+
+    /// The value of entry `i`.
+    public fn valueAt(borrow this, i: usize) -> borrow(this) Value => borrow this.values[i];
+
+    /// The index of `key`, if it is there.
+    public fn find(borrow this, key: borrow Value) -> usize? {
+        for (i in 0..this.keys.length) {
+            if (Values.equal(this.keys[i], key)) {
+                return Some(i);
+            }
+        }
+        return null;
+    }
+
+    /// The index of the string key `key`, if it is there.
+    public fn findText(borrow this, key: StringView) -> usize? {
+        for (i in 0..this.keys.length) {
+            match (borrow this.keys[i]) {
+                Value.Str(t) => {
+                    if (t.view() == key) {
+                        return Some(i);
+                    }
+                }
+                _ => {}
+            }
+        }
+        return null;
+    }
+
+    /// The value of the string key `key`.
+    public fn get(borrow this, key: StringView) -> (borrow(this) Value)? {
+        let i = this.findText(key) ?? { return null; };
+        return Some(borrow this.values[i]);
+    }
+
+    /// Puts `value` at `key`, replacing an old value in its place.
+    public fn put(borrow mut this, key: Value, value: Value) -> Result<void, AllocError> {
+        match (this.find(key)) {
+            Some(i) => { this.values[i] = value; }
+            null => {
+                this.keys.push(key)?;
+                match (this.values.push(value)) {
+                    Ok => {}
+                    Err(e) => {
+                        let _ = this.keys.pop();
+                        return Err(e);
+                    }
+                }
+            }
+        }
+        return Ok();
+    }
+
+    /// Puts `value` at the string `key`.
+    public fn set(borrow mut this, key: StringView, value: Value) -> Result<void, AllocError> {
+        match (this.findText(key)) {
+            Some(i) => {
+                this.values[i] = value;
+                return Ok();
+            }
+            null => { return this.put(Value.string(key)?, value); }
+        }
+    }
+
+    /// A copy, sharing the values.
+    public fn clone(borrow this) -> Result<ValueMap, AllocError> {
+        var m = ValueMap {
+            keys: Vector<Value>.withCapacity(this.keys.length)?,
+            values: Vector<Value>.withCapacity(this.keys.length)?,
+        };
+        for (i in 0..this.keys.length) {
+            m.keys.push(this.keys[i].clone())?;
+            m.values.push(this.values[i].clone())?;
+        }
+        return Ok(m);
+    }
+}
+
+impl Value {
+    /// A string.
+    public fn string(text: StringView) -> Result<Value, AllocError> =>
+        Ok(Value.Str(Text { text: Arc.create(String.from(text)?)?, safe: false }));
+
+    /// A string marked safe: it is not escaped when printed.
+    public fn safeString(text: StringView) -> Result<Value, AllocError> =>
+        Ok(Value.Str(Text { text: Arc.create(String.from(text)?)?, safe: true }));
+
+    /// A string that takes `text`.
+    public fn fromString(text: String, safe: bool) -> Result<Value, AllocError> =>
+        Ok(Value.Str(Text { text: Arc.create(text)?, safe: safe }));
+
+    /// A list that takes `items`.
+    public fn list(items: Vector<Value>) -> Result<Value, AllocError> => Ok(Value.List(Arc.create(items)?));
+
+    /// A map that takes `map`.
+    public fn map(map: ValueMap) -> Result<Value, AllocError> => Ok(Value.Map(Arc.create(map)?));
+
+    /// The value of a JSON value: objects are maps, arrays lists, numbers integers when they are whole and fit an
+    /// `i64`, floats otherwise.
+    public fn fromJson(json: borrow JsonValue) -> Result<Value, AllocError> {
+        match (json) {
+            JsonValue.Null => { return Ok(Value.None); }
+            JsonValue.Bool(b) => { return Ok(Value.Bool(*b)); }
+            JsonValue.Number(n) => {
+                match (n.asI64()) {
+                    Some(i) => {
+                        if (n.isInteger()) {
+                            return Ok(Value.Int(i));
+                        }
+                    }
+                    null => {}
+                }
+                return Ok(Value.Float(n.asF64()));
+            }
+            JsonValue.String(s) => { return Value.string(s.view()); }
+            JsonValue.Array(items) => {
+                var v = Vector<Value>.withCapacity(items.length)?;
+                for (i in 0..items.length) {
+                    v.push(Value.fromJson(items[i])?)?;
+                }
+                return Value.list(v);
+            }
+            JsonValue.Object(o) => {
+                var m = ValueMap.create();
+                for (i in 0..o.length()) {
+                    m.put(Value.string(o.keyAt(i))?, Value.fromJson(o.valueAt(i))?)?;
+                }
+                return Value.map(m);
+            }
+        }
+    }
+
+    /// Another owner of the same value; nothing is copied.
+    public fn clone(borrow this) -> Value => match (this) {
+        Value.Undefined => Value.Undefined,
+        Value.None => Value.None,
+        Value.Bool(b) => Value.Bool(*b),
+        Value.Int(i) => Value.Int(*i),
+        Value.Float(f) => Value.Float(*f),
+        Value.Str(t) => Value.Str(Text { text: t.text.clone(), safe: t.safe }),
+        Value.List(l) => Value.List(l.clone()),
+        Value.Map(m) => Value.Map(m.clone()),
+        Value.Macro(m) => Value.Macro(m.clone()),
+        Value.Namespace(n) => Value.Namespace(n.clone()),
+        Value.Loop(l) => Value.Loop(l.clone()),
+        Value.Group(g) => Value.Group(g.clone()),
+        Value.Function(f) => Value.Function(f.clone()),
+    };
+
+    /// Whether it is `Undefined`.
+    public fn isUndefined(borrow this) -> bool => match (this) {
+        Value.Undefined => true,
+        _ => false,
+    };
+
+    /// Whether it is `None`.
+    public fn isNone(borrow this) -> bool => match (this) {
+        Value.None => true,
+        _ => false,
+    };
+
+    /// Whether it counts as true in an `if`: not undefined, none, false, zero, or an empty string, list or map.
+    public fn isTrue(borrow this) -> bool => match (this) {
+        Value.Undefined => false,
+        Value.None => false,
+        Value.Bool(b) => *b,
+        Value.Int(i) => *i != 0,
+        Value.Float(f) => *f != 0.0,
+        Value.Str(t) => t.view().length != 0,
+        Value.List(l) => l.get().length != 0,
+        Value.Map(m) => m.get().length() != 0,
+        Value.Namespace(n) => true,
+        Value.Macro(m) => true,
+        Value.Loop(l) => true,
+        Value.Group(g) => true,
+        Value.Function(f) => true,
+    };
+
+    /// The text of a string value.
+    public fn text(borrow this) -> StringView? => match (this) {
+        Value.Str(t) => Some(t.view()),
+        _ => null,
+    };
+
+    /// Whether it is a string marked safe.
+    public fn isSafe(borrow this) -> bool => match (this) {
+        Value.Str(t) => t.safe,
+        _ => false,
+    };
+
+    /// The kind's name, as errors say it.
+    public fn kindName(borrow this) -> StringView => match (this) {
+        Value.Undefined => "undefined",
+        Value.None => "none",
+        Value.Bool(b) => "bool",
+        Value.Int(i) => "number",
+        Value.Float(f) => "number",
+        Value.Str(t) => "string",
+        Value.List(l) => "sequence",
+        Value.Map(m) => "map",
+        Value.Macro(m) => "macro",
+        Value.Namespace(n) => "map",
+        Value.Loop(l) => "loop",
+        Value.Group(g) => "sequence",
+        Value.Function(f) => "function",
+    };
+
+    /// The value as a number: integers and booleans as integers.
+    public fn asInt(borrow this) -> i64? => match (this) {
+        Value.Int(i) => Some(*i),
+        Value.Bool(b) => Some(if (*b) 1 else 0),
+        _ => null,
+    };
+
+    /// The value as a float, for any number.
+    public fn asFloat(borrow this) -> f64? => match (this) {
+        Value.Int(i) => Some(round<f64>(*i)),
+        Value.Float(f) => Some(*f),
+        Value.Bool(b) => Some(if (*b) 1.0 else 0.0),
+        _ => null,
+    };
+
+    /// Whether it is a number (an integer or a float; not a boolean).
+    public fn isNumber(borrow this) -> bool => match (this) {
+        Value.Int(i) => true,
+        Value.Float(f) => true,
+        _ => false,
+    };
+
+    /// How many items: a string's characters, a list's items, a map's keys.
+    public fn length(borrow this) -> usize? {
+        match (this) {
+            Value.Str(t) => {
+                var n: usize = 0;
+                for (c in t.view().chars()) {
+                    n += 1;
+                }
+                return Some(n);
+            }
+            Value.List(l) => { return Some(l.get().length); }
+            Value.Group(g) => { return Some(g.get().length); }
+            Value.Map(m) => { return Some(m.get().length()); }
+            Value.Namespace(n) => { return Some(n.get().lock().data().length()); }
+            _ => { return null; }
+        }
+    }
+
+    /// Appends the value as `{{ }}` prints it, without escaping.
+    public fn writeTo(borrow this, out: borrow mut String) -> Result<void, AllocError> {
+        match (this) {
+            Value.Undefined => {}
+            Value.None => { out.append("None")?; }
+            Value.Bool(b) => { out.append(if (*b) "True" else "False")?; }
+            Value.Int(i) => { out.appendNumber(*i)?; }
+            Value.Float(f) => { Values.writeFloat(*f, out)?; }
+            Value.Str(t) => { out.append(t.view())?; }
+            Value.Macro(m) => {
+                out.append("<macro ")?;
+                out.append(m.get().name.view())?;
+                out.append(">")?;
+            }
+            Value.Function(f) => {
+                out.append("<function ")?;
+                out.append(f.get().view())?;
+                out.append(">")?;
+            }
+            Value.Loop(l) => {
+                out.append("<loop ")?;
+                out.appendNumber(l.get().index)?;
+                out.append("/")?;
+                out.appendNumber(l.get().length)?;
+                out.append(">")?;
+            }
+            _ => { this.writeRepr(out)?; }
+        }
+        return Ok();
+    }
+
+    /// Appends the value as it is written inside a list or map: strings quoted.
+    public fn writeRepr(borrow this, out: borrow mut String) -> Result<void, AllocError> {
+        match (this) {
+            Value.Undefined => { out.append("undefined")?; }
+            Value.Str(t) => { Values.writeQuoted(t.view(), out)?; }
+            Value.List(l) => { Values.writeList(l.get(), out)?; }
+            Value.Group(l) => { Values.writeList(l.get(), out)?; }
+            Value.Map(m) => { Values.writeMap(m.get(), out)?; }
+            Value.Namespace(n) => {
+                var guard = n.get().lock();
+                Values.writeMap(guard.data(), out)?;
+            }
+            _ => { this.writeTo(out)?; }
+        }
+        return Ok();
+    }
+}
+
+/// Operations on values.
+public struct Values {
+    /// Whether `a` equals `b`: numbers by value, strings by text, lists and maps item by item.
+    public fn equal(a: borrow Value, b: borrow Value) -> bool {
+        match (a) {
+            Value.Undefined => { return b.isUndefined(); }
+            Value.None => { return b.isNone(); }
+            Value.Str(x) => {
+                match (b) {
+                    Value.Str(y) => { return x.view() == y.view(); }
+                    _ => { return false; }
+                }
+            }
+            Value.List(x) => {
+                match (b) {
+                    Value.List(y) => {
+                        let p = x.get();
+                        let q = y.get();
+                        if (p.length != q.length) {
+                            return false;
+                        }
+                        for (i in 0..p.length) {
+                            if (!Values.equal(p[i], q[i])) {
+                                return false;
+                            }
+                        }
+                        return true;
+                    }
+                    _ => { return false; }
+                }
+            }
+            Value.Map(x) => {
+                match (b) {
+                    Value.Map(y) => {
+                        let p = x.get();
+                        let q = y.get();
+                        if (p.length() != q.length()) {
+                            return false;
+                        }
+                        for (i in 0..p.length()) {
+                            match (q.find(p.keyAt(i))) {
+                                Some(j) => {
+                                    if (!Values.equal(p.valueAt(i), q.valueAt(j))) {
+                                        return false;
+                                    }
+                                }
+                                null => { return false; }
+                            }
+                        }
+                        return true;
+                    }
+                    _ => { return false; }
+                }
+            }
+            _ => {}
+        }
+        match (a.asInt()) {
+            Some(i) => {
+                match (b.asInt()) {
+                    Some(j) => { return i == j; }
+                    null => {}
+                }
+            }
+            null => {}
+        }
+        match (a.asFloat()) {
+            Some(f) => {
+                match (b.asFloat()) {
+                    Some(g) => { return f == g; }
+                    null => {}
+                }
+            }
+            null => {}
+        }
+        return false;
+    }
+
+    /// The order of `a` and `b`, below, at or above zero. Values of different kinds are ordered by kind: undefined,
+    /// none, numbers (booleans among them), strings, lists, maps, then the rest; as MiniJinja orders them.
+    public fn compare(a: borrow Value, b: borrow Value) -> i32? {
+        let ra = Values.rank(a);
+        let rb = Values.rank(b);
+        if (ra != rb) {
+            return Some(if (ra < rb) -1 else 1);
+        }
+        match (a) {
+            Value.Str(x) => {
+                match (b) {
+                    Value.Str(y) => { return Some(x.view().compare(y.view())); }
+                    _ => { return Some(0); }
+                }
+            }
+            Value.List(x) => {
+                match (b) {
+                    Value.List(y) => { return Values.compareLists(x.get(), y.get()); }
+                    _ => { return Some(0); }
+                }
+            }
+            _ => {}
+        }
+        match (a.asInt()) {
+            Some(i) => {
+                match (b.asInt()) {
+                    Some(j) => { return Some(if (i < j) -1 else if (i > j) 1 else 0); }
+                    null => {}
+                }
+            }
+            null => {}
+        }
+        match (a.asFloat()) {
+            Some(f) => {
+                let g = b.asFloat() ?? 0.0;
+                return Some(if (f < g) -1 else if (f > g) 1 else 0);
+            }
+            null => { return Some(0); }
+        }
+    }
+
+    fn compareLists(p: borrow Vector<Value>, q: borrow Vector<Value>) -> i32? {
+        var i: usize = 0;
+        while (i < p.length && i < q.length) {
+            let c = Values.compare(p[i], q[i]) ?? 0;
+            if (c != 0) {
+                return Some(c);
+            }
+            i += 1;
+        }
+        return Some(if (p.length < q.length) -1 else if (p.length > q.length) 1 else 0);
+    }
+
+    fn rank(v: borrow Value) -> u32 => match (v) {
+        Value.Undefined => 0,
+        Value.None => 1,
+        Value.Bool(b) => 2,
+        Value.Int(i) => 2,
+        Value.Float(f) => 2,
+        Value.Str(t) => 3,
+        Value.List(l) => 4,
+        Value.Group(g) => 4,
+        Value.Map(m) => 5,
+        Value.Namespace(n) => 5,
+        _ => 6,
+    };
+
+    fn writeList(items: borrow Vector<Value>, out: borrow mut String) -> Result<void, AllocError> {
+        out.append("[")?;
+        for (i in 0..items.length) {
+            if (i > 0) {
+                out.append(", ")?;
+            }
+            items[i].writeRepr(out)?;
+        }
+        return out.append("]");
+    }
+
+    /// Appends a float as Rust prints one, which MiniJinja does: the shortest digits that read back the same, with no
+    /// exponent, and `.0` after a whole number (`1.0`, `0.1`, `100000000000000000000.0`, `inf`, `NaN`).
+    public fn writeFloat(f: f64, out: borrow mut String) -> Result<void, AllocError> {
+        if (f != f) {
+            return out.append("NaN");
+        }
+        if (f == 1.0 / 0.0) {
+            return out.append("inf");
+        }
+        if (f == -1.0 / 0.0) {
+            return out.append("-inf");
+        }
+        if (f == 0.0) {
+            return out.append(if (f.bits() >> 63 != 0) "-0.0" else "0.0");
+        }
+        var scratch = String.create();
+        scratch.appendNumber(f)?;
+        // ECMAScript's layout: digits, a point, and an exponent after `e`.
+        var digits = [0u8; 32];
+        var count: usize = 0;
+        var whole: isize = -1;
+        var exponent: isize = 0;
+        let s = scratch.bytes();
+        var i: usize = 0;
+        if (s[0] == '-') {
+            out.append("-")?;
+            i = 1;
+        }
+        while (i < s.length) {
+            let b = s[i];
+            if (b == '.') {
+                whole = truncate<isize>(count);
+            } else if (b == 'e') {
+                var sign: isize = 1;
+                i += 1;
+                if (i < s.length && (s[i] == '+' || s[i] == '-')) {
+                    if (s[i] == '-') {
+                        sign = -1;
+                    }
+                    i += 1;
+                }
+                var e: isize = 0;
+                while (i < s.length) {
+                    e = e * 10 + ((s[i] - '0') as isize);
+                    i += 1;
+                }
+                exponent = sign * e;
+                break;
+            } else if (count < digits.length) {
+                digits[count] = b;
+                count += 1;
+            }
+            i += 1;
+        }
+        if (whole < 0) {
+            whole = truncate<isize>(count);
+        }
+        var first: usize = 0;
+        while (first < count && digits[first] == '0') {
+            first += 1;
+            whole -= 1;
+        }
+        while (count > first && digits[count - 1] == '0') {
+            count -= 1;
+        }
+        let d = digits[first..count];
+        let length = truncate<isize>(d.length);
+        let point = whole + exponent; // the value is 0.d × 10^point
+        var text = String.create();
+        if (point <= 0) {
+            text.append("0.")?;
+            var z = point;
+            while (z < 0) {
+                text.append("0")?;
+                z += 1;
+            }
+            text.appendUtf8(d)?;
+        } else if (point >= length) {
+            text.appendUtf8(d)?;
+            var z = length;
+            while (z < point) {
+                text.append("0")?;
+                z += 1;
+            }
+            text.append(".0")?;
+        } else {
+            let p = truncate<usize>(point);
+            text.appendUtf8(d[..p])?;
+            text.append(".")?;
+            text.appendUtf8(d[p..])?;
+        }
+        return out.append(text.view());
+    }
+
+    /// Appends `text` in double quotes, with `\` before `"` and `\`, and escapes for control characters.
+    public fn writeQuoted(text: StringView, out: borrow mut String) -> Result<void, AllocError> {
+        out.append("\"")?;
+        for (c in text.chars()) {
+            let v = c.value;
+            if (v == '"') {
+                out.append("\\\"")?;
+            } else if (v == '\\') {
+                out.append("\\\\")?;
+            } else if (v == '\n') {
+                out.append("\\n")?;
+            } else if (v == '\r') {
+                out.append("\\r")?;
+            } else if (v == '\t') {
+                out.append("\\t")?;
+            } else if (v < 0x20 || v == 0x7F) {
+                out.append("\\u{")?;
+                out.appendHex(v as u64, 1, false)?;
+                out.append("}")?;
+            } else {
+                let _ = out.appendChar(v)?;
+            }
+        }
+        return out.append("\"");
+    }
+
+    fn writeMap(m: borrow ValueMap, out: borrow mut String) -> Result<void, AllocError> {
+        out.append("{")?;
+        for (i in 0..m.length()) {
+            if (i > 0) {
+                out.append(", ")?;
+            }
+            m.keyAt(i).writeRepr(out)?;
+            out.append(": ")?;
+            m.valueAt(i).writeRepr(out)?;
+        }
+        return out.append("}");
+    }
+
+    /// Appends `text` with HTML's special characters escaped as MiniJinja does: `&amp;`, `&lt;`, `&gt;`, `&quot;`,
+    /// `&#x27;` and `&#x2f;`.
+    public fn escapeHtml(text: StringView, out: borrow mut String) -> Result<void, AllocError> {
+        let b = text.bytes();
+        var from: usize = 0;
+        for (i in 0..b.length) {
+            let r: StringView = match (b[i]) {
+                '&' => "&amp;",
+                '<' => "&lt;",
+                '>' => "&gt;",
+                '"' => "&quot;",
+                '\'' => "&#x27;",
+                '/' => "&#x2f;",
+                _ => "",
+            };
+            if (r.length != 0) {
+                out.append(text[from..i])?;
+                out.append(r)?;
+                from = i + 1;
+            }
+        }
+        return out.append(text[from..]);
+    }
+}

@@ -1,0 +1,1128 @@
+// Template cases: each `### name` has options, a JSON context, one or more templates (the first is rendered), and
+// after tools/oracle has run, MiniJinja's output or error kind. `nl` after a template's name adds a final newline.
+### text only
+@@ template main
+Hello, world.
+### text with trailing newline
+@@ template main nl
+Hello
+### keep trailing newline
+@@ options keep_trailing_newline
+@@ template main nl
+Hello
+### variable
+@@ context {"name": "World"}
+@@ template main
+Hello {{ name }}!
+### undefined prints nothing
+@@ template main
+[{{ missing }}]
+### undefined semistrict
+@@ options semistrict
+@@ template main
+[{{ missing }}]
+### undefined semistrict in if
+@@ options semistrict
+@@ template main
+{% if missing %}yes{% else %}no{% endif %}
+### undefined strict in if
+@@ options strict
+@@ template main
+{% if missing %}yes{% else %}no{% endif %}
+### undefined strict defined test
+@@ options strict
+@@ template main
+{{ missing is defined }}
+### undefined attribute of undefined
+@@ template main
+[{{ missing.attr }}]
+### attribute of none
+@@ context {"x": null}
+@@ template main
+[{{ x.attr }}]
+### undefined lenient loop
+@@ template main
+{% for x in missing %}{{ x }}{% else %}empty{% endfor %}
+### undefined semistrict loop
+@@ options semistrict
+@@ template main
+{% for x in missing %}{{ x }}{% endfor %}
+### integers
+@@ template main
+{{ 1 }} {{ -2 }} {{ 1_000 }} {{ 9223372036854775807 }}
+### floats
+@@ template main
+{{ 1.0 }} {{ 0.1 }} {{ 1.5e3 }} {{ 1e20 }} {{ 1e-7 }} {{ 0.1 + 0.2 }} {{ 2.5e-3 }}
+### big float
+@@ template main
+{{ 1e100 }}
+### booleans and none
+@@ template main
+{{ true }} {{ false }} {{ none }} {{ True }} {{ None }}
+### strings
+@@ template main
+{{ "double" }} {{ 'single' }} {{ "a\"b" }} {{ 'it\'s' }} {{ "tab\there" }} {{ "\u00e9" }}
+### adjacent strings
+@@ template main
+{{ "a" "b" 'c' }}
+### list literal
+@@ template main
+{{ [1, 2, "three", none, true] }}
+### map literal
+@@ template main
+{{ {"a": 1, "b": [2, 3]} }}
+### tuple literal
+@@ template main
+{{ (1, 2) }} {{ (1,) }} {{ () }}
+### nested list
+@@ template main
+{{ [[1], [2, [3]]] }}
+### list repr escaping
+@@ template main
+{{ ["a\"b", "c\\d", "e\nf"] }}
+### list in html
+@@ options html
+@@ template main
+{{ ["<a>", 'x'] }}
+### float in list
+@@ template main
+{{ [1.0, 2.5] }}
+### addition
+@@ template main
+{{ 1 + 2 }} {{ 1 + 2.5 }} {{ "a" + "b" }} {{ [1] + [2] }}
+### subtraction and multiplication
+@@ template main
+{{ 5 - 7 }} {{ 3 * 4 }} {{ 2.5 * 2 }} {{ "ab" * 3 }}
+### division
+@@ template main
+{{ 7 / 2 }} {{ 6 / 3 }} {{ 7 // 2 }} {{ -7 // 2 }} {{ 7.5 // 2 }}
+### modulo
+@@ template main
+{{ 7 % 3 }} {{ -7 % 3 }} {{ 7 % -3 }} {{ 7.5 % 2 }}
+### power
+@@ template main
+{{ 2 ** 10 }} {{ 2.0 ** 3 }} {{ 2 ** 3 ** 2 }} {{ 2 ** 0.5 }}
+### power negative exponent
+@@ template main
+{{ 2 ** -1 }}
+### division by zero
+@@ template main
+{{ 1 // 0 }}
+### float division by zero
+@@ template main
+{{ 1 / 0 }}
+### modulo by zero
+@@ template main
+{{ 1 % 0 }}
+### add string and int
+@@ template main
+{{ "a" + 1 }}
+### precedence
+@@ template main
+{{ 1 + 2 * 3 }} {{ (1 + 2) * 3 }} {{ 2 * 3 ** 2 }} {{ -2 ** 2 }} {{ 10 - 2 - 3 }} {{ 1 + 2 ~ 3 * 2 }}
+### concat
+@@ template main
+{{ "a" ~ 1 ~ none ~ true ~ [1] }}
+### concat undefined
+@@ template main
+[{{ "a" ~ missing ~ "b" }}]
+### comparisons
+@@ template main
+{{ 1 < 2 }} {{ 2 <= 2 }} {{ 3 > 4 }} {{ 3 >= 4 }} {{ 1 == 1.0 }} {{ "a" != "b" }} {{ "a" < "b" }}
+### compare lists
+@@ template main
+{{ [1, 2] < [1, 3] }} {{ [1, 2] == [1, 2] }} {{ [1] < [1, 0] }}
+### compare string and int
+@@ template main
+{{ "a" < 1 }}
+### equality of mixed
+@@ template main
+{{ 1 == "1" }} {{ none == none }} {{ true == 1 }} {{ {"a": 1} == {"a": 1} }}
+### in operator
+@@ context {"items": [1, 2, 3], "map": {"k": 1}}
+@@ template main
+{{ 2 in items }} {{ 5 in items }} {{ "k" in map }} {{ "ell" in "hello" }} {{ 5 not in items }}
+### logic
+@@ template main
+{{ true and false }} {{ true or false }} {{ not true }} {{ not 0 }} {{ 1 and 2 }} {{ 0 or "x" }} {{ none or 0 }}
+### logic precedence
+@@ template main
+{{ not 1 == 2 }} {{ true or false and false }} {{ not none is none }}
+### conditional expression
+@@ template main
+{{ "yes" if true else "no" }} {{ "yes" if false else "no" }} [{{ "yes" if false }}]
+### nested conditional
+@@ context {"n": 5}
+@@ template main
+{{ "small" if n < 3 else "medium" if n < 10 else "large" }}
+### attribute and item
+@@ context {"user": {"name": "Ann", "tags": ["a", "b"], "meta": {"x": 1}}}
+@@ template main
+{{ user.name }} {{ user["name"] }} {{ user.tags[1] }} {{ user.tags.0 }} {{ user.meta.x }} [{{ user.nope }}]
+### negative index
+@@ context {"items": [1, 2, 3]}
+@@ template main
+{{ items[-1] }} [{{ items[10] }}]
+### string index
+@@ template main
+{{ "hello"[1] }} {{ "hello"[-1] }}
+### slices
+@@ context {"items": [0, 1, 2, 3, 4, 5]}
+@@ template main
+{{ items[1:3] }} {{ items[:2] }} {{ items[4:] }} {{ items[::2] }} {{ items[::-1] }} {{ items[-2:] }} {{ items[5:1:-2] }}
+### string slices
+@@ template main
+{{ "hello"[1:3] }} {{ "hello"[::-1] }} {{ "héllo"[1:] }}
+### autoescape by name
+@@ context {"s": "<b>&\"'/"}
+@@ template page.html
+{{ s }}
+### no autoescape by name
+@@ context {"s": "<b>&\"'/"}
+@@ template page.txt
+{{ s }}
+### safe filter
+@@ context {"s": "<b>"}
+@@ template page.html
+{{ s|safe }} {{ s|e }} {{ s|escape|escape }}
+### escape filter without autoescape
+@@ context {"s": "<b>"}
+@@ template main
+{{ s|escape }}
+### concat keeps escaping
+@@ context {"s": "<b>"}
+@@ template page.html
+{{ s ~ "<i>" }} {{ s|safe ~ "<i>"|safe }}
+### numbers in html
+@@ template page.html
+{{ 1 }} {{ 1.5 }} {{ none }} {{ true }}
+### if elif else
+@@ context {"n": 2}
+@@ template main
+{% if n == 1 %}one{% elif n == 2 %}two{% elif n == 3 %}three{% else %}many{% endif %}
+### if truthiness
+@@ template main
+{% if [] %}a{% endif %}{% if {} %}b{% endif %}{% if "" %}c{% endif %}{% if 0 %}d{% endif %}{% if 0.0 %}e{% endif %}{% if none %}f{% endif %}{% if [0] %}g{% endif %}{% if " " %}h{% endif %}
+### for loop
+@@ context {"items": ["a", "b", "c"]}
+@@ template main
+{% for x in items %}{{ loop.index }}{{ loop.index0 }}{{ loop.revindex }}{{ loop.revindex0 }}{{ x }}{% if loop.first %}F{% endif %}{% if loop.last %}L{% endif %}{{ loop.length }};{% endfor %}
+### for over map
+@@ context {"m": {"b": 2, "a": 1}}
+@@ template main
+{% for k in m %}{{ k }}={{ m[k] }};{% endfor %}
+### for over items
+@@ context {"m": {"b": 2, "a": 1}}
+@@ template main
+{% for k, v in m|items %}{{ k }}={{ v }};{% endfor %}
+### for over string
+@@ template main
+{% for c in "héllo" %}{{ c }}-{% endfor %}
+### for unpack
+@@ context {"pairs": [[1, "a"], [2, "b"]]}
+@@ template main
+{% for n, s in pairs %}{{ n }}{{ s }}{% endfor %}
+### for unpack parens
+@@ context {"pairs": [[1, "a"], [2, "b"]]}
+@@ template main
+{% for (n, s) in pairs %}{{ n }}{{ s }}{% endfor %}
+### for unpack wrong length
+@@ context {"pairs": [[1, "a", 3]]}
+@@ template main
+{% for n, s in pairs %}{{ n }}{% endfor %}
+### for else
+@@ template main
+{% for x in [] %}{{ x }}{% else %}nothing{% endfor %}
+### for filter
+@@ template main
+{% for x in range(10) if x is odd %}{{ x }}{{ loop.index }}{% if not loop.last %},{% endif %}{% endfor %}
+### for break continue
+@@ template main
+{% for x in range(10) %}{% if x == 2 %}{% continue %}{% endif %}{% if x == 5 %}{% break %}{% endif %}{{ x }}{% endfor %}
+### loop prev next
+@@ template main
+{% for x in [1, 2, 3] %}[{{ loop.previtem }}|{{ loop.nextitem }}]{% endfor %}
+### loop cycle
+@@ template main
+{% for x in range(5) %}{{ loop.cycle("odd", "even") }} {% endfor %}
+### loop changed
+@@ template main
+{% for x in [1, 1, 2, 2, 1] %}{% if loop.changed(x) %}{{ x }}{% endif %}{% endfor %}
+### nested loops
+@@ template main
+{% for a in [1, 2] %}{% for b in [3, 4] %}{{ a }}{{ b }}{{ loop.index }} {% endfor %}{{ loop.index }}|{% endfor %}
+### loop depth
+@@ template main
+{% for a in [1] %}{{ loop.depth }}{{ loop.depth0 }}{% endfor %}
+### recursive loop
+@@ context {"tree": [{"name": "a", "children": [{"name": "b", "children": []}, {"name": "c", "children": [{"name": "d", "children": []}]}]}]}
+@@ template main
+{% for item in tree recursive %}<{{ item.name }}{{ loop.depth }}{% if item.children %}{{ loop(item.children) }}{% endif %}>{% endfor %}
+### loop variable scope
+@@ template main
+{% set x = 1 %}{% for i in [5] %}{% set x = i %}{{ x }}{% endfor %}{{ x }}
+### loop variable after loop
+@@ template main
+{% for i in [1, 2] %}{% endfor %}[{{ i }}]
+### set
+@@ template main
+{% set x = 42 %}{{ x }}{% set a, b = 1, 2 %}{{ a }}{{ b }}
+### set tuple from list
+@@ template main
+{% set a, b = [3, 4] %}{{ a }}-{{ b }}
+### set block
+@@ template main
+{% set body %}Hello <b>{{ 1 + 1 }}</b>{% endset %}[{{ body }}]
+### set block html
+@@ template page.html
+{% set body %}<b>x</b>{% endset %}{{ body }}
+### set block filter
+@@ template main
+{% set body | upper %}hello{% endset %}{{ body }}
+### set in if leaks
+@@ template main
+{% if true %}{% set x = 1 %}{% endif %}{{ x }}
+### with
+@@ template main
+{% with a = 1, b = 2 %}{{ a + b }}{% endwith %}[{{ a }}]
+### namespace
+@@ template main
+{% set ns = namespace(count=0) %}{% for i in range(3) %}{% set ns.count = ns.count + i %}{% endfor %}{{ ns.count }}
+### namespace from map
+@@ template main
+{% set ns = namespace({"a": 1}) %}{{ ns.a }}
+### assign attribute of non namespace
+@@ template main
+{% set x = {"a": 1} %}{% set x.a = 2 %}{{ x.a }}
+### whitespace minus
+@@ template main
+a   {{- 1 -}}   b
+### whitespace minus newlines
+@@ template main nl
+<ul>
+  {%- for x in [1, 2] %}
+  <li>{{ x }}</li>
+  {%- endfor %}
+</ul>
+### trim blocks
+@@ options trim_blocks
+@@ template main nl
+{% for x in [1, 2] %}
+{{ x }}
+{% endfor %}
+done
+### lstrip blocks
+@@ options lstrip_blocks
+@@ template main nl
+<ul>
+    {% for x in [1, 2] %}
+    <li>{{ x }}</li>
+    {% endfor %}
+</ul>
+### trim and lstrip
+@@ options trim_blocks lstrip_blocks
+@@ template main nl
+<ul>
+    {% for x in [1, 2] %}
+    <li>{{ x }}</li>
+    {% endfor %}
+</ul>
+### lstrip plus
+@@ options lstrip_blocks
+@@ template main nl
+  {%+ if true %}x{% endif %}
+### comment
+@@ template main
+a{# a comment #}b{# multi
+line #}c
+### comment whitespace
+@@ template main
+a  {#- c -#}  b
+### raw
+@@ template main
+{% raw %}{{ not parsed }} {% if %}{% endraw %}
+### raw whitespace
+@@ template main
+[{% raw -%}   x   {%- endraw %}]
+### macro
+@@ template main
+{% macro hello(name, greeting="Hi") %}{{ greeting }}, {{ name }}!{% endmacro %}{{ hello("Ann") }} {{ hello("Bob", greeting="Yo") }} {{ hello(name="Cy", greeting="Hey") }}
+### macro html
+@@ template page.html
+{% macro b(x) %}<b>{{ x }}</b>{% endmacro %}{{ b("<i>") }}
+### macro too many args
+@@ template main
+{% macro m(a) %}{{ a }}{% endmacro %}{{ m(1, 2) }}
+### macro missing arg
+@@ template main
+{% macro m(a, b) %}[{{ a }}|{{ b }}]{% endmacro %}{{ m(1) }}
+### macro unknown kwarg
+@@ template main
+{% macro m(a) %}{{ a }}{% endmacro %}{{ m(b=2) }}
+### macro recursion
+@@ template main
+{% macro count(n) %}{{ n }}{% if n > 0 %}{{ count(n - 1) }}{% endif %}{% endmacro %}{{ count(3) }}
+### macro sees outer
+@@ context {"site": "S"}
+@@ template main
+{% set x = 5 %}{% macro m() %}{{ x }}{{ site }}{% endmacro %}{{ m() }}
+### macro default uses earlier param
+@@ template main
+{% macro m(a, b=a * 2) %}{{ a }}{{ b }}{% endmacro %}{{ m(3) }}
+### call block
+@@ template main
+{% macro wrap(tag) %}<{{ tag }}>{{ caller() }}</{{ tag }}>{% endmacro %}{% call wrap("p") %}inside{% endcall %}
+### call block with args
+@@ template main
+{% macro each(items) %}{% for i in items %}{{ caller(i) }}{% endfor %}{% endmacro %}{% call(x) each([1, 2]) %}[{{ x }}]{% endcall %}
+### caller html
+@@ template page.html
+{% macro wrap() %}<div>{{ caller() }}</div>{% endmacro %}{% call wrap() %}<b>{{ "<" }}</b>{% endcall %}
+### filter block
+@@ template main
+{% filter upper %}hello {{ "world" }}{% endfilter %}
+### filter block chain
+@@ template main
+{% filter upper|replace("L", "_") %}hello{% endfilter %}
+### extends
+@@ template child
+{% extends "base" %}{% block title %}Child{% endblock %}{% block body %}Body {{ super() }}{% endblock %}
+@@ template base
+<title>{% block title %}Base{% endblock %}</title><main>{% block body %}base body{% endblock %}</main>
+### extends three levels
+@@ template c
+{% extends "b" %}{% block x %}C({{ super() }}){% endblock %}
+@@ template b
+{% extends "a" %}{% block x %}B({{ super() }}){% endblock %}
+@@ template a
+[{% block x %}A{% endblock %}]
+### extends ignores outside text
+@@ template child
+before{% extends "base" %}after{% block b %}x{% endblock %}
+@@ template base
+<{% block b %}{% endblock %}>
+### extends variable
+@@ context {"layout": "base"}
+@@ template child
+{% extends layout %}{% block b %}v{% endblock %}
+@@ template base
+[{% block b %}{% endblock %}]
+### extends set visible
+@@ template child
+{% extends "base" %}{% set title = "T" %}{% block b %}{{ title }}{% endblock %}
+@@ template base
+{{ title }}|{% block b %}{% endblock %}
+### nested blocks
+@@ template child
+{% extends "base" %}{% block inner %}I{% endblock %}
+@@ template base
+{% block outer %}<{% block inner %}i{% endblock %}>{% endblock %}
+### super without parent
+@@ template main
+{% block a %}{{ super() }}{% endblock %}
+### block in plain template
+@@ template main
+a{% block x %}b{% endblock %}c{% block y %}d{% endblock y %}
+### extends missing
+@@ template main
+{% extends "nope" %}
+### block in loop
+@@ template main
+{% for i in [1, 2] %}{% block b %}{{ i }}{% endblock %}{% endfor %}
+### include
+@@ context {"name": "N"}
+@@ template main
+<{% include "part" %}>
+@@ template part
+part {{ name }}
+### include sees locals
+@@ template main
+{% for x in [1, 2] %}{% include "part" %}{% endfor %}
+@@ template part
+[{{ x }}]
+### include missing
+@@ template main
+{% include "nope" %}
+### include ignore missing
+@@ template main
+a{% include "nope" ignore missing %}b
+### include list
+@@ template main
+{% include ["nope", "part"] %}
+@@ template part
+found
+### include with context
+@@ template main
+{% include "part" with context %}
+@@ template part
+p
+### include extends
+@@ template main
+<{% include "child" %}>
+@@ template child
+{% extends "base" %}{% block b %}C{% endblock %}
+@@ template base
+[{% block b %}B{% endblock %}]
+### include set does not leak
+@@ template main
+{% include "part" %}[{{ y }}]
+@@ template part
+{% set y = 1 %}
+### include autoescape by name
+@@ context {"s": "<"}
+@@ template main.txt
+{{ s }}{% include "part.html" %}
+@@ template part.html
+{{ s }}
+### import
+@@ template main
+{% import "macros" as m %}{{ m.hello("A") }}{{ m.value }}
+@@ template macros
+{% macro hello(n) %}hi {{ n }}{% endmacro %}{% set value = 3 %}
+### from import
+@@ template main
+{% from "macros" import hello, bye as b %}{{ hello("A") }} {{ b() }}
+@@ template macros
+{% macro hello(n) %}hi {{ n }}{% endmacro %}{% macro bye() %}bye{% endmacro %}
+### import missing
+@@ template main
+{% import "nope" as m %}
+### import macro uses module variable
+@@ template main
+{% import "macros" as m %}{{ m.show() }}
+@@ template macros
+{% set v = "module" %}{% macro show() %}{{ v }}{% endmacro %}
+### syntax error unclosed
+@@ template main
+{{ 1 + }}
+### syntax error unknown tag
+@@ template main
+{% frobnicate %}
+### syntax error unclosed block
+@@ template main
+{% if true %}x
+### syntax error end tag
+@@ template main
+{% endif %}
+### syntax error unclosed string
+@@ template main
+{{ "abc }}
+### syntax error unclosed comment
+@@ template main
+{# abc
+### syntax error mismatched endblock
+@@ template main
+{% block a %}{% endblock b %}
+### syntax error duplicate block
+@@ template main
+{% block a %}{% endblock %}{% block a %}{% endblock %}
+### unknown filter
+@@ template main
+{{ 1|nope }}
+### unknown test
+@@ template main
+{{ 1 is nope }}
+### unknown function
+@@ template main
+{{ nope() }}
+### call a string
+@@ template main
+{{ "x"() }}
+### unknown method
+@@ template main
+{{ "x".upper() }}
+### map method
+@@ context {"m": {"a": 1}}
+@@ template main
+{{ m.items() }}
+### upper lower
+@@ template main
+{{ "Hello Wörld"|upper }} {{ "Hello Wörld"|lower }}
+### title capitalize
+@@ template main
+{{ "hello wORLD foo-bar it's"|title }} {{ "hELLO wORLD"|capitalize }}
+### trim
+@@ template main
+[{{ "  x y  "|trim }}] [{{ "xxhixx"|trim("x") }}]
+### replace
+@@ template main
+{{ "aaa"|replace("a", "b") }} {{ "aaa"|replace("a", "b", 2) }} {{ "abc"|replace("", "-") }}
+### split
+@@ template main
+{{ "a,b,,c"|split(",") }} {{ "  a  b c "|split }} {{ "a,b,c"|split(",", 1) }}
+### lines
+@@ template main
+{{ "a\nb\r\nc\n"|lines }}
+### length
+@@ context {"m": {"a": 1, "b": 2}}
+@@ template main
+{{ [1, 2, 3]|length }} {{ "héllo"|length }} {{ m|length }} {{ [1]|count }}
+### length of int
+@@ template main
+{{ 5|length }}
+### join
+@@ template main
+{{ [1, 2, 3]|join }} {{ [1, 2, 3]|join(", ") }} {{ ["a"]|join("-") }}
+### join attribute
+@@ context {"users": [{"n": "a"}, {"n": "b"}]}
+@@ template main
+{{ users|join(", ", attribute="n") }}
+### join html
+@@ template page.html
+{{ ["<a>", "b"|safe]|join("<br>") }}
+### first last
+@@ template main
+{{ [1, 2, 3]|first }} {{ [1, 2, 3]|last }} {{ "abc"|first }} {{ "abc"|last }} [{{ []|first }}]
+### min max
+@@ template main
+{{ [3, 1, 2]|min }} {{ [3, 1, 2]|max }} {{ ["b", "A", "c"]|min }} {{ ["b", "A", "c"]|max }} [{{ []|min }}]
+### min max attribute
+@@ context {"users": [{"age": 30}, {"age": 20}]}
+@@ template main
+{{ users|min(attribute="age") }} {{ (users|max(attribute="age")).age }}
+### sum
+@@ context {"items": [{"p": 1.5}, {"p": 2}]}
+@@ template main
+{{ [1, 2, 3]|sum }} {{ items|sum(attribute="p") }} {{ [1, 2]|sum(start=10) }} {{ []|sum }}
+### sort
+@@ template main
+{{ [3, 1, 2]|sort }} {{ [3, 1, 2]|sort(reverse=true) }} {{ ["b", "A", "c"]|sort }} {{ ["b", "A", "c"]|sort(case_sensitive=true) }}
+### sort attribute
+@@ context {"users": [{"n": "b", "a": 2}, {"n": "a", "a": 1}, {"n": "c", "a": 1}]}
+@@ template main
+{% for u in users|sort(attribute="a") %}{{ u.n }}{% endfor %} {% for u in users|sort(attribute="n", reverse=true) %}{{ u.n }}{% endfor %}
+### sort mixed
+@@ template main
+{{ [1, "a"]|sort }}
+### dictsort
+@@ context {"m": {"b": 1, "a": 3, "C": 2}}
+@@ template main
+{{ m|dictsort }} {{ m|dictsort(by="value") }} {{ m|dictsort(reverse=true) }} {{ m|dictsort(case_sensitive=true) }}
+### items
+@@ context {"m": {"b": 1, "a": 3}}
+@@ template main
+{{ m|items }}
+### reverse
+@@ template main
+{{ [1, 2, 3]|reverse }} {{ "abc"|reverse }}
+### unique
+@@ template main
+{{ [1, 2, 1, 3, 2]|unique }} {{ ["a", "A", "b"]|unique }} {{ ["a", "A", "b"]|unique(case_sensitive=true) }}
+### list filter
+@@ template main
+{{ "abc"|list }} {{ {"a": 1}|list }}
+### map filter
+@@ context {"users": [{"n": "a"}, {"n": "b"}, {}]}
+@@ template main
+{{ ["a", "b"]|map("upper")|list }} {{ users|map(attribute="n")|list }} {{ users|map(attribute="n", default="?")|join }} {{ [1, 2]|map("string")|join("+") }}
+### select reject
+@@ template main
+{{ range(10)|select("odd")|list }} {{ range(10)|reject("odd")|list }} {{ [0, 1, "", "a"]|select|list }} {{ range(10)|select("divisibleby", 3)|list }} {{ [1, 5, 9]|select("gt", 4)|list }}
+### selectattr
+@@ context {"users": [{"n": "a", "on": true}, {"n": "b", "on": false}, {"n": "c", "age": 5}]}
+@@ template main
+{{ users|selectattr("on")|map(attribute="n")|join }} {{ users|rejectattr("on")|map(attribute="n")|join }} {{ users|selectattr("age", "defined")|map(attribute="n")|join }} {{ users|selectattr("n", "eq", "b")|map(attribute="n")|join }}
+### groupby
+@@ context {"users": [{"c": "x", "n": 1}, {"c": "y", "n": 2}, {"c": "x", "n": 3}]}
+@@ template main
+{% for g in users|groupby("c") %}{{ g.grouper }}:{% for u in g.list %}{{ u.n }}{% endfor %};{% endfor %}
+### groupby unpack
+@@ context {"users": [{"c": "x", "n": 1}, {"c": "y", "n": 2}]}
+@@ template main
+{% for grouper, list in users|groupby("c") %}{{ grouper }}{{ list|length }};{% endfor %}
+### batch
+@@ template main
+{{ range(5)|batch(2)|list }} {{ range(5)|batch(2, "x")|list }}
+### slice filter
+@@ template main
+{{ range(7)|slice(3)|list }} {{ range(7)|slice(3, "x")|list }}
+### round
+@@ template main
+{{ 2.5|round }} {{ 3.14159|round(2) }} {{ 2|round }} {{ -2.5|round }}
+### abs int float
+@@ template main
+{{ -3|abs }} {{ (-3)|abs }} {{ -2.5|abs }} {{ "42"|int }} {{ 3.9|int }} {{ "3.5"|float }} {{ 2|float }} {{ true|int }}
+### int of bad string
+@@ template main
+{{ "x"|int }}
+### bool string
+@@ template main
+{{ 0|bool }} {{ "a"|bool }} {{ 5|string }} {{ [1]|string }}
+### default
+@@ context {"e": "", "z": 0}
+@@ template main
+{{ missing|default("d") }} {{ e|default("d") }} {{ e|default("d", true) }} {{ z|d(7, boolean=true) }} [{{ missing|default }}]
+### default none
+@@ context {"n": null}
+@@ template main
+{{ n|default("d") }}
+### attr filter
+@@ context {"u": {"name": "x"}}
+@@ template main
+{{ u|attr("name") }}
+### indent
+@@ template main nl
+{{ "a\nb\n\nc"|indent }}
+{{ "a\nb"|indent(2, true) }}
+{{ "a\n\nb"|indent(2, blank=true) }}
+### tojson
+@@ context {"v": {"a": [1, 2.5, "x<y>&'z\"", null, true]}}
+@@ template main
+{{ v|tojson }}
+### tojson indent
+@@ context {"v": {"a": [1, 2], "b": {}}}
+@@ template main
+{{ v|tojson(indent=2) }}
+### tojson html
+@@ template page.html
+<script>var x = {{ "</script>"|tojson }};</script>
+### urlencode
+@@ template main
+{{ "a b&c/d?é"|urlencode }} {{ {"a": "x y", "b": 1}|urlencode }}
+### format
+@@ template main
+{{ "%s is %d years"|format("Ann", 30) }} {{ "100%%"|format }}
+### tests
+@@ context {"n": 4, "s": "x", "l": [1], "m": {}}
+@@ template main
+{{ n is even }} {{ n is odd }} {{ n is number }} {{ n is integer }} {{ 1.5 is float }} {{ s is string }} {{ l is sequence }} {{ m is mapping }} {{ l is iterable }} {{ none is none }} {{ true is boolean }} {{ n is divisibleby(2) }} {{ n is divisibleby 3 }}
+### tests negation
+@@ template main
+{{ 1 is not even }} {{ missing is not defined }} {{ missing is undefined }}
+### tests comparison
+@@ template main
+{{ 3 is eq 3 }} {{ 3 is ne 3 }} {{ 3 is lt 4 }} {{ 3 is le 3 }} {{ 3 is gt 4 }} {{ 3 is ge 3 }} {{ 3 is in [1, 3] }} {{ 3 is ==(3) }}
+### tests string
+@@ template main
+{{ "hello" is startingwith "he" }} {{ "hello" is endingwith("lo") }} {{ "abc" is lower }} {{ "ABC" is upper }}
+### tests filter test
+@@ template main
+{{ "upper" is filter }} {{ "nope" is filter }} {{ "odd" is test }} {{ "nope" is test }}
+### tests true false
+@@ template main
+{{ true is true }} {{ 1 is true }} {{ false is false }} {{ 0 is false }}
+### safe test
+@@ template main
+{{ "x"|safe is safe }} {{ "x" is safe }}
+### range
+@@ template main
+{{ range(3) }} {{ range(1, 4) }} {{ range(10, 0, -3) }} {{ range(0) }}
+### range step zero
+@@ template main
+{{ range(1, 2, 0) }}
+### dict
+@@ template main
+{{ dict(a=1, b="x") }} {{ dict() }}
+### truthiness in filter chain
+@@ template main
+{{ (none or [])|length }}
+### filter after negation
+@@ template main
+{{ -1|abs }} {{ - 2|abs }}
+### filter on call result
+@@ template main
+{{ range(3)|join("") }}
+### test binds tighter than and
+@@ template main
+{{ 1 is odd and 2 is even }}
+### string concat plus
+@@ context {"a": "x"}
+@@ template main
+{{ a + "y" }}
+### attribute on integer
+@@ template main
+[{{ (1).foo }}]
+### map with int keys
+@@ template main
+{{ {1: "a", 2: "b"}[1] }}
+### deep loop index
+@@ template main
+{% for i in range(3) %}{% for j in range(2) %}{{ loop.index }}{% endfor %}{{ loop.index }} {% endfor %}
+### empty template
+@@ template main
+
+### only whitespace control
+@@ template main
+{%- if true -%}  x  {%- endif -%}
+### set and print same line
+@@ template main
+{% set x = "a" ~ "b" %}{{ x|upper }}{{ x }}
+### complex expression
+@@ context {"users": [{"name": "Ann", "age": 31, "admin": true}, {"name": "Bob", "age": 17, "admin": false}]}
+@@ template main
+{% for u in users %}{{ u.name|upper }} ({{ "adult" if u.age >= 18 else "minor" }}){% if u.admin %} *{% endif %}{% if not loop.last %}, {% endif %}{% endfor %}
+### html page
+@@ options html
+@@ context {"title": "A & B", "items": ["<x>", "y"]}
+@@ template main
+<h1>{{ title }}</h1><ul>{% for i in items %}<li>{{ i }}</li>{% endfor %}</ul>
+### undefined in arithmetic
+@@ template main
+{{ missing + 1 }}
+### none in arithmetic
+@@ template main
+{{ none + 1 }}
+### compare undefined
+@@ template main
+{{ missing == none }} {{ missing is none }}
+### length of undefined
+@@ template main
+{{ missing|length }}
+### upper of undefined
+@@ template main
+[{{ missing|upper }}]
+### string multiplication
+@@ template main
+{{ "-" * 5 }}
+### list multiplication
+@@ template main
+{{ [1] * 3 }}
+### iterate integer
+@@ template main
+{% for x in 5 %}{{ x }}{% endfor %}
+### iterate none
+@@ template main
+{% for x in none %}{{ x }}{% endfor %}
+### nested macro call html
+@@ template page.html
+{% macro inner(x) %}<i>{{ x }}</i>{% endmacro %}{% macro outer(x) %}<b>{{ inner(x) }}</b>{% endmacro %}{{ outer("&") }}
+### macro varargs
+@@ template main
+{% macro m() %}{{ varargs }}{% endmacro %}{{ m(1, 2) }}
+### macro kwargs
+@@ template main
+{% macro m() %}{{ kwargs }}{% endmacro %}{{ m(a=1) }}
+### macro printed
+@@ template main
+{% macro m() %}{% endmacro %}{{ m }}
+### loop printed
+@@ template main
+{% for x in [1] %}{{ loop }}{% endfor %}
+### namespace printed
+@@ template main
+{{ namespace(a=1) }}
+### autoescape tag
+@@ template main
+{% autoescape true %}{{ "<" }}{% endautoescape %}{{ "<" }}
+### do tag
+@@ template main
+{% set ns = namespace(a=1) %}{% do ns.a %}x
+### chained comparison
+@@ template main
+{{ 1 < 2 < 3 }} {{ 3 > 2 > 1 }}
+### is not with no arg
+@@ template main
+{{ 3 is not none }}
+### deep recursion
+@@ template main
+{% macro r(n) %}{{ r(n + 1) }}{% endmacro %}{{ r(0) }}
+### replace with count
+@@ template main
+{{ "aaa"|replace("a", "b", 2) }}
+### join with attribute
+@@ context {"users": [{"n": "a"}]}
+@@ template main
+{{ users|join(", ", attribute="n") }}
+### sum with attribute
+@@ template main
+{{ [1]|sum(attribute="x") }}
+### sort keyword positional
+@@ template main
+{{ [1]|sort(true) }}
+### do tag unknown
+@@ template main
+{% do 1 %}
+### modulo negative float
+@@ template main
+{{ -7.5 % 2 }} {{ 7.5 % -2 }}
+### compare kinds
+@@ template main
+{{ none < 1 }} {{ 1 < "a" }} {{ "a" < [1] }} {{ [1] < {} }} {{ true < 2 }}
+### sort kinds
+@@ template main
+{{ ["b", 2, none, [1], 1.5, "a"]|sort }}
+### groupby attributes
+@@ context {"users": [{"c": "x", "n": 1}]}
+@@ template main
+{% for g in users|groupby("c") %}{{ g.grouper }}{{ g.list|length }}{{ g[0] }}{{ g }}{% endfor %}
+### loop index printed
+@@ template main
+{% for x in [1, 2] %}{{ loop }}{% endfor %}
+### negative literal filters
+@@ template main
+{{ -3|abs }} {{ -(3|abs) }} {{ -[1]|length }}
+### include sets visible to includer
+@@ template main
+{% include "part" %}{{ y }}{% for i in [1] %}{% include "part" %}{% endfor %}{{ y }}
+@@ template part
+{% set y = (y or 0) + 1 %}
+### macro default from closure
+@@ template main
+{% set d = 4 %}{% macro m(a=d) %}{{ a }}{% endmacro %}{{ m() }}{{ m(1) }}
+### super in nested include
+@@ template main
+{% extends "base" %}{% block b %}[{{ super() }}]{% endblock %}
+@@ template base
+<{% block b %}base{% endblock %}>
+### chained comparison three
+@@ template main
+{{ 1 < 2 < 3 < 4 }} {{ 1 < 3 < 2 }} {{ 1 == 1 != 2 }}
+### attribute of none in if
+@@ context {"x": null}
+@@ template main
+{% if x.y %}a{% else %}b{% endif %}
+### item of none
+@@ context {"x": null}
+@@ template main
+[{{ x[0] }}]
+### float formatting
+@@ template main
+{{ 3.0 }} {{ 1.0e15 }} {{ 1.0e16 }} {{ 1.0e17 }} {{ 123456789.125 }} {{ 0.000001 }} {{ -0.0 }} {{ 1.5e-10 }}
+### float int equality in map
+@@ template main
+{{ {1: "a"}[1.0] }}
+### string comparison unicode
+@@ template main
+{{ "é" > "z" }} {{ "a" < "B" }}
+### escape safe string
+@@ template page.html
+{{ "<b>"|safe|e }} {{ "<b>"|e|safe }}
+### whitespace minus with newlines in tags
+@@ template main
+{{-
+  "x"
+-}}
+### set multiline expression
+@@ template main
+{% set x = [
+  1,
+  2,
+] %}{{ x }}
+### line numbers in errors
+@@ template main
+a
+b
+{{ 1 // 0 }}
+### for with loop.length after filter
+@@ template main
+{% for x in range(6) if x > 2 %}{{ loop.length }}{% endfor %}
+### loop changed multiple
+@@ template main
+{% for x in [[1, 2], [1, 2], [1, 3]] %}{% if loop.changed(x[0], x[1]) %}{{ x }}{% endif %}{% endfor %}
+### cycle in nested loop
+@@ template main
+{% for a in [1, 2] %}{% for b in [1, 2, 3] %}{{ loop.cycle("x", "y") }}{% endfor %}{% endfor %}
+### is defined attribute
+@@ context {"u": {"a": 1}}
+@@ template main
+{{ u.a is defined }} {{ u.b is defined }} {{ u.b is undefined }}
+### default with undefined attribute
+@@ context {"u": {}}
+@@ template main
+{{ u.name|default("anon") }}
+### length of string unicode
+@@ template main
+{{ "日本語"|length }} {{ "日本語"|upper }} {{ "ÉCOLE"|lower }}
+### reverse of list in loop
+@@ template main
+{% for x in [1, 2, 3]|reverse %}{{ x }}{% endfor %}
+### dictsort pairs in loop
+@@ context {"m": {"b": 2, "a": 1}}
+@@ template main
+{% for k, v in m|dictsort %}{{ k }}{{ v }}{% endfor %}
+### namespace in macro
+@@ template main
+{% set ns = namespace(n=0) %}{% macro inc() %}{% set ns.n = ns.n + 1 %}{% endmacro %}{{ inc() }}{{ inc() }}{{ ns.n }}
+### macro caller default
+@@ template main
+{% macro m() %}{{ caller is defined }}{% endmacro %}{{ m() }}{% call m() %}{% endcall %}
+### import with context
+@@ context {"g": "G"}
+@@ template main
+{% import "lib" as l with context %}{{ l.show() }}
+@@ template lib
+{% macro show() %}[{{ g }}]{% endmacro %}
+### import without context
+@@ context {"g": "G"}
+@@ template main
+{% import "lib" as l %}{{ l.show() }}
+@@ template lib
+{% macro show() %}[{{ g }}]{% endmacro %}
+### extends inside if
+@@ context {"x": true}
+@@ template main
+{% if x %}{% extends "base" %}{% endif %}{% block b %}C{% endblock %}
+@@ template base
+[{% block b %}B{% endblock %}]
+### block scoped variable
+@@ template main
+{% extends "base" %}{% block b %}{% for i in [1, 2] %}{{ i }}{% endfor %}{% endblock %}
+@@ template base
+{% block b %}{% endblock %}
+### self referencing block twice
+@@ template main
+{% block a %}x{% endblock %}{% block a2 %}y{% endblock %}
+### required block
+@@ template main
+{% block a required %}{% endblock %}z
+### whitespace in tags
+@@ template main
+{%if true%}{{1}}{%endif%}
+### filter with keyword only
+@@ context {"items": [{"a": 2}, {"a": 1}]}
+@@ template main
+{{ (items|sort(attribute="a"))[0].a }}
+### test with filter result
+@@ template main
+{{ [1, 2]|length is even }}
+### not in with filter
+@@ template main
+{{ 3 not in [1, 2]|list }}
+### conditional without else in loop
+@@ template main
+{% for x in [1, 2, 3] %}{{ x if x is odd }}{% endfor %}
+### string escapes in output html
+@@ template page.html
+{{ "\"quoted\"" }} {{ 'a&b' }}
+### numbers as strings
+@@ template main
+{{ "1" ~ 2 }} {{ 1 ~ "" }} {{ 2.0 ~ "" }}
+### urlencode safe chars
+@@ template main
+{{ "a/b-c_d.e~f g"|urlencode }}
+### tojson types
+@@ template main
+{{ none|tojson }} {{ true|tojson }} {{ 1.5|tojson }} {{ "a"|tojson }} {{ []|tojson }} {{ {}|tojson }}
+### trim chars
+@@ template main
+[{{ "--a-b--"|trim("-") }}] [{{ "\t x \n"|trim }}]
+### split no match
+@@ template main
+{{ "abc"|split("x") }} {{ ""|split }} {{ ""|split(",") }}
+### batch fill
+@@ template main
+{% for row in range(5)|batch(3, "-") %}{{ row|join }}|{% endfor %}
+### slice columns
+@@ template main
+{% for col in range(10)|slice(3) %}{{ col|join }}|{% endfor %}
+### first of map
+@@ context {"m": {"x": 1, "y": 2}}
+@@ template main
+{{ m|first }} {{ m|last }}
+### min max strings case
+@@ template main
+{{ ["B", "a", "C"]|min }} {{ ["B", "a", "C"]|max }}
+### unique attribute
+@@ context {"u": [{"c": "a"}, {"c": "A"}, {"c": "b"}]}
+@@ template main
+{{ u|unique(attribute="c")|map(attribute="c")|join }}
+### select no args
+@@ template main
+{{ [none, 0, 1, false, "x"]|select|list }} {{ [none, 0, 1]|reject|list }}
+### selectattr test with argument
+@@ context {"u": [{"a": 1}, {"a": 5}, {"a": 10}]}
+@@ template main
+{{ u|selectattr("a", "gt", 3)|map(attribute="a")|join(",") }} {{ u|rejectattr("a", "in", [1, 10])|map(attribute="a")|join }}
+### map with filter args
+@@ template main
+{{ ["a b", "c d"]|map("replace", " ", "_")|join(",") }}
+### indent first
+@@ template main
+{{ "x\ny"|indent(width=3, first=true) }}
+### int of padded string
+@@ template main
+{{ "  12  "|int }}
+### int of exponent string
+@@ template main
+{{ "1e3"|int }}
+### int of negative float
+@@ template main
+{{ -1.9|int }} {{ "-1.9"|int }}
+### float of inf
+@@ template main
+{{ "inf"|float }}
+### float of padded
+@@ template main
+{{ " 1.5 "|float }}
+### round methods
+@@ template main
+{{ 2.567|round(1) }} {{ 1234.5|round(-2) }}
+### string filter on safe
+@@ template page.html
+{{ "<b>"|safe|string }}
+### bool of strings
+@@ template main
+{{ "False"|bool }} {{ ""|bool }} {{ []|bool }}
+### dict function update
+@@ template main
+{{ dict({"a": 1}, b=2) }}
+### namespace attribute missing
+@@ template main
+{% set ns = namespace() %}[{{ ns.x }}]
+### range negative
+@@ template main
+{{ range(-3) }} {{ range(-3, 0) }} {{ range(5, 0, -2) }}
+### debug function exists
+@@ template main
+{{ debug is defined }}
+### items of non map
+@@ template main
+{{ [1]|items }}
+### length of none
+@@ template main
+{{ none|length }}
+### upper of number
+@@ template main
+{{ 5|upper }}
+### attribute lookup on string
+@@ template main
+[{{ "abc".length }}]
+### call macro with too many kwargs
+@@ template main
+{% macro m(a, b=2) %}{{ a }}{{ b }}{% endmacro %}{{ m(1, b=3) }}{{ m(a=5) }}
+### macro duplicate argument
+@@ template main
+{% macro m(a) %}{{ a }}{% endmacro %}{{ m(1, a=2) }}
+### recursive loop depth
+@@ context {"t": [{"c": [{"c": []}]}]}
+@@ template main
+{% for n in t recursive %}{{ loop.depth }}{{ loop(n.c) }}{% endfor %}
+### for over range with else and filter none
+@@ template main
+{% for x in range(3) if x > 5 %}{{ x }}{% else %}none{% endfor %}
+### set overrides context
+@@ context {"x": 1}
+@@ template main
+{{ x }}{% set x = 2 %}{{ x }}
+### with scoping
+@@ template main
+{% set a = 1 %}{% with a = 2 %}{{ a }}{% set a = 3 %}{{ a }}{% endwith %}{{ a }}
+### extends with with
+@@ template main
+{% extends "base" %}{% block b %}{% with v = 1 %}{{ v }}{% endwith %}{% endblock %}
+@@ template base
+{% block b %}{% endblock %}
+### empty for body
+@@ template main
+{% for x in [1, 2] %}{% endfor %}done
+### deep nesting of ifs
+@@ template main
+{% if true %}{% if true %}{% if true %}{% if true %}deep{% endif %}{% endif %}{% endif %}{% endif %}
+### string with braces
+@@ template main
+{{ "{{ not a tag }}" }} {{ "}}" }}
+### map literal with nested braces
+@@ template main
+{{ {"a": {"b": 1}} }}
+### trailing comma in calls and lists
+@@ template main
+{{ [1, 2,] }} {{ dict(a=1,) }} {{ (1, 2,) }}
+### unary plus
+@@ template main
+{{ +3 }} {{ +-3 }} {{ --3 }}
+### not with parentheses
+@@ template main
+{{ not (1 and 0) }}
+### is not defined on chain
+@@ template main
+{{ missing.x is not defined }}

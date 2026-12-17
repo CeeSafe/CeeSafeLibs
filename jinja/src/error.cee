@@ -1,0 +1,160 @@
+// Errors: what went wrong, in which template, on which line.
+
+/// What kind of error; the names are MiniJinja's `ErrorKind`s.
+public enum ErrorKind {
+    /// The template's text is not a template.
+    SyntaxError,
+    /// An undefined value used where the undefined behaviour forbids it.
+    UndefinedError,
+    /// An operation that the values do not support: `1 + "a"`, a division by zero.
+    InvalidOperation,
+    /// No template by that name.
+    TemplateNotFound,
+    UnknownFilter,
+    UnknownTest,
+    UnknownFunction,
+    UnknownMethod,
+    /// A call without an argument it needs.
+    MissingArgument,
+    /// A call with more arguments than it takes.
+    TooManyArguments,
+    /// An `include` whose name is not a string or a list of strings.
+    BadInclude,
+    /// A `super()` with no block above it.
+    UnknownBlock,
+    /// `for a, b in …` over an item that is not a sequence of two.
+    CannotUnpack,
+    /// A value that cannot be written as JSON (`tojson`).
+    BadSerialization,
+    /// More steps than the fuel the environment allows.
+    OutOfFuel,
+    OutOfMemory,
+}
+
+impl ErrorKind {
+    /// The kind's name: `SyntaxError`, `UndefinedError`, ...
+    public fn name(this) -> StringView => match (this) {
+        ErrorKind.SyntaxError => "SyntaxError",
+        ErrorKind.UndefinedError => "UndefinedError",
+        ErrorKind.InvalidOperation => "InvalidOperation",
+        ErrorKind.TemplateNotFound => "TemplateNotFound",
+        ErrorKind.UnknownFilter => "UnknownFilter",
+        ErrorKind.UnknownTest => "UnknownTest",
+        ErrorKind.UnknownFunction => "UnknownFunction",
+        ErrorKind.UnknownMethod => "UnknownMethod",
+        ErrorKind.MissingArgument => "MissingArgument",
+        ErrorKind.TooManyArguments => "TooManyArguments",
+        ErrorKind.BadInclude => "BadInclude",
+        ErrorKind.UnknownBlock => "UnknownBlock",
+        ErrorKind.CannotUnpack => "CannotUnpack",
+        ErrorKind.BadSerialization => "BadSerialization",
+        ErrorKind.OutOfFuel => "OutOfFuel",
+        ErrorKind.OutOfMemory => "OutOfMemory",
+    };
+
+    /// What it means, in words.
+    public fn message(this) -> StringView => match (this) {
+        ErrorKind.SyntaxError => "syntax error",
+        ErrorKind.UndefinedError => "undefined value",
+        ErrorKind.InvalidOperation => "invalid operation",
+        ErrorKind.TemplateNotFound => "template not found",
+        ErrorKind.UnknownFilter => "unknown filter",
+        ErrorKind.UnknownTest => "unknown test",
+        ErrorKind.UnknownFunction => "unknown function",
+        ErrorKind.UnknownMethod => "unknown method",
+        ErrorKind.MissingArgument => "missing argument",
+        ErrorKind.TooManyArguments => "too many arguments",
+        ErrorKind.BadInclude => "could not include template",
+        ErrorKind.UnknownBlock => "unknown block",
+        ErrorKind.CannotUnpack => "cannot unpack",
+        ErrorKind.BadSerialization => "could not serialize to JSON",
+        ErrorKind.OutOfFuel => "engine ran out of fuel",
+        ErrorKind.OutOfMemory => "out of memory",
+    };
+}
+
+/// An error, with where it happened.
+public struct TemplateError {
+    public kind: ErrorKind;
+    /// The template's name; empty when no template was being read.
+    name: String;
+    /// The line, from 1; 0 when not known.
+    public line: u32;
+    detail: String;
+
+    /// An error of `kind` with `detail`, not yet placed in a template.
+    public fn create(kind: ErrorKind, detail: StringView) -> TemplateError {
+        var d = String.create();
+        let _ = d.append(detail);
+        return TemplateError { kind: kind, name: String.create(), line: 0, detail: d };
+    }
+
+    /// The template's name.
+    public fn templateName(borrow this) -> StringView => this.name.view();
+
+    /// The detail, such as the name that was not defined.
+    public fn detailText(borrow this) -> StringView => this.detail.view();
+
+    /// Appends `undefined value: x is undefined (in index.html line 3)`.
+    public fn describe(borrow this, out: borrow mut String) -> Result<void, AllocError> {
+        out.append(this.kind.message())?;
+        if (this.detail.length != 0) {
+            out.append(": ")?;
+            out.append(this.detail.view())?;
+        }
+        if (this.name.length != 0 || this.line != 0) {
+            out.append(" (in ")?;
+            out.append(this.name.view())?;
+            if (this.line != 0) {
+                out.append(" line ")?;
+                out.appendNumber(this.line)?;
+            }
+            out.append(")")?;
+        }
+        return Ok();
+    }
+
+    /// Appends the description, then the template's line and a caret under its start, as a debug page shows it.
+    public fn describeWithSource(borrow this, source: StringView, out: borrow mut String) -> Result<void, AllocError> {
+        this.describe(out)?;
+        if (this.line == 0) {
+            return Ok();
+        }
+        var n: u32 = 1;
+        for (line in source.split("\n")) {
+            if (n == this.line) {
+                out.append("\n  ")?;
+                out.appendNumber(n)?;
+                out.append(" | ")?;
+                out.append(line)?;
+                break;
+            }
+            n += 1;
+        }
+        return Ok();
+    }
+}
+
+/// What a step of parsing or rendering gives when it fails.
+enum Fail {
+    @from Memory(AllocError),
+    @from Error(TemplateError),
+}
+
+impl Fail {
+    @into
+    fn toError(this) -> TemplateError => match (this) {
+        Fail.Memory(e) => TemplateError.create(ErrorKind.OutOfMemory, ""),
+        Fail.Error(e) => e,
+    };
+}
+
+/// A failure of `kind` with `detail`.
+fn fail(kind: ErrorKind, detail: StringView) -> Fail => Fail.Error(TemplateError.create(kind, detail));
+
+/// A failure of `kind` whose detail is `a` then `b`.
+fn fail2(kind: ErrorKind, a: StringView, b: StringView) -> Fail {
+    var e = TemplateError.create(kind, a);
+    let _ = e.detail.append(b);
+    return Fail.Error(e);
+}

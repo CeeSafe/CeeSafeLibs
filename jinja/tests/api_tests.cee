@@ -1,0 +1,240 @@
+// The API around the templates: a host's filters, tests, functions and loader, errors, fuel, and the filters that
+// MiniJinja keeps in minijinja-contrib (`truncate`, `wordcount`), which the table cannot check.
+
+struct Money {}
+
+impl Filter for Money {
+    fn apply(borrow this, state: borrow State, value: borrow Value, args: borrow Arguments) -> Result<Value, TemplateError> {
+        let cents = value.asInt() ?? { return Err(TemplateError.create(ErrorKind.InvalidOperation, "not cents")); };
+        var s = String.from("$")!;
+        s.appendNumber(cents / 100)!;
+        s.append(".")!;
+        if (cents % 100 < 10) {
+            s.append("0")!;
+        }
+        s.appendNumber(cents % 100)!;
+        return Ok(Value.fromString(s, false)!);
+    }
+}
+
+struct Positive {}
+
+impl Test for Positive {
+    fn check(borrow this, state: borrow State, value: borrow Value, args: borrow Arguments) -> Result<bool, TemplateError> =>
+        Ok((value.asInt() ?? 0) > 0);
+}
+
+struct CsrfField {}
+
+impl Function for CsrfField {
+    fn call(borrow this, state: borrow State, args: borrow Arguments) -> Result<Value, TemplateError> {
+        let token = state.lookup("token");
+        var s = String.from("<input type=\"hidden\" name=\"_token\" value=\"")!;
+        token.writeTo(mut s)!;
+        s.append("\">")!;
+        return Ok(Value.fromString(s, true)!);
+    }
+}
+
+struct Views {
+    names: Vector<String>;
+    sources: Vector<String>;
+}
+
+impl TemplateLoader for Views {
+    fn load(borrow this, name: StringView) -> Result<String?, TemplateError> {
+        for (k in 0..this.names.length) {
+            if (this.names[k].view() == name) {
+                return Ok(Some(String.from(this.sources[k].view())!));
+            }
+        }
+        return Ok(null);
+    }
+}
+
+fn context(pairs: Slice<StringView>) -> Value {
+    var m = ValueMap.create();
+    var k: usize = 0;
+    while (k + 1 < pairs.length) {
+        m.set(pairs[k], Value.string(pairs[k + 1])!)!;
+        k += 2;
+    }
+    return Value.map(m)!;
+}
+
+fn render(env: borrow Environment, source: StringView, ctx: borrow Value) -> String {
+    match (env.renderString(source, ctx)) {
+        Ok(s) => { return s; }
+        Err(e) => {
+            var d = String.from("error: ")!;
+            e.describe(mut d)!;
+            return d;
+        }
+    }
+}
+
+@test
+fn hostFilterTestAndFunction() -> Result<void, TestFailure> {
+    var env = Environment.create();
+    env.addFilter("money", Box.create(Money {})!)!;
+    env.addTest("positive", Box.create(Positive {})!)!;
+    env.addFunction("csrf_field", Box.create(CsrfField {})!)!;
+    env.setAutoEscape(AutoEscape.Html);
+    let ctx = context(["token", "a<b"][..]);
+    Check.equalText("$12.05", render(borrow env, "{{ 1205|money }}", borrow ctx).view())?;
+    Check.equalText("True False", render(borrow env, "{{ 3 is positive }} {{ -3 is positive }}", borrow ctx).view())?;
+    Check.equalText("<input type=\"hidden\" name=\"_token\" value=\"a<b\">",
+        render(borrow env, "{{ csrf_field() }}", borrow ctx).view())?;
+    Check.equalText("True True", render(borrow env, "{{ 'money' is filter }} {{ csrf_field is defined }}", borrow ctx).view())?;
+    return Ok();
+}
+
+@test
+fn loaderAndAddedTemplates() -> Result<void, TestFailure> {
+    var env = Environment.create();
+    var views = Views { names: Vector<String>.create(), sources: Vector<String>.create() };
+    views.names.push(String.from("layouts.app")!)!;
+    views.sources.push(String.from("<main>{% block content %}{% endblock %}</main>")!)!;
+    views.names.push(String.from("users.index")!)!;
+    views.sources.push(String.from("{% extends 'layouts.app' %}{% block content %}{{ name }}{% endblock %}")!)!;
+    env.setLoader(Box.create(views)!);
+    let ctx = context(["name", "Ann"][..]);
+    Check.equalText("<main>Ann</main>", env.render("users.index", borrow ctx)!.view())?;
+    // An added template takes the place of the loader's.
+    env.addTemplate("layouts.app", "[{% block content %}{% endblock %}]")!;
+    Check.equalText("[Ann]", env.render("users.index", borrow ctx)!.view())?;
+    let t = env.loadTemplate("users.index")!;
+    Check.equalText("users.index", t.name())?;
+    Check.equalText("[Ann]", env.renderTemplate(borrow t, borrow ctx)!.view())?;
+    match (env.render("nope", borrow ctx)) {
+        Ok(s) => { return Check.isTrue(false, "a missing template renders"); }
+        Err(e) => { return Check.equalText("TemplateNotFound", e.kind.name()); }
+    }
+}
+
+@test
+fn errorsSayWhere() -> Result<void, TestFailure> {
+    var env = Environment.create();
+    let source = "line one\n{% for x in items %}\n{{ x // 0 }}\n{% endfor %}";
+    var items = Vector<Value>.create();
+    items.push(Value.Int(1))!;
+    var m = ValueMap.create();
+    m.set("items", Value.list(items)!)!;
+    let ctx = Value.map(m)!;
+    match (env.renderString(source, borrow ctx)) {
+        Ok(s) => { return Check.isTrue(false, "division by zero renders"); }
+        Err(e) => {
+            Check.equalText("InvalidOperation", e.kind.name())?;
+            Check.equalU64(3, e.line as u64)?;
+            Check.equalText("<string>", e.templateName())?;
+            var d = String.create();
+            e.describeWithSource(source, mut d)!;
+            Check.equalText("invalid operation: division by zero (in <string> line 3)\n  3 | {{ x // 0 }}", d.view())?;
+        }
+    }
+    match (env.addTemplate("bad.html", "a\n{% if %}")) {
+        Ok => { return Check.isTrue(false, "a bad template is added"); }
+        Err(e) => {
+            Check.equalText("SyntaxError", e.kind.name())?;
+            Check.equalText("bad.html", e.templateName())?;
+            return Check.equalU64(2, e.line as u64);
+        }
+    }
+}
+
+@test
+fn undefinedBehaviours() -> Result<void, TestFailure> {
+    var env = Environment.create();
+    let ctx = context([][..]);
+    Check.equalText("[]", render(borrow env, "[{{ nope }}]", borrow ctx).view())?;
+    env.setUndefined(Undefined.SemiStrict);
+    Check.equalText("no", render(borrow env, "{% if nope %}yes{% else %}no{% endif %}", borrow ctx).view())?;
+    Check.isTrue(render(borrow env, "{{ nope }}", borrow ctx).view().startsWith("error: undefined value"), "printing")?;
+    env.setUndefined(Undefined.Strict);
+    return Check.isTrue(render(borrow env, "{% if nope %}{% endif %}", borrow ctx).view().startsWith("error: undefined"), "if");
+}
+
+@test
+fn fuelStopsLongRenders() -> Result<void, TestFailure> {
+    var env = Environment.create();
+    env.setFuel(1000);
+    let ctx = context([][..]);
+    Check.equalText("error: engine ran out of fuel (in <string> line 1)",
+        render(borrow env, "{% for i in range(100000) %}{{ i }}{% endfor %}", borrow ctx).view())?;
+    return Check.equalText("0123", render(borrow env, "{% for i in range(4) %}{{ i }}{% endfor %}", borrow ctx).view());
+}
+
+@test
+fn deepRecursionIsAnError() -> Result<void, TestFailure> {
+    var env = Environment.create();
+    let ctx = context([][..]);
+    let r = render(borrow env, "{% macro r(n) %}{{ r(n + 1) }}{% endmacro %}{{ r(0) }}", borrow ctx);
+    return Check.isTrue(r.view().contains("recursion limit exceeded"), "recursion");
+}
+
+@test
+fn evaluateAnExpression() -> Result<void, TestFailure> {
+    var env = Environment.create();
+    let ctx = context(["name", "ann"][..]);
+    let v = env.evaluate("name|upper ~ '!'", borrow ctx)!;
+    Check.equalText("ANN!", v.text() ?? "")?;
+    let b = env.evaluate("1 + 2 == 3", borrow ctx)!;
+    return Check.isTrue(b.isTrue(), "1 + 2 == 3");
+}
+
+@test
+fn truncateAndWordcount() -> Result<void, TestFailure> {
+    var env = Environment.create();
+    let ctx = context([][..]);
+    Check.equalText("foo...", render(borrow env, "{{ 'foo bar baz qux'|truncate(9) }}", borrow ctx).view())?;
+    Check.equalText("foo ba...", render(borrow env, "{{ 'foo bar baz qux'|truncate(9, true) }}", borrow ctx).view())?;
+    Check.equalText("foo bar baz qux", render(borrow env, "{{ 'foo bar baz qux'|truncate(11) }}", borrow ctx).view())?;
+    Check.equalText("foo bar>", render(borrow env, "{{ 'foo bar baz qux'|truncate(12, end='>', leeway=0) }}", borrow ctx).view())?;
+    return Check.equalText("4", render(borrow env, "{{ 'one two, three-four'|wordcount }}", borrow ctx).view());
+}
+
+@test
+fn valuesFromJson() -> Result<void, TestFailure> {
+    var env = Environment.create();
+    let json = json.Json.parse("{\"user\": {\"name\": \"Ann\", \"roles\": [\"a\", \"b\"], \"age\": 31.5}}".bytes())!;
+    let ctx = Value.fromJson(borrow json)!;
+    return Check.equalText("Ann a,b 31.5", render(borrow env, "{{ user.name }} {{ user.roles|join(',') }} {{ user.age }}", borrow ctx).view());
+}
+
+@test
+fn deepNestingIsRefused() -> Result<void, TestFailure> {
+    var env = Environment.create();
+    var source = String.from("{{ ")!;
+    for (k in 0..1000) {
+        source.append("(")!;
+    }
+    source.append("1")!;
+    for (k in 0..1000) {
+        source.append(")")!;
+    }
+    source.append(" }}")!;
+    let ctx = context([][..]);
+    Check.isTrue(render(borrow env, source.view(), borrow ctx).view().startsWith("error: syntax error"), "parens")?;
+    var ifs = String.create();
+    for (k in 0..1000) {
+        ifs.append("{% if true %}")!;
+    }
+    for (k in 0..1000) {
+        ifs.append("{% endif %}")!;
+    }
+    return Check.isTrue(render(borrow env, ifs.view(), borrow ctx).view().startsWith("error: syntax error"), "ifs");
+}
+
+@test
+fn longLoopsAndConcatenation() -> Result<void, TestFailure> {
+    var env = Environment.create();
+    let ctx = context([][..]);
+    let r = render(borrow env, "{% set ns = namespace(s='') %}{% for i in range(100000) %}{% if loop.last %}{{ i }}{% endif %}{% endfor %}", borrow ctx);
+    Check.equalText("99999", r.view())?;
+    var chain = String.from("{{ ('a'")!;
+    for (k in 0..150) {
+        chain.append(" ~ 'b'")!;
+    }
+    chain.append(") | length }}")!;
+    return Check.equalText("151", render(borrow env, chain.view(), borrow ctx).view());
+}

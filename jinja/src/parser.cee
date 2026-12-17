@@ -1,0 +1,1258 @@
+// The parser: tokens into a `Program`, a tree kept flat. Expressions, statements, call arguments and macro
+// parameters live in vectors and refer to each other by index; a statement's body is a `Span` of `bodies`. The
+// parser recurses once for each nested expression or statement, and no deeper than `MAX_NESTING`.
+
+const MAX_NESTING: u32 = 200;
+
+struct Span {
+    start: usize;
+    count: usize;
+}
+
+fn emptySpan() -> Span => Span { start: 0, count: 0 };
+
+enum ExprKind {
+    /// `a`: the index in `consts`.
+    Const,
+    /// `name`: the variable's name.
+    Var,
+    /// `a.name`.
+    Attr,
+    /// `a[b]`.
+    Item,
+    /// `a[b:c:d]`, each of `b`, `c`, `d` NONE when left out.
+    Slice,
+    /// `a(args)`, the arguments `args` from `b`, `c` of them.
+    Call,
+    /// `a | name(args)`; `a` NONE in a `filter` block.
+    Filter,
+    /// `a is name(args)`.
+    Test,
+    /// `a is not name(args)`.
+    NotTest,
+    Neg,
+    Pos,
+    Not,
+    /// `a op b`.
+    Binary,
+    And,
+    Or,
+    /// `b if a else c`; `c` NONE without `else`.
+    Cond,
+    /// `[…]`: `c` items from `b` in `items`.
+    List,
+    /// `(…, …)`: as a list.
+    Tuple,
+    /// `{…}`: `c` keys and values, alternately, from `b` in `items`.
+    Map,
+}
+
+enum BinOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    FloorDiv,
+    Rem,
+    Pow,
+    Concat,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    In,
+    NotIn,
+}
+
+struct Expr {
+    kind: ExprKind;
+    op: BinOp;
+    a: usize;
+    b: usize;
+    c: usize;
+    d: usize;
+    name: usize;
+    line: u32;
+}
+
+/// A call's argument: `name` NONE for a positional one.
+struct Arg {
+    name: usize;
+    value: usize;
+}
+
+/// A macro's parameter: `default` NONE when it has none.
+struct Param {
+    name: usize;
+    default: usize;
+}
+
+enum StmtKind {
+    /// `name`: the text's index in `strings`... no: `x..y` of the source.
+    Text,
+    /// `{{ x }}`.
+    Emit,
+    /// `if x`: `body`, else `other`.
+    If,
+    /// `for x in y if z`: `body`, `else` `other`; `flag` when `recursive`.
+    For,
+    /// `set x = y`.
+    Set,
+    /// `set x` … `endset`: `body`; `z` a filter applied to it, or NONE.
+    SetBlock,
+    /// `with`: `other` holds targets and values alternately in `bodies`... as expressions; `body`.
+    With,
+    /// `block name`: `body`.
+    Block,
+    /// `extends x`.
+    Extends,
+    /// `include x`; `flag` when `ignore missing`.
+    Include,
+    /// `import x as name`.
+    Import,
+    /// `from x import …`: `other` the names and aliases, alternately, in `bodies` as string indexes.
+    FromImport,
+    /// `macro name(params)`: `other` the parameters' indexes in `params`; `body`.
+    Macro,
+    /// `call(params) x`: `other` the parameters; `body` the caller.
+    CallBlock,
+    /// `filter x`: `body`, with `x` a filter chain whose innermost input is NONE.
+    FilterBlock,
+    /// `autoescape x`: `body`.
+    AutoEscape,
+    /// `do x`.
+    Do,
+    Break,
+    Continue,
+}
+
+struct Stmt {
+    kind: StmtKind;
+    x: usize;
+    y: usize;
+    z: usize;
+    body: Span;
+    other: Span;
+    name: usize;
+    flag: bool;
+    line: u32;
+}
+
+/// A parsed template.
+public struct Program {
+    name: String;
+    source: String;
+    strings: Vector<String>;
+    consts: Vector<Value>;
+    exprs: Vector<Expr>;
+    items: Vector<usize>;
+    args: Vector<Arg>;
+    params: Vector<Param>;
+    stmts: Vector<Stmt>;
+    bodies: Vector<usize>;
+    body: Span;
+    /// The `Block` statements, wherever they are.
+    blocks: Vector<usize>;
+
+    /// The template's name.
+    public fn templateName(borrow this) -> StringView => this.name.view();
+
+    /// The template's source.
+    public fn sourceText(borrow this) -> StringView => this.source.view();
+
+    fn str(borrow this, i: usize) -> StringView => this.strings[i].view();
+
+    fn expr(borrow this, i: usize) -> borrow(this) Expr => borrow this.exprs[i];
+
+    fn stmt(borrow this, i: usize) -> borrow(this) Stmt => borrow this.stmts[i];
+
+    /// The text of a `Text` statement.
+    fn text(borrow this, s: borrow Stmt) -> StringView => this.source.view()[s.x..s.y];
+}
+
+struct Parser<region r> {
+    src: StringView<r>;
+    tokens: Vector<Token>;
+    pos: usize;
+    p: Program;
+    depth: u32;
+}
+
+/// Parses `source`, the template `name`.
+fn parse(name: StringView, source: String, syntax: Syntax) -> Result<Program, Fail> {
+    var strings = Vector<String>.create();
+    let tokens = withName(lex(source.view(), syntax, mut strings), name)?;
+    var program = Program {
+        name: String.from(name)?,
+        source: String.create(),
+        strings: strings,
+        consts: Vector<Value>.create(),
+        exprs: Vector<Expr>.create(),
+        items: Vector<usize>.create(),
+        args: Vector<Arg>.create(),
+        params: Vector<Param>.create(),
+        stmts: Vector<Stmt>.create(),
+        bodies: Vector<usize>.create(),
+        body: emptySpan(),
+        blocks: Vector<usize>.create(),
+    };
+    var parser = Parser { src: source.view(), tokens: tokens, pos: 0, p: program, depth: 0 };
+    let body = withName(parser.body(), name)?;
+    if (parser.peek().kind != TokenKind.End) {
+        let r: Result<void, Fail> = Err(parser.unexpected());
+        withName(r, name)?;
+    }
+    parser.p.body = body;
+    var done = parser.p;
+    done.source = source;
+    return Ok(done);
+}
+
+/// `r`, with the template's name put in its error.
+fn withName<T>(r: Result<T, Fail>, name: StringView) -> Result<T, Fail> {
+    match (r) {
+        Ok(v) => { return Ok(v); }
+        Err(f) => {
+            match (f) {
+                Fail.Error(e) => {
+                    var x = e;
+                    if (x.name.length == 0) {
+                        let _ = x.name.append(name);
+                    }
+                    return Err(Fail.Error(x));
+                }
+                Fail.Memory(m) => { return Err(Fail.Memory(m)); }
+            }
+        }
+    }
+}
+
+impl<region r> Parser<r> {
+    fn peek(borrow this) -> Token => this.tokens[this.pos];
+
+    fn peekAt(borrow this, k: usize) -> Token => this.tokens[(this.pos + k).min(this.tokens.length - 1)];
+
+    fn next(borrow mut this) -> Token {
+        let t = this.tokens[this.pos];
+        if (this.pos + 1 < this.tokens.length) {
+            this.pos += 1;
+        }
+        return t;
+    }
+
+    fn textOf(borrow this, t: Token) -> StringView<r> => this.src[t.start..t.end];
+
+    fn isOp(borrow this, op: StringView) -> bool {
+        let t = this.peek();
+        return t.kind == TokenKind.Op && this.textOf(t) == op;
+    }
+
+    fn isName(borrow this, name: StringView) -> bool {
+        let t = this.peek();
+        return t.kind == TokenKind.Name && this.textOf(t) == name;
+    }
+
+    fn skipOp(borrow mut this, op: StringView) -> bool {
+        if (this.isOp(op)) {
+            let _ = this.next();
+            return true;
+        }
+        return false;
+    }
+
+    fn skipName(borrow mut this, name: StringView) -> bool {
+        if (this.isName(name)) {
+            let _ = this.next();
+            return true;
+        }
+        return false;
+    }
+
+    fn unexpected(borrow this) -> Fail {
+        let t = this.peek();
+        let what: StringView = match (t.kind) {
+            TokenKind.End => "unexpected end of input",
+            TokenKind.BlockEnd => "unexpected end of block",
+            TokenKind.VarEnd => "unexpected end of variable block",
+            _ => "unexpected token",
+        };
+        return syntaxError(t.line, what);
+    }
+
+    fn expectOp(borrow mut this, op: StringView) -> Result<void, Fail> {
+        if (!this.skipOp(op)) {
+            return Err(this.unexpected());
+        }
+        return Ok();
+    }
+
+    fn expectName(borrow mut this, name: StringView) -> Result<void, Fail> {
+        if (!this.skipName(name)) {
+            return Err(this.unexpected());
+        }
+        return Ok();
+    }
+
+    fn expectKind(borrow mut this, kind: TokenKind) -> Result<Token, Fail> {
+        if (this.peek().kind != kind) {
+            return Err(this.unexpected());
+        }
+        return Ok(this.next());
+    }
+
+    /// A name, put in the strings.
+    fn identifier(borrow mut this) -> Result<usize, Fail> {
+        let t = this.expectKind(TokenKind.Name)?;
+        return this.intern(this.textOf(t));
+    }
+
+    fn intern(borrow mut this, text: StringView) -> Result<usize, Fail> {
+        for (i in 0..this.p.strings.length) {
+            if (this.p.strings[i].view() == text) {
+                return Ok(i);
+            }
+        }
+        this.p.strings.push(String.from(text)?)?;
+        return Ok(this.p.strings.length - 1);
+    }
+
+    fn enter(borrow mut this) -> Result<void, Fail> {
+        this.depth += 1;
+        if (this.depth > MAX_NESTING) {
+            return Err(syntaxError(this.peek().line, "template nested too deeply"));
+        }
+        return Ok();
+    }
+
+    fn addExpr(borrow mut this, kind: ExprKind, a: usize, b: usize, c: usize, line: u32) -> Result<usize, Fail> {
+        this.p.exprs.push(Expr { kind: kind, op: BinOp.Add, a: a, b: b, c: c, d: NONE, name: NONE, line: line })?;
+        return Ok(this.p.exprs.length - 1);
+    }
+
+    fn addStmt(borrow mut this, kind: StmtKind, line: u32) -> Result<usize, Fail> {
+        this.p.stmts.push(Stmt {
+            kind: kind,
+            x: NONE,
+            y: NONE,
+            z: NONE,
+            body: emptySpan(),
+            other: emptySpan(),
+            name: NONE,
+            flag: false,
+            line: line,
+        })?;
+        return Ok(this.p.stmts.length - 1);
+    }
+
+    fn span(borrow mut this, list: borrow Vector<usize>) -> Result<Span, Fail> {
+        let start = this.p.bodies.length;
+        for (i in 0..list.length) {
+            this.p.bodies.push(list[i])?;
+        }
+        return Ok(Span { start: start, count: list.length });
+    }
+
+    fn itemSpan(borrow mut this, list: borrow Vector<usize>) -> Result<usize, Fail> {
+        let start = this.p.items.length;
+        for (i in 0..list.length) {
+            this.p.items.push(list[i])?;
+        }
+        return Ok(start);
+    }
+
+    // ---- statements ----
+
+    /// Statements up to the end, or up to a block tag that this caller ends on (left for it to read).
+    fn body(borrow mut this) -> Result<Span, Fail> {
+        this.enter()?;
+        var list = Vector<usize>.create();
+        loop {
+            let t = this.peek();
+            match (t.kind) {
+                TokenKind.End => { break; }
+                TokenKind.Text => {
+                    let _ = this.next();
+                    let s = this.addStmt(StmtKind.Text, t.line)?;
+                    this.p.stmts[s].x = t.start;
+                    this.p.stmts[s].y = t.end;
+                    list.push(s)?;
+                }
+                TokenKind.VarStart => {
+                    let _ = this.next();
+                    let e = this.tupleOrExpr()?;
+                    let _ = this.expectKind(TokenKind.VarEnd)?;
+                    let s = this.addStmt(StmtKind.Emit, t.line)?;
+                    this.p.stmts[s].x = e;
+                    list.push(s)?;
+                }
+                TokenKind.BlockStart => {
+                    let n = this.peekAt(1);
+                    if (n.kind == TokenKind.Name && isEndTag(this.textOf(n))) {
+                        break;
+                    }
+                    let _ = this.next();
+                    let s = this.statement()?;
+                    list.push(s)?;
+                }
+                _ => { return Err(this.unexpected()); }
+            }
+        }
+        this.depth -= 1;
+        return this.span(list);
+    }
+
+    /// After a body: `{% name`, the tag that ends it, which must be one of `names` (`|`-separated).
+    fn endTag(borrow mut this, names: StringView) -> Result<StringView<r>, Fail> {
+        let _ = this.expectKind(TokenKind.BlockStart)?;
+        let t = this.peek();
+        if (t.kind == TokenKind.Name) {
+            let name = this.textOf(t);
+            for (n in names.split("|")) {
+                if (n == name) {
+                    let _ = this.next();
+                    return Ok(name);
+                }
+            }
+        }
+        if (t.kind == TokenKind.End) {
+            return Err(this.unexpected());
+        }
+        return Err(syntaxError(t.line, "unknown statement or unexpected end tag"));
+    }
+
+    fn blockEnd(borrow mut this) -> Result<void, Fail> {
+        let _ = this.expectKind(TokenKind.BlockEnd)?;
+        return Ok();
+    }
+
+    /// After `{%`: one statement, through its end tag.
+    fn statement(borrow mut this) -> Result<usize, Fail> {
+        let t = this.expectKind(TokenKind.Name)?;
+        let word = this.textOf(t);
+        let line = t.line;
+        if (word == "if") {
+            return this.ifStatement(line);
+        }
+        if (word == "for") {
+            let s = this.addStmt(StmtKind.For, line)?;
+            let target = this.assignTarget(false)?;
+            this.expectName("in")?;
+            let iter = this.expression(false)?;
+            var cond = NONE;
+            if (this.skipName("if")) {
+                cond = this.expression(true)?;
+            }
+            let recursive = this.skipName("recursive");
+            this.blockEnd()?;
+            let body = this.body()?;
+            var other = emptySpan();
+            if (this.endTag("else|endfor")? == "else") {
+                this.blockEnd()?;
+                other = this.body()?;
+                let _ = this.endTag("endfor")?;
+            }
+            this.blockEnd()?;
+            this.p.stmts[s].x = target;
+            this.p.stmts[s].y = iter;
+            this.p.stmts[s].z = cond;
+            this.p.stmts[s].flag = recursive;
+            this.p.stmts[s].body = body;
+            this.p.stmts[s].other = other;
+            return Ok(s);
+        }
+        if (word == "set") {
+            let target = this.assignTarget(true)?;
+            if (this.skipOp("=")) {
+                let value = this.tupleOrExpr()?;
+                this.blockEnd()?;
+                let s = this.addStmt(StmtKind.Set, line)?;
+                this.p.stmts[s].x = target;
+                this.p.stmts[s].y = value;
+                return Ok(s);
+            }
+            let s = this.addStmt(StmtKind.SetBlock, line)?;
+            if (this.isOp("|")) {
+                let f = this.filters(NONE)?;
+                this.p.stmts[s].z = f;
+            }
+            this.blockEnd()?;
+            let body = this.body()?;
+            let _ = this.endTag("endset")?;
+            this.blockEnd()?;
+            this.p.stmts[s].x = target;
+            this.p.stmts[s].body = body;
+            return Ok(s);
+        }
+        if (word == "with") {
+            var pairs = Vector<usize>.create();
+            while (this.peek().kind != TokenKind.BlockEnd) {
+                if (pairs.length > 0) {
+                    this.expectOp(",")?;
+                }
+                pairs.push(this.assignTarget(false)?)?;
+                this.expectOp("=")?;
+                pairs.push(this.expression(true)?)?;
+            }
+            this.blockEnd()?;
+            let s = this.addStmt(StmtKind.With, line)?;
+            let other = this.span(pairs)?;
+            let body = this.body()?;
+            let _ = this.endTag("endwith")?;
+            this.blockEnd()?;
+            this.p.stmts[s].other = other;
+            this.p.stmts[s].body = body;
+            return Ok(s);
+        }
+        if (word == "block") {
+            let s = this.addStmt(StmtKind.Block, line)?;
+            let name = this.identifier()?;
+            let _ = this.skipName("scoped");
+            if (this.skipName("required")) {
+                this.p.stmts[s].flag = true;
+            }
+            this.blockEnd()?;
+            let body = this.body()?;
+            let _ = this.endTag("endblock")?;
+            if (this.peek().kind == TokenKind.Name) {
+                let closing = this.identifier()?;
+                if (closing != name) {
+                    return Err(syntaxError(this.peek().line, "mismatching name on block"));
+                }
+            }
+            this.blockEnd()?;
+            for (i in 0..this.p.blocks.length) {
+                if (this.p.stmts[this.p.blocks[i]].name == name) {
+                    return Err(syntaxError(line, "block defined twice"));
+                }
+            }
+            this.p.stmts[s].name = name;
+            this.p.stmts[s].body = body;
+            this.p.blocks.push(s)?;
+            return Ok(s);
+        }
+        if (word == "extends") {
+            let s = this.addStmt(StmtKind.Extends, line)?;
+            let e = this.expression(true)?;
+            this.blockEnd()?;
+            this.p.stmts[s].x = e;
+            return Ok(s);
+        }
+        if (word == "include") {
+            let s = this.addStmt(StmtKind.Include, line)?;
+            let e = this.expression(true)?;
+            if (this.skipName("ignore")) {
+                this.expectName("missing")?;
+                this.p.stmts[s].flag = true;
+            }
+            this.context()?;
+            this.blockEnd()?;
+            this.p.stmts[s].x = e;
+            return Ok(s);
+        }
+        if (word == "import") {
+            let s = this.addStmt(StmtKind.Import, line)?;
+            let e = this.expression(true)?;
+            this.expectName("as")?;
+            let name = this.identifier()?;
+            this.context()?;
+            this.blockEnd()?;
+            this.p.stmts[s].x = e;
+            this.p.stmts[s].name = name;
+            return Ok(s);
+        }
+        if (word == "from") {
+            let s = this.addStmt(StmtKind.FromImport, line)?;
+            let e = this.expression(true)?;
+            this.expectName("import")?;
+            var names = Vector<usize>.create();
+            loop {
+                if (this.isName("with") || this.isName("without")) {
+                    break;
+                }
+                let n = this.identifier()?;
+                var alias = n;
+                if (this.skipName("as")) {
+                    alias = this.identifier()?;
+                }
+                names.push(n)?;
+                names.push(alias)?;
+                if (!this.skipOp(",")) {
+                    break;
+                }
+                if (this.peek().kind == TokenKind.BlockEnd) {
+                    break;
+                }
+            }
+            this.context()?;
+            this.blockEnd()?;
+            let other = this.span(names)?;
+            this.p.stmts[s].x = e;
+            this.p.stmts[s].other = other;
+            return Ok(s);
+        }
+        if (word == "macro") {
+            let s = this.addStmt(StmtKind.Macro, line)?;
+            let name = this.identifier()?;
+            let params = this.parameters()?;
+            this.blockEnd()?;
+            let body = this.body()?;
+            let _ = this.endTag("endmacro")?;
+            if (this.peek().kind == TokenKind.Name) {
+                let _ = this.identifier()?;
+            }
+            this.blockEnd()?;
+            this.p.stmts[s].name = name;
+            this.p.stmts[s].other = params;
+            this.p.stmts[s].body = body;
+            return Ok(s);
+        }
+        if (word == "call") {
+            let s = this.addStmt(StmtKind.CallBlock, line)?;
+            var params = emptySpan();
+            if (this.isOp("(")) {
+                params = this.parameters()?;
+            }
+            let e = this.expression(true)?;
+            if (this.p.exprs[e].kind != ExprKind.Call) {
+                return Err(syntaxError(line, "expected call expression in call block"));
+            }
+            this.blockEnd()?;
+            let body = this.body()?;
+            let _ = this.endTag("endcall")?;
+            this.blockEnd()?;
+            this.p.stmts[s].x = e;
+            this.p.stmts[s].other = params;
+            this.p.stmts[s].body = body;
+            return Ok(s);
+        }
+        if (word == "filter") {
+            let s = this.addStmt(StmtKind.FilterBlock, line)?;
+            let f = this.filterChain(NONE)?;
+            this.blockEnd()?;
+            let body = this.body()?;
+            let _ = this.endTag("endfilter")?;
+            this.blockEnd()?;
+            this.p.stmts[s].x = f;
+            this.p.stmts[s].body = body;
+            return Ok(s);
+        }
+        if (word == "autoescape") {
+            let s = this.addStmt(StmtKind.AutoEscape, line)?;
+            let e = this.expression(true)?;
+            this.blockEnd()?;
+            let body = this.body()?;
+            let _ = this.endTag("endautoescape")?;
+            this.blockEnd()?;
+            this.p.stmts[s].x = e;
+            this.p.stmts[s].body = body;
+            return Ok(s);
+        }
+        if (word == "break" || word == "continue") {
+            this.blockEnd()?;
+            return this.addStmt(if (word == "break") StmtKind.Break else StmtKind.Continue, line);
+        }
+        return Err(syntaxError(line, "unknown statement"));
+    }
+
+    fn ifStatement(borrow mut this, line: u32) -> Result<usize, Fail> {
+        let s = this.addStmt(StmtKind.If, line)?;
+        let cond = this.expression(true)?;
+        this.blockEnd()?;
+        let body = this.body()?;
+        var other = emptySpan();
+        let tag = this.endTag("elif|else|endif")?;
+        if (tag == "elif") {
+            let nested = this.ifStatement(this.peek().line)?;
+            var list = Vector<usize>.create();
+            list.push(nested)?;
+            other = this.span(list)?;
+        } else {
+            if (tag == "else") {
+                this.blockEnd()?;
+                other = this.body()?;
+                let _ = this.endTag("endif")?;
+            }
+            this.blockEnd()?;
+        }
+        this.p.stmts[s].x = cond;
+        this.p.stmts[s].body = body;
+        this.p.stmts[s].other = other;
+        return Ok(s);
+    }
+
+    /// `with context`, `without context` or `ignore missing` after an include or import; context is always passed.
+    fn context(borrow mut this) -> Result<void, Fail> {
+        if (this.skipName("with") || this.skipName("without")) {
+            this.expectName("context")?;
+        }
+        return Ok();
+    }
+
+    /// `(a, b=1, …)`: the parameters' indexes, as a span of `bodies`.
+    fn parameters(borrow mut this) -> Result<Span, Fail> {
+        this.expectOp("(")?;
+        var list = Vector<usize>.create();
+        while (!this.skipOp(")")) {
+            if (list.length > 0) {
+                this.expectOp(",")?;
+                if (this.skipOp(")")) {
+                    break;
+                }
+            }
+            let name = this.identifier()?;
+            var default = NONE;
+            if (this.skipOp("=")) {
+                default = this.expression(true)?;
+            }
+            this.p.params.push(Param { name: name, default: default })?;
+            list.push(this.p.params.length - 1)?;
+        }
+        return this.span(list);
+    }
+
+    /// The target of `set`, `for` or `with`: a name, a tuple of names, or (for `set`) `name.attr`.
+    fn assignTarget(borrow mut this, attribute: bool) -> Result<usize, Fail> {
+        let line = this.peek().line;
+        var list = Vector<usize>.create();
+        let parens = this.skipOp("(");
+        loop {
+            let n = this.identifier()?;
+            var e = this.addExpr(ExprKind.Var, NONE, NONE, NONE, line)?;
+            this.p.exprs[e].name = n;
+            if (attribute && this.skipOp(".")) {
+                let attr = this.identifier()?;
+                let a = this.addExpr(ExprKind.Attr, e, NONE, NONE, line)?;
+                this.p.exprs[a].name = attr;
+                e = a;
+            }
+            list.push(e)?;
+            if (!this.skipOp(",")) {
+                break;
+            }
+            if (this.peek().kind != TokenKind.Name) {
+                break;
+            }
+        }
+        if (parens) {
+            this.expectOp(")")?;
+        }
+        if (list.length == 1 && !parens) {
+            return Ok(list[0]);
+        }
+        let start = this.itemSpan(list)?;
+        return this.addExpr(ExprKind.Tuple, NONE, start, list.length, line);
+    }
+
+    // ---- expressions ----
+
+    /// An expression, or several separated by commas: a tuple.
+    fn tupleOrExpr(borrow mut this) -> Result<usize, Fail> {
+        let line = this.peek().line;
+        let first = this.expression(true)?;
+        if (!this.isOp(",")) {
+            return Ok(first);
+        }
+        var list = Vector<usize>.create();
+        list.push(first)?;
+        while (this.skipOp(",")) {
+            let t = this.peek();
+            if (t.kind == TokenKind.VarEnd || t.kind == TokenKind.BlockEnd) {
+                break;
+            }
+            list.push(this.expression(true)?)?;
+        }
+        let start = this.itemSpan(list)?;
+        return this.addExpr(ExprKind.Tuple, NONE, start, list.length, line);
+    }
+
+    /// An expression; `x if c else y` only when `conditional`.
+    fn expression(borrow mut this, conditional: bool) -> Result<usize, Fail> {
+        this.enter()?;
+        var e = this.orExpr()?;
+        while (conditional && this.isName("if")) {
+            let line = this.next().line;
+            let cond = this.orExpr()?;
+            var otherwise = NONE;
+            if (this.skipName("else")) {
+                otherwise = this.expression(true)?;
+            }
+            e = this.addExpr(ExprKind.Cond, cond, e, otherwise, line)?;
+        }
+        this.depth -= 1;
+        return Ok(e);
+    }
+
+    fn orExpr(borrow mut this) -> Result<usize, Fail> {
+        var e = this.andExpr()?;
+        while (this.isName("or")) {
+            let line = this.next().line;
+            let right = this.andExpr()?;
+            e = this.addExpr(ExprKind.Or, e, right, NONE, line)?;
+        }
+        return Ok(e);
+    }
+
+    fn andExpr(borrow mut this) -> Result<usize, Fail> {
+        var e = this.notExpr()?;
+        while (this.isName("and")) {
+            let line = this.next().line;
+            let right = this.notExpr()?;
+            e = this.addExpr(ExprKind.And, e, right, NONE, line)?;
+        }
+        return Ok(e);
+    }
+
+    fn notExpr(borrow mut this) -> Result<usize, Fail> {
+        if (this.isName("not")) {
+            let line = this.next().line;
+            this.enter()?;
+            let inner = this.notExpr()?;
+            this.depth -= 1;
+            return this.addExpr(ExprKind.Not, inner, NONE, NONE, line);
+        }
+        return this.compare();
+    }
+
+    fn binary(borrow mut this, op: BinOp, a: usize, b: usize, line: u32) -> Result<usize, Fail> {
+        let e = this.addExpr(ExprKind.Binary, a, b, NONE, line)?;
+        this.p.exprs[e].op = op;
+        return Ok(e);
+    }
+
+    fn compare(borrow mut this) -> Result<usize, Fail> {
+        var e = this.math1()?;
+        var chained = false;
+        loop {
+            let t = this.peek();
+            let text = this.textOf(t);
+            var op = BinOp.Eq;
+            if (t.kind == TokenKind.Op && text == "==") {
+                op = BinOp.Eq;
+            } else if (t.kind == TokenKind.Op && text == "!=") {
+                op = BinOp.Ne;
+            } else if (t.kind == TokenKind.Op && text == "<") {
+                op = BinOp.Lt;
+            } else if (t.kind == TokenKind.Op && text == "<=") {
+                op = BinOp.Le;
+            } else if (t.kind == TokenKind.Op && text == ">") {
+                op = BinOp.Gt;
+            } else if (t.kind == TokenKind.Op && text == ">=") {
+                op = BinOp.Ge;
+            } else if (t.kind == TokenKind.Name && text == "in") {
+                op = BinOp.In;
+            } else if (t.kind == TokenKind.Name && text == "not" && this.peekAt(1).kind == TokenKind.Name &&
+                this.textOf(this.peekAt(1)) == "in") {
+                let _ = this.next();
+                op = BinOp.NotIn;
+            } else {
+                break;
+            }
+            let _ = this.next();
+            let right = this.math1()?;
+            if (this.p.exprs[e].kind == ExprKind.Binary && isComparison(this.p.exprs[e].op) && chained) {
+                // `a < b < c` is `a < b and b < c`.
+                let middle = this.p.exprs[e].b;
+                let next = this.binary(op, middle, right, t.line)?;
+                e = this.addExpr(ExprKind.And, e, next, NONE, t.line)?;
+            } else if (this.p.exprs[e].kind == ExprKind.And && chained) {
+                let last = this.p.exprs[e].b;
+                let middle = this.p.exprs[last].b;
+                let next = this.binary(op, middle, right, t.line)?;
+                e = this.addExpr(ExprKind.And, e, next, NONE, t.line)?;
+            } else {
+                e = this.binary(op, e, right, t.line)?;
+            }
+            chained = true;
+        }
+        return Ok(e);
+    }
+
+    fn math1(borrow mut this) -> Result<usize, Fail> {
+        var e = this.concat()?;
+        loop {
+            let t = this.peek();
+            var op = BinOp.Add;
+            if (this.isOp("+")) {
+                op = BinOp.Add;
+            } else if (this.isOp("-")) {
+                op = BinOp.Sub;
+            } else {
+                break;
+            }
+            let _ = this.next();
+            let right = this.concat()?;
+            e = this.binary(op, e, right, t.line)?;
+        }
+        return Ok(e);
+    }
+
+    fn concat(borrow mut this) -> Result<usize, Fail> {
+        var e = this.math2()?;
+        while (this.isOp("~")) {
+            let line = this.next().line;
+            let right = this.math2()?;
+            e = this.binary(BinOp.Concat, e, right, line)?;
+        }
+        return Ok(e);
+    }
+
+    fn math2(borrow mut this) -> Result<usize, Fail> {
+        var e = this.power()?;
+        loop {
+            let t = this.peek();
+            var op = BinOp.Mul;
+            if (this.isOp("*")) {
+                op = BinOp.Mul;
+            } else if (this.isOp("/")) {
+                op = BinOp.Div;
+            } else if (this.isOp("//")) {
+                op = BinOp.FloorDiv;
+            } else if (this.isOp("%")) {
+                op = BinOp.Rem;
+            } else {
+                break;
+            }
+            let _ = this.next();
+            let right = this.power()?;
+            e = this.binary(op, e, right, t.line)?;
+        }
+        return Ok(e);
+    }
+
+    fn power(borrow mut this) -> Result<usize, Fail> {
+        var e = this.unary()?;
+        while (this.isOp("**")) {
+            let line = this.next().line;
+            let right = this.unary()?;
+            e = this.binary(BinOp.Pow, e, right, line)?;
+        }
+        return Ok(e);
+    }
+
+    fn unary(borrow mut this) -> Result<usize, Fail> {
+        let e = this.unaryOnly()?;
+        return this.filters(e);
+    }
+
+    /// A unary expression without the filters and tests after it: `-x|abs` is `(-x)|abs`.
+    fn unaryOnly(borrow mut this) -> Result<usize, Fail> {
+        let line = this.peek().line;
+        if (this.isOp("-")) {
+            let _ = this.next();
+            this.enter()?;
+            let inner = this.unaryOnly()?;
+            this.depth -= 1;
+            return this.addExpr(ExprKind.Neg, inner, NONE, NONE, line);
+        }
+        let e = this.primary()?;
+        return this.postfix(e);
+    }
+
+    /// `| filter`, `is test` and calls after a value.
+    fn filters(borrow mut this, input: usize) -> Result<usize, Fail> {
+        var e = input;
+        loop {
+            if (this.isOp("|")) {
+                e = this.filterChain(e)?;
+            } else if (this.isName("is")) {
+                let line = this.next().line;
+                let negated = this.skipName("not");
+                let name = this.identifier()?;
+                var args = Vector<Arg>.create();
+                if (this.isOp("(")) {
+                    args = this.arguments()?;
+                } else if (this.testArgumentFollows()) {
+                    let value = this.unary()?;
+                    args.push(Arg { name: NONE, value: value })?;
+                }
+                let start = this.p.args.length;
+                let count = args.length;
+                for (i in 0..args.length) {
+                    this.p.args.push(args[i])?;
+                }
+                let t = this.addExpr(if (negated) ExprKind.NotTest else ExprKind.Test, e, start, count, line)?;
+                this.p.exprs[t].name = name;
+                e = t;
+            } else {
+                break;
+            }
+        }
+        return Ok(e);
+    }
+
+    /// Whether the token after a test's name starts its one argument, written without parentheses.
+    fn testArgumentFollows(borrow this) -> bool {
+        let t = this.peek();
+        match (t.kind) {
+            TokenKind.Name => {
+                let w = this.textOf(t);
+                return !(w == "else" || w == "or" || w == "and" || w == "if" || w == "is" || w == "in" || w == "not");
+            }
+            TokenKind.Int => { return true; }
+            TokenKind.Float => { return true; }
+            TokenKind.Str => { return true; }
+            TokenKind.Op => {
+                let w = this.textOf(t);
+                return w == "[" || w == "{" || w == "-";
+            }
+            _ => { return false; }
+        }
+    }
+
+    /// One or more `| name(args)` after `input`.
+    fn filterChain(borrow mut this, input: usize) -> Result<usize, Fail> {
+        var e = input;
+        let first = this.isOp("|");
+        if (input != NONE || first) {
+            this.expectOp("|")?;
+        }
+        loop {
+            let line = this.peek().line;
+            let name = this.identifier()?;
+            var args = Vector<Arg>.create();
+            if (this.isOp("(")) {
+                args = this.arguments()?;
+            }
+            let start = this.p.args.length;
+            for (i in 0..args.length) {
+                this.p.args.push(args[i])?;
+            }
+            let f = this.addExpr(ExprKind.Filter, e, start, args.length, line)?;
+            this.p.exprs[f].name = name;
+            e = f;
+            if (!this.skipOp("|")) {
+                break;
+            }
+        }
+        return Ok(e);
+    }
+
+    /// `(a, b, name=c)`.
+    fn arguments(borrow mut this) -> Result<Vector<Arg>, Fail> {
+        this.expectOp("(")?;
+        var args = Vector<Arg>.create();
+        while (!this.skipOp(")")) {
+            if (args.length > 0) {
+                this.expectOp(",")?;
+                if (this.skipOp(")")) {
+                    break;
+                }
+            }
+            var name = NONE;
+            if (this.peek().kind == TokenKind.Name && this.peekAt(1).kind == TokenKind.Op &&
+                this.textOf(this.peekAt(1)) == "=") {
+                name = this.identifier()?;
+                let _ = this.next();
+            }
+            let value = this.expression(true)?;
+            args.push(Arg { name: name, value: value })?;
+        }
+        return Ok(args);
+    }
+
+    fn postfix(borrow mut this, input: usize) -> Result<usize, Fail> {
+        var e = input;
+        loop {
+            let line = this.peek().line;
+            if (this.isOp(".")) {
+                let _ = this.next();
+                let t = this.peek();
+                if (t.kind == TokenKind.Int) {
+                    let _ = this.next();
+                    let n = this.textOf(t).parseInt<i64>() ?? { return Err(syntaxError(line, "invalid integer")); };
+                    let c = this.constant(Value.Int(n))?;
+                    e = this.addExpr(ExprKind.Item, e, c, NONE, line)?;
+                } else {
+                    let name = this.identifier()?;
+                    let a = this.addExpr(ExprKind.Attr, e, NONE, NONE, line)?;
+                    this.p.exprs[a].name = name;
+                    e = a;
+                }
+            } else if (this.isOp("[")) {
+                let _ = this.next();
+                var start = NONE;
+                if (!this.isOp(":")) {
+                    start = this.expression(true)?;
+                }
+                if (this.skipOp(":")) {
+                    var stop = NONE;
+                    var step = NONE;
+                    if (!this.isOp("]") && !this.isOp(":")) {
+                        stop = this.expression(true)?;
+                    }
+                    if (this.skipOp(":")) {
+                        if (!this.isOp("]")) {
+                            step = this.expression(true)?;
+                        }
+                    }
+                    this.expectOp("]")?;
+                    let s = this.addExpr(ExprKind.Slice, e, start, stop, line)?;
+                    this.p.exprs[s].d = step;
+                    e = s;
+                } else {
+                    this.expectOp("]")?;
+                    if (start == NONE) {
+                        return Err(syntaxError(line, "expected expression"));
+                    }
+                    e = this.addExpr(ExprKind.Item, e, start, NONE, line)?;
+                }
+            } else if (this.isOp("(")) {
+                let args = this.arguments()?;
+                let start = this.p.args.length;
+                for (i in 0..args.length) {
+                    this.p.args.push(args[i])?;
+                }
+                e = this.addExpr(ExprKind.Call, e, start, args.length, line)?;
+            } else {
+                break;
+            }
+        }
+        return Ok(e);
+    }
+
+    fn constant(borrow mut this, v: Value) -> Result<usize, Fail> {
+        this.p.consts.push(v)?;
+        let line = this.peek().line;
+        return this.addExpr(ExprKind.Const, this.p.consts.length - 1, NONE, NONE, line);
+    }
+
+    fn primary(borrow mut this) -> Result<usize, Fail> {
+        let t = this.peek();
+        let line = t.line;
+        match (t.kind) {
+            TokenKind.Name => {
+                let _ = this.next();
+                let w = this.textOf(t);
+                if (w == "true" || w == "True") {
+                    return this.constant(Value.Bool(true));
+                }
+                if (w == "false" || w == "False") {
+                    return this.constant(Value.Bool(false));
+                }
+                if (w == "none" || w == "None") {
+                    return this.constant(Value.None);
+                }
+                let name = this.intern(w)?;
+                let e = this.addExpr(ExprKind.Var, NONE, NONE, NONE, line)?;
+                this.p.exprs[e].name = name;
+                return Ok(e);
+            }
+            TokenKind.Int => {
+                let _ = this.next();
+                var digits = String.create();
+                for (b in this.textOf(t).bytes()) {
+                    if (b != '_') {
+                        let _ = digits.appendChar(b as u32)?;
+                    }
+                }
+                match (digits.view().parseInt<i64>()) {
+                    Some(n) => { return this.constant(Value.Int(n)); }
+                    null => {
+                        let f = digits.view().parseFloat<f64>() ?? {
+                            return Err(syntaxError(line, "invalid integer"));
+                        };
+                        return this.constant(Value.Float(f));
+                    }
+                }
+            }
+            TokenKind.Float => {
+                let _ = this.next();
+                var digits = String.create();
+                for (b in this.textOf(t).bytes()) {
+                    if (b != '_') {
+                        let _ = digits.appendChar(b as u32)?;
+                    }
+                }
+                let f = digits.view().parseFloat<f64>() ?? { return Err(syntaxError(line, "invalid float")); };
+                return this.constant(Value.Float(f));
+            }
+            TokenKind.Str => {
+                let _ = this.next();
+                var text = String.from(this.p.strings[t.value].view())?;
+                while (this.peek().kind == TokenKind.Str) {
+                    let u = this.next();
+                    text.append(this.p.strings[u.value].view())?;
+                }
+                return this.constant(Value.fromString(text, false)?);
+            }
+            TokenKind.Op => {
+                let w = this.textOf(t);
+                if (w == "(") {
+                    let _ = this.next();
+                    if (this.skipOp(")")) {
+                        return this.addExpr(ExprKind.Tuple, NONE, this.p.items.length, 0, line);
+                    }
+                    let first = this.expression(true)?;
+                    if (this.skipOp(")")) {
+                        return Ok(first);
+                    }
+                    var list = Vector<usize>.create();
+                    list.push(first)?;
+                    while (this.skipOp(",")) {
+                        if (this.isOp(")")) {
+                            break;
+                        }
+                        list.push(this.expression(true)?)?;
+                    }
+                    this.expectOp(")")?;
+                    let start = this.itemSpan(list)?;
+                    return this.addExpr(ExprKind.Tuple, NONE, start, list.length, line);
+                }
+                if (w == "[") {
+                    let _ = this.next();
+                    var list = Vector<usize>.create();
+                    while (!this.skipOp("]")) {
+                        if (list.length > 0) {
+                            this.expectOp(",")?;
+                            if (this.skipOp("]")) {
+                                break;
+                            }
+                        }
+                        list.push(this.expression(true)?)?;
+                    }
+                    let start = this.itemSpan(list)?;
+                    return this.addExpr(ExprKind.List, NONE, start, list.length, line);
+                }
+                if (w == "{") {
+                    let _ = this.next();
+                    var list = Vector<usize>.create();
+                    while (!this.skipOp("}")) {
+                        if (list.length > 0) {
+                            this.expectOp(",")?;
+                            if (this.skipOp("}")) {
+                                break;
+                            }
+                        }
+                        list.push(this.expression(true)?)?;
+                        this.expectOp(":")?;
+                        list.push(this.expression(true)?)?;
+                    }
+                    let start = this.itemSpan(list)?;
+                    return this.addExpr(ExprKind.Map, NONE, start, list.length / 2, line);
+                }
+                return Err(this.unexpected());
+            }
+            _ => { return Err(this.unexpected()); }
+        }
+    }
+}
+
+/// Whether a block tag's first word ends a body rather than starts a statement.
+fn isEndTag(word: StringView) -> bool =>
+    word == "endif" || word == "elif" || word == "else" || word == "endfor" || word == "endset" ||
+        word == "endwith" || word == "endblock" || word == "endmacro" || word == "endcall" || word == "endfilter" ||
+        word == "endautoescape";
+
+fn isComparison(op: BinOp) -> bool => match (op) {
+    BinOp.Eq => true,
+    BinOp.Ne => true,
+    BinOp.Lt => true,
+    BinOp.Le => true,
+    BinOp.Gt => true,
+    BinOp.Ge => true,
+    BinOp.In => true,
+    BinOp.NotIn => true,
+    _ => false,
+};
