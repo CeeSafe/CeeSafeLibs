@@ -286,3 +286,63 @@ fn examples() -> Result<void, TestFailure> {
     Check.equalText("2024-07-14T21:14:00-04:00", text(borrow (Parse.offsetDateTime("%F %R %z", "2024-07-14 21:14 -0400")!)).view())?;
     return Ok();
 }
+
+/// TZif files and POSIX rules are untrusted input: random edits of real ones (bytes changed, counts and lengths
+/// among them, cut short, lengthened) must read or fail, never panic, and a zone read must answer.
+@test
+fn mutatedZoneData() -> Result<void, TestFailure> {
+    let original = readOut("/usr/share/zoneinfo/America/New_York") ?? {
+        Console.writeLine("SKIPPED mutatedZoneData: no /usr/share/zoneinfo/America/New_York");
+        return Ok();
+    };
+    var state: u64 = 0x2545F4914F6CDD1D;
+    var read: u64 = 0;
+    for (round in 0..3000) {
+        var bytes = Vector<u8>.create();
+        bytes.extend(original[..])!;
+        let edits = 1 + round % 6;
+        for (e in 0..edits) {
+            state = state ^ (state << 13);
+            state = state ^ (state >> 7);
+            state = state ^ (state << 17);
+            let at = truncate<usize>(state >> 16) % bytes.length;
+            let kind = state % 5;
+            if (kind == 0 && at > 44) {
+                bytes.truncate(at);
+            } else if (kind == 1) {
+                bytes.push(truncate<u8>(state >> 8))!;
+            } else {
+                // Header counts live in the first 44 bytes: hit them often.
+                let i = if (kind == 2) at % 44 else at;
+                bytes[i] = truncate<u8>(state >> 24);
+            }
+        }
+        match (TzZone.fromTzif("Fuzz", bytes[..])) {
+            Ok(z) => {
+                read += 1;
+                for (t in [-9000000000i64, -1, 0, 1700000000, 4000000000, 9000000000]) {
+                    let at = UnixTime { seconds: t, nanoseconds: 0 };
+                    let _ = z.offsetAt(at);
+                    let _ = z.abbreviationAt(at);
+                    let _ = z.resolve(DateTime.parse("2024-03-10T02:30:00")!);
+                }
+                let _ = z.transitions(UnixTime { seconds: 0, nanoseconds: 0 }, UnixTime { seconds: 4000000000, nanoseconds: 0 });
+            }
+            Err(_) => {}
+        }
+    }
+    for (rule in ["EST5EDT,M3.2.0,M11.1.0", "<+0330>-3:30<+0430>,J79/24,J263/24", "IST-2IDT,M3.4.4/26,M10.5.0",
+        "<-03>3<-02>,M3.5.0/-2,M10.5.0/-1", "AAA-24:59:59BBB,0/0,365/25", "X1Y,M13.1.0,M1.6.7", "UTC0"]) {
+        for (cut in 0..rule.length + 1) {
+            match (TzZone.posix(rule[..cut])) {
+                Ok(z) => {
+                    let _ = z.offsetAt(UnixTime { seconds: 1700000000, nanoseconds: 0 });
+                    let _ = z.transitions(UnixTime { seconds: 0, nanoseconds: 0 }, UnixTime { seconds: 4000000000, nanoseconds: 0 });
+                }
+                Err(_) => {}
+            }
+        }
+    }
+    Console.writeLine($"mutatedZoneData: 3000 edited files, {read} still read");
+    return Ok();
+}

@@ -103,7 +103,9 @@ let text = now.formatted("%B %-d, %Y %Z")?;                          // ADR 0390
 
 ## Tests
 
-`ceesafec test` (with an ADR 0390 compiler) runs five tests. `examples` needs no data. The others compare with
+`ceesafec test` (with an ADR 0390 compiler) runs six tests. `examples` needs no data; `mutatedZoneData` edits
+the system's America/New_York TZif file 3,000 times (header counts often) and cuts seven POSIX rules at every
+length, and every one reads or fails without a panic (the TZif reader's fuzzer, ADR 0407 §4). The others compare with
 Jiff 0.2.46 (the crate Laravel for Rust uses), which `tools/oracle` (a Rust program; `cargo run --release --
 out/oracle`) runs over the system's tz database and writes to `out/oracle/` (not committed; ADR 0409 Q4).
 `tools/oracle_data.sh` at the repository's root builds and runs it (`CEESAFEC_0390=… tools/oracle_data.sh time`).
@@ -116,8 +118,10 @@ Without the files the tests print `SKIPPED` and pass, unless `CEESAFELIBS_REQUIR
 | `parseAgainstJiff` | 4,040 | `Parse.*` of 21 patterns over formatted times, some upper-cased, spaced, cut or lengthened, and 40 cases on the rules |
 | `textAgainstJiff` | 51 | RFC 9557 and ISO 8601 spans, read and written |
 
-At the time of writing all agree. `--interp` runs them all (`--timeout 1400`); `--sweep alloc` on `examples` finds
-no failure of the package's own (the one left is lib/std's, making a static `Mutex`'s lock).
+At the time of writing all agree. In the interpreter (`--interp`), `examples`, `mutatedZoneData`, `textAgainstJiff`
+and `parseAgainstJiff` pass (the last in about nine minutes); `zonesAgainstJiff` and `zonedAgainstJiff` did not
+finish within 20 minutes there and were stopped. `--sweep alloc` on `examples` finds no failure of the package's own
+(the one left is lib/std's, making a static `Mutex`'s lock).
 
 ## Licence
 
