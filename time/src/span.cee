@@ -1,0 +1,475 @@
+// Spans of several units, as Jiff's: years, months, weeks, days, hours, minutes, seconds, milliseconds,
+// microseconds and nanoseconds, all of one sign; and the units and rounding modes of `until` and `round`.
+
+/// A unit of a span, largest first.
+@derive(Equal)
+public enum Unit {
+    Year,
+    Month,
+    Week,
+    Day,
+    Hour,
+    Minute,
+    Second,
+    Millisecond,
+    Microsecond,
+    Nanosecond,
+}
+
+impl Unit {
+    /// 0 for years to 9 for nanoseconds: a span's slot.
+    public fn index(this) -> usize => match (this) {
+        Unit.Year => 0,
+        Unit.Month => 1,
+        Unit.Week => 2,
+        Unit.Day => 3,
+        Unit.Hour => 4,
+        Unit.Minute => 5,
+        Unit.Second => 6,
+        Unit.Millisecond => 7,
+        Unit.Microsecond => 8,
+        Unit.Nanosecond => 9,
+    };
+
+    /// Whether this unit is at least as large as `other`.
+    public fn atLeast(this, other: Unit) -> bool => this.index() <= other.index();
+
+    /// The nanoseconds in one of this unit, for the units below a day (a day's length depends on the zone).
+    public fn nanoseconds(this) -> i64 => match (this) {
+        Unit.Hour => 3600000000000,
+        Unit.Minute => 60000000000,
+        Unit.Second => 1000000000,
+        Unit.Millisecond => 1000000,
+        Unit.Microsecond => 1000,
+        Unit.Nanosecond => 1,
+        _ => 86400000000000,
+    };
+}
+
+/// How a quantity is rounded to a multiple of a unit (Temporal's and Jiff's modes).
+@derive(Equal)
+public enum Rounding {
+    /// Toward positive infinity.
+    Ceil,
+    /// Toward negative infinity.
+    Floor,
+    /// Away from zero.
+    Expand,
+    /// Toward zero.
+    Trunc,
+    /// To the nearer; a tie toward positive infinity.
+    HalfCeil,
+    /// To the nearer; a tie toward negative infinity.
+    HalfFloor,
+    /// To the nearer; a tie away from zero (the usual rounding).
+    HalfExpand,
+    /// To the nearer; a tie toward zero.
+    HalfTrunc,
+    /// To the nearer; a tie to the even multiple.
+    HalfEven,
+}
+
+impl Rounding {
+    /// `quantity` rounded to a multiple of `increment` (at least 1).
+    public fn apply(this, quantity: i64, increment: i64) -> i64 {
+        var quotient = quantity / increment;
+        let remainder = quantity % increment;
+        if (remainder == 0) {
+            return quantity;
+        }
+        let sign: i64 = if (remainder < 0) -1 else 1;
+        let twice = if (remainder < 0) -remainder * 2 else remainder * 2;
+        let tie = twice == increment;
+        let nearer = twice > increment;
+        let away = match (this) {
+            Rounding.Ceil => sign > 0,
+            Rounding.Floor => sign < 0,
+            Rounding.Expand => true,
+            Rounding.Trunc => false,
+            Rounding.HalfCeil => nearer || (tie && sign > 0),
+            Rounding.HalfFloor => nearer || (tie && sign < 0),
+            Rounding.HalfExpand => nearer || tie,
+            Rounding.HalfTrunc => nearer,
+            Rounding.HalfEven => nearer || (tie && (quotient % 2 != 0)),
+        };
+        if (away) {
+            quotient += sign;
+        }
+        return quotient * increment;
+    }
+}
+
+/// The largest magnitude of each unit (Jiff's): what spans the years -9999 to 9999.
+static LIMITS: [i64; 10] = [
+    19998,
+    239976,
+    1043497,
+    7304484,
+    175307616,
+    10518456960,
+    631107417600,
+    631107417600000,
+    631107417600000000,
+    0x7FFFFFFFFFFFFFFF,
+];
+
+static LETTERS: [StringView; 10] = ["Y", "M", "W", "D", "H", "M", "S", "", "", ""];
+
+/// An amount of time in several units, as Jiff's `Span`: `Span.create().months(1).days(2)`. Every unit has the
+/// span's one sign: setting a negative value makes the whole span negative. Years, months, weeks and days are
+/// calendar units, whose length depends on where they are added; the rest are exact.
+@derive(Equal)
+public struct Span {
+    /// The magnitudes, years first.
+    amounts: [i64; 10];
+    /// -1, 0 or 1.
+    sign: i32;
+
+    /// The zero span.
+    public fn create() -> Span => Span { amounts: [0i64; 10], sign: 0 };
+
+    /// This span with `unit` set to `value`, or `OutOfRange` beyond Jiff's limits (19,998 years, 239,976 months,
+    /// 1,043,497 weeks, 7,304,484 days, 175,307,616 hours and so on).
+    public fn with(this, unit: Unit, value: i64) -> Result<Span, TimeError> {
+        let i = unit.index();
+        if (value == -0x7FFFFFFFFFFFFFFF - 1) {
+            return Err(TimeError.OutOfRange);
+        }
+        let magnitude = if (value < 0) -value else value;
+        if (magnitude > LIMITS[i]) {
+            return Err(TimeError.OutOfRange);
+        }
+        var s = this;
+        s.amounts[i] = magnitude;
+        if (value < 0) {
+            s.sign = -1;
+        } else if (s.allZero()) {
+            s.sign = 0;
+        } else if (this.sign == 0) {
+            s.sign = 1;
+        }
+        return Ok(s);
+    }
+
+    fn set(this, unit: Unit, value: i64) -> Span {
+        match (this.with(unit, value)) {
+            Ok(s) => { return s; }
+            Err(_) => { panic("Span: a unit beyond its limit"); }
+        }
+    }
+
+    fn allZero(this) -> bool {
+        for (k in 0..10usize) {
+            if (this.amounts[k] != 0) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /// This span with `n` years (panics beyond the limit; `with` returns an error instead).
+    public fn years(this, n: i64) -> Span => this.set(Unit.Year, n);
+    /// This span with `n` months.
+    public fn months(this, n: i64) -> Span => this.set(Unit.Month, n);
+    /// This span with `n` weeks.
+    public fn weeks(this, n: i64) -> Span => this.set(Unit.Week, n);
+    /// This span with `n` days.
+    public fn days(this, n: i64) -> Span => this.set(Unit.Day, n);
+    /// This span with `n` hours.
+    public fn hours(this, n: i64) -> Span => this.set(Unit.Hour, n);
+    /// This span with `n` minutes.
+    public fn minutes(this, n: i64) -> Span => this.set(Unit.Minute, n);
+    /// This span with `n` seconds.
+    public fn seconds(this, n: i64) -> Span => this.set(Unit.Second, n);
+    /// This span with `n` milliseconds.
+    public fn milliseconds(this, n: i64) -> Span => this.set(Unit.Millisecond, n);
+    /// This span with `n` microseconds.
+    public fn microseconds(this, n: i64) -> Span => this.set(Unit.Microsecond, n);
+    /// This span with `n` nanoseconds.
+    public fn nanoseconds(this, n: i64) -> Span => this.set(Unit.Nanosecond, n);
+
+    /// The signed amount of `unit`.
+    public fn get(this, unit: Unit) -> i64 => this.amounts[unit.index()] * (this.sign as i64);
+
+    /// The signed years.
+    public fn getYears(this) -> i64 => this.get(Unit.Year);
+    /// The signed months.
+    public fn getMonths(this) -> i64 => this.get(Unit.Month);
+    /// The signed weeks.
+    public fn getWeeks(this) -> i64 => this.get(Unit.Week);
+    /// The signed days.
+    public fn getDays(this) -> i64 => this.get(Unit.Day);
+    /// The signed hours.
+    public fn getHours(this) -> i64 => this.get(Unit.Hour);
+    /// The signed minutes.
+    public fn getMinutes(this) -> i64 => this.get(Unit.Minute);
+    /// The signed seconds.
+    public fn getSeconds(this) -> i64 => this.get(Unit.Second);
+    /// The signed milliseconds.
+    public fn getMilliseconds(this) -> i64 => this.get(Unit.Millisecond);
+    /// The signed microseconds.
+    public fn getMicroseconds(this) -> i64 => this.get(Unit.Microsecond);
+    /// The signed nanoseconds.
+    public fn getNanoseconds(this) -> i64 => this.get(Unit.Nanosecond);
+
+    /// -1, 0 or 1.
+    public fn signum(this) -> i32 => this.sign;
+
+    /// Whether every unit is zero.
+    public fn isZero(this) -> bool => this.sign == 0;
+
+    /// Whether the span is negative.
+    public fn isNegative(this) -> bool => this.sign < 0;
+
+    /// The span with the other sign.
+    public fn negated(this) -> Span {
+        var s = this;
+        s.sign = -this.sign;
+        return s;
+    }
+
+    /// Whether it has years, months, weeks or days.
+    public fn hasCalendarUnits(this) -> bool =>
+        this.amounts[0] != 0 || this.amounts[1] != 0 || this.amounts[2] != 0 || this.amounts[3] != 0;
+
+    /// The units below a day, as signed seconds and nanoseconds (the nanoseconds of the same sign, under a second).
+    public fn exactPart(this) -> (i64, i64) {
+        let a = this.amounts;
+        var seconds = a[4] * 3600 + a[5] * 60 + a[6] + a[7] / 1000 + a[8] / 1000000 + a[9] / 1000000000;
+        var nanos = (a[7] % 1000) * 1000000 + (a[8] % 1000000) * 1000 + a[9] % 1000000000;
+        seconds += nanos / 1000000000;
+        nanos = nanos % 1000000000;
+        let s = this.sign as i64;
+        return (seconds * s, nanos * s);
+    }
+
+    /// A span of `seconds` and `nanos` (one sign) in hours (or `largest`, below a day) down to nanoseconds, as
+    /// Jiff's `from_invariant_duration`.
+    public fn balanced(largest: Unit, seconds: i64, nanos: i64) -> Result<Span, TimeError> {
+        let negative = seconds < 0 || nanos < 0;
+        let s = if (seconds < 0) -seconds else seconds;
+        let n = if (nanos < 0) -nanos else nanos;
+        var out = Span.create();
+        var rest = s;
+        if (largest.atLeast(Unit.Hour)) {
+            out = out.with(Unit.Hour, rest / 3600)?;
+            rest = rest % 3600;
+        }
+        if (largest.atLeast(Unit.Minute)) {
+            out = out.with(Unit.Minute, rest / 60)?;
+            rest = rest % 60;
+        }
+        if (largest.atLeast(Unit.Second)) {
+            out = out.with(Unit.Second, rest)?;
+            out = out.with(Unit.Millisecond, n / 1000000)?;
+            out = out.with(Unit.Microsecond, n / 1000 % 1000)?;
+            out = out.with(Unit.Nanosecond, n % 1000)?;
+        } else if (largest == Unit.Millisecond) {
+            out = out.with(Unit.Millisecond, checked(s, 1000, n / 1000000)?)?;
+            out = out.with(Unit.Microsecond, n / 1000 % 1000)?;
+            out = out.with(Unit.Nanosecond, n % 1000)?;
+        } else if (largest == Unit.Microsecond) {
+            out = out.with(Unit.Microsecond, checked(s, 1000000, n / 1000)?)?;
+            out = out.with(Unit.Nanosecond, n % 1000)?;
+        } else {
+            out = out.with(Unit.Nanosecond, checked(s, 1000000000, n)?)?;
+        }
+        return Ok(if (negative) out.negated() else out);
+    }
+
+    /// An ISO 8601 duration as Jiff reads one: an optional sign, `P`, then years, months, weeks and days, then `T`
+    /// and hours, minutes and seconds, each a number and its letter (either case), in that order; the last unit may
+    /// have a fraction of up to nine digits (`PT1.5H` is 1 hour 30 minutes, `PT0.25S` 250 milliseconds).
+    public fn parse(text: StringView) -> Result<Span, TimeError> {
+        let b = text.bytes();
+        var i: usize = 0;
+        var negative = false;
+        if (i < b.length && (b[i] == '+' as u8 || b[i] == '-' as u8)) {
+            negative = b[i] == '-' as u8;
+            i += 1;
+        }
+        if (i >= b.length || (b[i] != 'P' as u8 && b[i] != 'p' as u8)) {
+            return Err(TimeError.BadText);
+        }
+        i += 1;
+        var out = Span.create();
+        var inTime = false;
+        var next: usize = 0; // the first unit still allowed
+        var any = false;
+        var fractionSeen = false;
+        while (i < b.length) {
+            let c = b[i];
+            if (c == 'T' as u8 || c == 't' as u8) {
+                if (inTime) {
+                    return Err(TimeError.BadText);
+                }
+                inTime = true;
+                next = 4;
+                i += 1;
+                if (i >= b.length) {
+                    return Err(TimeError.BadText);
+                }
+                continue;
+            }
+            if (fractionSeen) {
+                return Err(TimeError.BadText);
+            }
+            var value: i64 = 0;
+            let start = i;
+            while (i < b.length && b[i] >= '0' as u8 && b[i] <= '9' as u8) {
+                if (value > 99999999999999999) {
+                    return Err(TimeError.OutOfRange);
+                }
+                value = value * 10 + ((b[i] - '0' as u8) as i64);
+                i += 1;
+            }
+            if (i == start) {
+                return Err(TimeError.BadText);
+            }
+            var fraction: i64 = -1;
+            if (i < b.length && (b[i] == '.' as u8 || b[i] == ',' as u8)) {
+                i += 1;
+                fraction = 0;
+                var digits = 0;
+                while (i < b.length && b[i] >= '0' as u8 && b[i] <= '9' as u8) {
+                    if (digits == 9) {
+                        return Err(TimeError.BadText);
+                    }
+                    fraction = fraction * 10 + ((b[i] - '0' as u8) as i64);
+                    digits += 1;
+                    i += 1;
+                }
+                if (digits == 0) {
+                    return Err(TimeError.BadText);
+                }
+                while (digits < 9) {
+                    fraction *= 10;
+                    digits += 1;
+                }
+            }
+            if (i >= b.length) {
+                return Err(TimeError.BadText);
+            }
+            let letter = b[i] | 0x20;
+            i += 1;
+            let unit: usize = if (!inTime) match (letter) {
+                0x79 => 0, // y
+                0x6D => 1, // m
+                0x77 => 2, // w
+                0x64 => 3, // d
+                _ => 10,
+            } else match (letter) {
+                0x68 => 4, // h
+                0x6D => 5, // m
+                0x73 => 6, // s
+                _ => 10,
+            };
+            if (unit == 10 || unit < next) {
+                return Err(TimeError.BadText);
+            }
+            if (fraction >= 0 && !inTime) {
+                return Err(TimeError.BadText);
+            }
+            next = unit + 1;
+            any = true;
+            out = out.with(unitAt(unit), value)?;
+            if (fraction >= 0) {
+                fractionSeen = true;
+                // The fraction of an hour or minute in nanoseconds, spread over the smaller units.
+                let nanos = if (unit == 4) fraction * 3600 else if (unit == 5) fraction * 60 else fraction;
+                let whole = nanos / 1000000000;
+                let sub = nanos % 1000000000;
+                if (unit == 4) {
+                    out = out.with(Unit.Minute, whole / 60)?;
+                    out = out.with(Unit.Second, whole % 60)?;
+                } else if (unit == 5) {
+                    out = out.with(Unit.Second, whole)?;
+                }
+                out = out.with(Unit.Millisecond, sub / 1000000)?;
+                out = out.with(Unit.Microsecond, sub / 1000 % 1000)?;
+                out = out.with(Unit.Nanosecond, sub % 1000)?;
+            }
+        }
+        if (!any) {
+            return Err(TimeError.BadText);
+        }
+        return Ok(if (negative) out.negated() else out);
+    }
+}
+
+fn unitAt(i: usize) -> Unit => match (i) {
+    0 => Unit.Year,
+    1 => Unit.Month,
+    2 => Unit.Week,
+    3 => Unit.Day,
+    4 => Unit.Hour,
+    5 => Unit.Minute,
+    6 => Unit.Second,
+    7 => Unit.Millisecond,
+    8 => Unit.Microsecond,
+    _ => Unit.Nanosecond,
+};
+
+/// `whole × scale + part`, or `OutOfRange` on overflow.
+fn checked(whole: i64, scale: i64, part: i64) -> Result<i64, TimeError> {
+    if (whole > (0x7FFFFFFFFFFFFFFF - part) / scale) {
+        return Err(TimeError.OutOfRange);
+    }
+    return Ok(whole * scale + part);
+}
+
+/// ISO 8601, as Jiff writes it: `P1Y2M3DT4H5M6.789S`, `-P1D`, `PT0S`; milliseconds, microseconds and nanoseconds
+/// go into the seconds' fraction.
+impl Display for Span {
+    fn display<S: TextSink>(borrow this, out: borrow mut S, spec: FormatSpec) {
+        let a = this.amounts;
+        if (this.sign < 0) {
+            out.put("-");
+        }
+        out.put("P");
+        for (k in 0..4usize) {
+            if (a[k] != 0) {
+                let v = a[k];
+                Display.display(borrow v, out, FormatSpec.plain());
+                out.put(LETTERS[k]);
+            }
+        }
+        let hasTime = a[4] != 0 || a[5] != 0 || a[6] != 0 || a[7] != 0 || a[8] != 0 || a[9] != 0;
+        if (!hasTime) {
+            if (this.sign == 0) {
+                out.put("T0S");
+            }
+            return;
+        }
+        out.put("T");
+        for (k in 4..6usize) {
+            if (a[k] != 0) {
+                let v = a[k];
+                Display.display(borrow v, out, FormatSpec.plain());
+                out.put(LETTERS[k]);
+            }
+        }
+        if (a[7] == 0 && a[8] == 0 && a[9] == 0) {
+            if (a[6] != 0) {
+                let v = a[6];
+                Display.display(borrow v, out, FormatSpec.plain());
+                out.put("S");
+            }
+            return;
+        }
+        let nanosTotal = (a[7] % 1000) * 1000000 + (a[8] % 1000000) * 1000 + a[9] % 1000000000;
+        let whole = a[6] + a[7] / 1000 + a[8] / 1000000 + a[9] / 1000000000 + nanosTotal / 1000000000;
+        var frac = nanosTotal % 1000000000;
+        Display.display(borrow whole, out, FormatSpec.plain());
+        if (frac != 0) {
+            out.put(".");
+            var digits: u32 = 9;
+            while (frac % 10 == 0) {
+                frac /= 10;
+                digits -= 1;
+            }
+            Display.display(borrow frac, out, FormatSpec.of(digits, '0', 2, -1, 10, false, true, false));
+        }
+        out.put("S");
+    }
+}

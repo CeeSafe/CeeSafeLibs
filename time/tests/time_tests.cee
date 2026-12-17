@@ -1,0 +1,288 @@
+// The time package against Jiff 0.2.46 on the files tools/oracle writes to out/oracle (not committed), and
+// examples that need no generated data.
+
+/// A test whose generated data is absent is SKIPPED, not passed: `ceesafec test` has no skipped outcome for it, so
+/// the notice goes to both streams (`--show-output` shows it) and the test passes, unless
+/// CEESAFELIBS_REQUIRE_ORACLE is set, as tools/oracle_data.sh sets it, where it fails.
+fn skipped(test: StringView, file: StringView, how: StringView) -> Result<void, TestFailure> {
+    let notice = String.format($"SKIPPED {test}: out/oracle/{file} is missing; run {how} (see the README)")!;
+    Console.writeLine(notice.view());
+    Console.writeErrorLine(notice.view());
+    if (Environment.variable("CEESAFELIBS_REQUIRE_ORACLE").isSome()) {
+        return Check.fail(notice.view());
+    }
+    return Ok();
+}
+
+fn readOut(path: StringView) -> Vector<u8>? {
+    var file = match (File.open(path)) {
+        Ok(f) => f,
+        Err(_) => { return null; }
+    };
+    var bytes = Vector<u8>.create();
+    var buffer = [0u8; 65536];
+    loop {
+        let n = file.read(mut buffer[..])!;
+        if (n == 0) {
+            break;
+        }
+        bytes.extend(buffer[..n])!;
+    }
+    return Some(bytes);
+}
+
+fn outFile(name: StringView) -> String? {
+    var path = String.from("out/oracle/")!;
+    path.append(name)!;
+    let bytes = readOut(path.view()) ?? {
+        var up = String.from("../out/oracle/")!;
+        up.append(name)!;
+        readOut(up.view()) ?? { return null; }
+    };
+    return Some(String.from(StringView.fromUtf8(bytes[..])!)!);
+}
+
+fn columnsOf<region r>(line: StringView<r>) -> Vector<StringView<r>> {
+    var columns = Vector<StringView<r>>.create();
+    for (c in line.split("\t")) {
+        columns.push(c)!;
+    }
+    return columns;
+}
+
+fn unitNamed(name: StringView) -> Unit => match (name) {
+    "year" => Unit.Year,
+    "month" => Unit.Month,
+    "week" => Unit.Week,
+    "day" => Unit.Day,
+    "hour" => Unit.Hour,
+    "minute" => Unit.Minute,
+    "second" => Unit.Second,
+    "millisecond" => Unit.Millisecond,
+    "microsecond" => Unit.Microsecond,
+    _ => Unit.Nanosecond,
+};
+
+fn modeNamed(name: StringView) -> Rounding => match (name) {
+    "ceil" => Rounding.Ceil,
+    "floor" => Rounding.Floor,
+    "expand" => Rounding.Expand,
+    "trunc" => Rounding.Trunc,
+    "halfCeil" => Rounding.HalfCeil,
+    "halfFloor" => Rounding.HalfFloor,
+    "halfExpand" => Rounding.HalfExpand,
+    "halfTrunc" => Rounding.HalfTrunc,
+    _ => Rounding.HalfEven,
+};
+
+fn shown<T: Display>(r: Result<T, TimeError>) -> String => match (r) {
+    Ok(v) => String.format($"{v}")!,
+    Err(_) => String.from("ERR")!,
+};
+
+fn zonedOf(text: StringView) -> Zoned => Zoned.parse(text)!;
+
+/// Counts a comparison; prints the first few that differ.
+struct Tally {
+    count: u64;
+    failures: u64;
+
+    fn check(borrow mut this, what: StringView, got: StringView, want: StringView) {
+        this.count += 1;
+        if (got != want) {
+            this.failures += 1;
+            if (this.failures <= 12) {
+                Console.writeLine($"{what}: got {got}, want {want}");
+            }
+        }
+    }
+
+    fn finish(borrow this, name: StringView) -> Result<void, TestFailure> {
+        let count = this.count;
+        let failures = this.failures;
+        Console.writeLine($"{name}: {count} cases, {failures} differ");
+        Check.isTrue(count > 0, "some cases")?;
+        return Check.equalU64(0, failures);
+    }
+}
+
+@test
+fn zonesAgainstJiff() -> Result<void, TestFailure> {
+    let text = outFile("zones.txt") ?? {
+        return skipped("zonesAgainstJiff", "zones.txt", "tools/oracle or tools/oracle_data.sh");
+    };
+    var tally = Tally { count: 0, failures: 0 };
+    var current = String.create();
+    var zone: TzZone? = null;
+    for (line in text.view().split("\n")) {
+        if (line.length == 0) {
+            continue;
+        }
+        let c = columnsOf(line);
+        if (current.view() != c[0]) {
+            current = String.from(c[0])!;
+            zone = match (TzZone.named(c[0])) {
+                Ok(z) => Some(z),
+                Err(_) => null,
+            };
+        }
+        let z = match (zone.asBorrow()) {
+            Some(z) => z,
+            null => {
+                tally.check(line, "unknown zone", c[2]);
+                continue;
+            }
+        };
+        let at = UnixTime { seconds: NumberParsing.parseI64(c[1].bytes())!, nanoseconds: 0 };
+        let offset = z.offsetAt(at);
+        let abbreviation = z.abbreviationAt(at);
+        let dst = if (z.isDst(at)) "1" else "0";
+        let got = String.format($"{offset}\t{abbreviation}\t{dst}")!;
+        let want = line[c[0].length + c[1].length + 2..];
+        tally.check(line, got.view(), want);
+    }
+    return tally.finish("zonesAgainstJiff");
+}
+
+@test
+fn zonedAgainstJiff() -> Result<void, TestFailure> {
+    let text = outFile("zoned.txt") ?? {
+        return skipped("zonedAgainstJiff", "zoned.txt", "tools/oracle or tools/oracle_data.sh");
+    };
+    var tally = Tally { count: 0, failures: 0 };
+    for (line in text.view().split("\n")) {
+        if (line.length == 0) {
+            continue;
+        }
+        let c = columnsOf(line);
+        let a = zonedOf(c[1]);
+        let kind = c[0];
+        if (kind == "plus") {
+            let span = Span.parse(c[2])!;
+            tally.check(line, shown(a.plus(span)).view(), c[3]);
+        } else if (kind == "until") {
+            let b = zonedOf(c[2]);
+            tally.check(line, shown(a.until(borrow b, unitNamed(c[3]))).view(), c[4]);
+        } else if (kind == "round") {
+            tally.check(line, shown(a.round(unitNamed(c[2]), modeNamed(c[3]))).view(), c[4]);
+        } else if (kind == "edges") {
+            tally.check(line, shown(a.startOfDay()).view(), c[2]);
+            tally.check(line, shown(a.endOfDay()).view(), c[3]);
+            tally.check(line, shown(a.firstOfMonth()).view(), c[4]);
+            tally.check(line, shown(a.lastOfMonth()).view(), c[5]);
+        } else if (kind == "format") {
+            tally.check(line, shown(a.formatted(c[2])).view(), c[3]);
+        }
+        // Each time read back is the time written.
+        let back = String.format($"{a}")!;
+        tally.check(line, back.view(), c[1]);
+    }
+    return tally.finish("zonedAgainstJiff");
+}
+
+@test
+fn parseAgainstJiff() -> Result<void, TestFailure> {
+    let text = outFile("parse.txt") ?? {
+        return skipped("parseAgainstJiff", "parse.txt", "tools/oracle or tools/oracle_data.sh");
+    };
+    var tally = Tally { count: 0, failures: 0 };
+    for (line in text.view().split("\n")) {
+        if (line.length == 0) {
+            continue;
+        }
+        let c = columnsOf(line);
+        let kind = c[0];
+        let got = if (kind == "date") shown(Parse.date(c[1], c[2]))
+            else if (kind == "time") shown(Parse.time(c[1], c[2]))
+            else if (kind == "dateTime") shown(Parse.dateTime(c[1], c[2]))
+            else if (kind == "offsetDateTime") shown(Parse.offsetDateTime(c[1], c[2]))
+            else shown(Parse.zoned(c[1], c[2]));
+        tally.check(line, got.view(), c[3]);
+    }
+    return tally.finish("parseAgainstJiff");
+}
+
+@test
+fn textAgainstJiff() -> Result<void, TestFailure> {
+    let text = outFile("text.txt") ?? {
+        return skipped("textAgainstJiff", "text.txt", "tools/oracle or tools/oracle_data.sh");
+    };
+    var tally = Tally { count: 0, failures: 0 };
+    for (line in text.view().split("\n")) {
+        if (line.length == 0) {
+            continue;
+        }
+        let c = columnsOf(line);
+        let got = if (c[0] == "zoned") shown(Zoned.parse(c[1])) else shown(Span.parse(c[1]));
+        tally.check(line, got.view(), c[2]);
+    }
+    return tally.finish("textAgainstJiff");
+}
+
+fn text<T: Display>(v: borrow T) -> String => String.format($"{v}")!;
+
+@test
+fn examples() -> Result<void, TestFailure> {
+    // A POSIX rule: New York's since 2007.
+    let ny = TzZone.posix("EST5EDT,M3.2.0,M11.1.0")!;
+    let july = UnixTime.parseRfc3339("2024-07-01T12:00:00Z")!;
+    Check.equalI64(-14400, ny.offsetAt(july) as i64)?;
+    Check.equalText("EDT", ny.abbreviationAt(july))?;
+    Check.isTrue(ny.isDst(july), "July is summer time")?;
+    let year = ny.transitions(UnixTime.parseRfc3339("2024-01-01T00:00:00Z")!, UnixTime.parseRfc3339("2025-01-01T00:00:00Z")!)!;
+    Check.equalU64(2, year.length as u64)?;
+    Check.equalText("2024-03-10T07:00:00Z", text(year[0]).view())?;
+    Check.equalText("2024-11-03T06:00:00Z", text(year[1]).view())?;
+
+    // A day across the change is 23 hours; 24 hours is not a day.
+    let before = Zoned.fromDateTime(DateTime.parse("2024-03-09T12:00:00")!, ny.clone())!;
+    let day = before.plus(Span.create().days(1))!;
+    Check.equalText("2024-03-10T12:00:00-04:00[EST5EDT,M3.2.0,M11.1.0]", text(borrow day).view())?;
+    let hours = before.plus(Span.create().hours(24))!;
+    Check.equalText("2024-03-10T13:00:00-04:00[EST5EDT,M3.2.0,M11.1.0]", text(borrow hours).view())?;
+    Check.equalText("P1D", text(borrow (before.until(borrow day, Unit.Day)!)).view())?;
+    Check.equalText("PT23H", text(borrow (before.until(borrow day, Unit.Hour)!)).view())?;
+    Check.equalText("-P1D", text(borrow (before.since(borrow day, Unit.Year)!)).view())?;
+    // A time in the gap moves forward; one in the fold is the earlier.
+    let gap = Zoned.fromDateTime(DateTime.parse("2024-03-10T02:30:00")!, ny.clone())!;
+    Check.equalText("2024-03-10T03:30:00-04:00[EST5EDT,M3.2.0,M11.1.0]", text(borrow gap).view())?;
+    let fold = Zoned.fromDateTime(DateTime.parse("2024-11-03T01:30:00")!, ny.clone())!;
+    Check.equalI64(-14400, fold.offsetSeconds() as i64)?;
+    Check.equalText("EDT", fold.abbreviation())?;
+    Check.equalText("2024-11-03T23:59:59.999999999-05:00[EST5EDT,M3.2.0,M11.1.0]", text(borrow (fold.endOfDay()!)).view())?;
+    Check.equalText("2024-11-03T02:00:00-05:00[EST5EDT,M3.2.0,M11.1.0]",
+        text(borrow (fold.round(Unit.Hour, Rounding.HalfExpand)!)).view())?;
+    Check.equalText("2024-11-01T01:30:00-04:00[EST5EDT,M3.2.0,M11.1.0]", text(borrow (fold.firstOfMonth()!)).view())?;
+    Check.equalText("Sunday 3 November 2024, 01:30 EDT", fold.formatted("%A %-d %B %Y, %H:%M %Z")!.view())?;
+    Check.isTrue(fold.formatted("%Q %%Z").isOk(), "a %% stays")?;
+
+    // Fixed offsets, and UTC.
+    Check.equalText("+05:30", TzZone.fixed(19800)!.name())?;
+    Check.equalText("UTC", TzZone.fixed(0)!.name())?;
+    Check.isTrue(TzZone.fixed(86400).isErr(), "a day is too much")?;
+    Check.isTrue(TzZone.named("../etc/passwd").isErr(), "no paths")?;
+
+    // RFC 9557.
+    let z = Zoned.parse("2024-06-01T12:00:00+05:30[+05:30]")!;
+    Check.equalText("2024-06-01T12:00:00+05:30[+05:30]", text(borrow z).view())?;
+    Check.isTrue(Zoned.parse("2024-06-01T12:00:00+05:30").isErr(), "a zone is needed")?;
+
+    // Spans.
+    let span = Span.create().years(1).months(2).days(3).hours(4).milliseconds(1500);
+    Check.equalText("P1Y2M3DT4H1.5S", text(borrow span).view())?;
+    Check.equalText("PT1H30M", text(borrow (Span.parse("PT1.5H")!)).view())?;
+    Check.equalText("-P2W", text(Span.create().weeks(-2)).view())?;
+    Check.equalI64(-2, Span.create().days(1).hours(-2).getDays() + Span.create().days(1).hours(-2).getHours() + 1)?;
+    Check.isTrue(Span.create().with(Unit.Year, 20000).isErr(), "beyond the limit")?;
+    Check.equalI64(10, Rounding.HalfEven.apply(15, 10) - 10)?;
+    Check.equalI64(-20, Rounding.Floor.apply(-15, 10))?;
+
+    // Reading by pattern.
+    let d = Parse.date("%d/%m/%Y", "29/02/2024")!;
+    Check.equalText("2024-02-29", text(borrow d).view())?;
+    Check.isTrue(Parse.date("%d/%m/%Y", "29/02/2023").isErr(), "no such date")?;
+    Check.isTrue(Parse.time("%H:%M %Z", "10:00 EST").isErr(), "%Z is refused")?;
+    Check.equalText("2024-07-14T21:14:00", text(borrow (Parse.dateTime("%b %e %Y %I:%M %p", "jul 14 2024 9:14 pm")!)).view())?;
+    Check.equalText("2024-07-14T21:14:00-04:00", text(borrow (Parse.offsetDateTime("%F %R %z", "2024-07-14 21:14 -0400")!)).view())?;
+    return Ok();
+}
