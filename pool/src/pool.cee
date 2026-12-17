@@ -1,0 +1,434 @@
+// A pool of connections, generic over the driver (CeeSafe's ADR 0401): `get` lends an idle connection or opens one,
+// up to a limit, and waits for one otherwise; a `Lease` gives its connection back when it is dropped.
+//
+// No lock: the idle connections travel through a channel whose capacity is `maxSize`. Each place counted in `open`
+// is a connection lent, one being opened, or an item in the channel: an idle connection, or an empty item that says
+// a place came free (a connection was dropped), so that a task waiting on the channel wakes and opens one. So the
+// channel never fills, a lease's `drop` returns its connection with `trySend` without waiting, and async code
+// never blocks on a lock.
+
+/// What a pool needs of a driver: how to open a connection, and how to tell whether one can be lent again.
+/// `C` is the connection's type, `E` the error `connect` gives.
+public interface PoolManager<C, E> {
+    /// Opens a new connection.
+    async fn connect(borrow this) -> Result<C, E>;
+
+    /// Asked before a connection that sat idle `checkAfterMs` or longer is lent again (a `SELECT 1` or a `PING`):
+    /// false drops it, and the pool tries the next one or opens one.
+    async fn check(borrow this, connection: borrow mut C) -> bool => true;
+
+    /// Asked when a lease gives its connection back: false drops it (it is broken, or still inside a transaction).
+    @effects()
+    fn reusable(borrow this, connection: borrow C) -> bool => true;
+}
+
+/// The milliseconds of the monotonic clock: the pool's default clock.
+@effects()
+fn monotonicMillis() -> u64 => Clock.monotonicNanos() / 1000000;
+
+/// How a pool behaves. `PoolOptions.defaults()` gives Laravel for Rust's: up to 10 connections, a wait of up to 30
+/// seconds, connections closed after 10 minutes idle or 30 minutes open, and a check after 5 seconds idle.
+public struct PoolOptions {
+    /// The most connections open at once, lent, idle or being opened. At least 1.
+    public maxSize: u32;
+    /// How many idle connections are kept whatever their idle time: `maxSize(1).minIdle(1)` with no lifetime keeps
+    /// one connection, and an SQLite `:memory:` database with it, as long as the pool.
+    public minIdle: u32;
+    /// How long `get` waits in line before `PoolError.Timeout`.
+    public acquireTimeoutMs: u64;
+    /// An idle connection is closed after this long unused, unless it is one of the `minIdle`; null: never.
+    public idleTimeoutMs: u64?;
+    /// A connection is closed when it is returned or found idle this long after it was opened; null: never.
+    public maxLifetimeMs: u64?;
+    /// A connection idle this long or longer is checked (`PoolManager.check`) before it is lent; 0: always.
+    public checkAfterMs: u64;
+    /// The clock, in milliseconds; tests give one they can move.
+    public clock: @effects() fn() -> u64;
+
+    /// Laravel for Rust's settings (above).
+    public fn defaults() -> PoolOptions => PoolOptions {
+        maxSize: 10,
+        minIdle: 0,
+        acquireTimeoutMs: 30000,
+        idleTimeoutMs: Some(600000u64),
+        maxLifetimeMs: Some(1800000u64),
+        checkAfterMs: 5000,
+        clock: monotonicMillis,
+    };
+
+    /// With `n` as `maxSize` (at least 1).
+    public fn withMaxSize(this, n: u32) -> PoolOptions {
+        var o = this;
+        o.maxSize = if (n == 0) 1 else n;
+        return o;
+    }
+
+    /// With `n` as `minIdle`.
+    public fn withMinIdle(this, n: u32) -> PoolOptions {
+        var o = this;
+        o.minIdle = n;
+        return o;
+    }
+
+    /// With `ms` as `acquireTimeoutMs`.
+    public fn withAcquireTimeoutMs(this, ms: u64) -> PoolOptions {
+        var o = this;
+        o.acquireTimeoutMs = ms;
+        return o;
+    }
+
+    /// With `ms` as `idleTimeoutMs`.
+    public fn withIdleTimeoutMs(this, ms: u64?) -> PoolOptions {
+        var o = this;
+        o.idleTimeoutMs = ms;
+        return o;
+    }
+
+    /// With `ms` as `maxLifetimeMs`.
+    public fn withMaxLifetimeMs(this, ms: u64?) -> PoolOptions {
+        var o = this;
+        o.maxLifetimeMs = ms;
+        return o;
+    }
+
+    /// With `ms` as `checkAfterMs`.
+    public fn withCheckAfterMs(this, ms: u64) -> PoolOptions {
+        var o = this;
+        o.checkAfterMs = ms;
+        return o;
+    }
+
+    /// With `clock` as the clock.
+    public fn withClock(this, clock: @effects() fn() -> u64) -> PoolOptions {
+        var o = this;
+        o.clock = clock;
+        return o;
+    }
+}
+
+/// Why `get` gave no connection.
+public enum PoolError<E> {
+    /// No connection came free within `acquireTimeoutMs`.
+    Timeout,
+    /// The pool was closed.
+    Closed,
+    /// The waiting task was cancelled.
+    Cancelled,
+    /// Opening a connection failed: the driver's error, whole.
+    Connect(E),
+    /// Memory ran out.
+    OutOfMemory,
+}
+
+/// How many connections a pool has, for monitoring and tests.
+public struct PoolStatus {
+    /// Lent, idle or being opened (a place freed and not yet taken again does not count).
+    public open: u32;
+    /// Idle in the pool.
+    public idle: u32;
+    /// Tasks waiting in `get`.
+    public waiting: u32;
+}
+
+/// An item of the idle channel: a connection given back, or, empty, a place that came free.
+struct Returned<C> {
+    connection: C?;
+    openedAt: u64;
+    usedAt: u64;
+}
+
+struct Shared<C: Send, E: Send, M: PoolManager<C, E> + Share> {
+    manager: M;
+    options: PoolOptions;
+    idle: Channel<Returned<C>>;
+    open: AtomicU32;
+    idleCount: AtomicU32;
+    /// Empty items in the channel: places counted in `open` that are free.
+    freeCount: AtomicU32;
+    waiting: AtomicU32;
+    closed: AtomicBool;
+}
+
+impl<C: Send, E: Send, M: PoolManager<C, E> + Share> Shared<C, E, M> {
+    /// Gives up one place counted in `open`, and tells a task that may be waiting that it is free.
+    @effects()
+    fn free(borrow this) {
+        if (this.closed.load()) {
+            let _ = this.open.fetchSub(1);
+            return;
+        }
+        let _ = this.freeCount.fetchAdd(1);
+        match (this.idle.trySend(Returned<C> { connection: null, openedAt: 0, usedAt: 0 })) {
+            Ok() => {}
+            Err(_) => {
+                let _ = this.freeCount.fetchSub(1);
+                let _ = this.open.fetchSub(1);
+            }
+        }
+    }
+
+    /// Takes a place for a new connection if fewer than `maxSize` are open.
+    @effects()
+    fn reserve(borrow this) -> bool {
+        loop {
+            let n = this.open.load();
+            if (n >= this.options.maxSize) {
+                return false;
+            }
+            if (this.open.compareExchange(n, n + 1).isOk()) {
+                return true;
+            }
+        }
+    }
+}
+
+/// What a task waiting on the idle channel learned.
+enum Waited<C> {
+    Item(Returned<C>),
+    Closed,
+    TimedOut,
+    Cancelled,
+}
+
+/// A pool of connections of type `C` that `M` opens. `clone` gives another handle to the same pool, which may go
+/// to other tasks and threads. Nothing is opened until the first `get`.
+///
+/// ```
+/// let pool = ConnectionPool.create(manager, PoolOptions.defaults().withMaxSize(20))?;
+/// var lease = await pool.get()?;
+/// lease.connection().query(...);      // the connection goes back when `lease` is dropped
+/// ```
+public struct ConnectionPool<C: Send, E: Send, M: PoolManager<C, E> + Share> {
+    shared: Arc<Shared<C, E, M>>;
+
+    /// A pool of the connections `manager` opens, with `options`.
+    public fn create(manager: M, options: PoolOptions) -> Result<ConnectionPool<C, E, M>, AllocError> {
+        let idle = Channel<Returned<C>>.create(options.maxSize as usize)?;
+        let shared = Shared {
+            manager: manager,
+            options: options,
+            idle: idle,
+            open: AtomicU32.create(0),
+            idleCount: AtomicU32.create(0),
+            freeCount: AtomicU32.create(0),
+            waiting: AtomicU32.create(0),
+            closed: AtomicBool.create(false),
+        };
+        return Ok(ConnectionPool { shared: Arc.create(shared)? });
+    }
+
+    /// Another handle to the same pool.
+    public fn clone(borrow this) -> ConnectionPool<C, E, M> => ConnectionPool { shared: this.shared.clone() };
+
+    /// The pool's driver.
+    public fn manager(borrow this) -> borrow M => borrow this.shared.get().manager;
+
+    /// How many connections are open and idle, and how many tasks wait.
+    public fn status(borrow this) -> PoolStatus {
+        let s = this.shared.get();
+        let open = s.open.load();
+        let free = s.freeCount.load();
+        return PoolStatus {
+            open: if (open > free) open - free else 0,
+            idle: s.idleCount.load(),
+            waiting: s.waiting.load(),
+        };
+    }
+
+    /// Drops the idle connections and refuses later `get`s with `PoolError.Closed`; the tasks waiting get it too. A
+    /// lease out now drops its connection when it is returned.
+    public fn close(borrow this) {
+        let s = this.shared.get();
+        s.closed.store(true);
+        s.idle.close();
+        loop {
+            match (s.idle.tryRecv()) {
+                Some(item) => { this.dropItem(item); }
+                null => { break; }
+            }
+        }
+    }
+
+    /// A connection: an idle one (checked first if it sat idle `checkAfterMs`), or a new one while fewer than
+    /// `maxSize` are open, or the first that comes free, waiting up to `acquireTimeoutMs`.
+    public async fn get(borrow this) -> Result<Lease<C, E, M>, PoolError<E>> {
+        let s = this.shared.get();
+        let options = borrow s.options;
+        let deadline = options.clock() + options.acquireTimeoutMs;
+        loop {
+            if (s.closed.load()) {
+                return Err(PoolError.Closed);
+            }
+            let found = s.idle.tryRecv();
+            if (found.isSome()) {
+                match (await this.take(found!)) {
+                    Some(lease) => { return lease; }
+                    null => { continue; }
+                }
+            }
+            if (s.reserve()) {
+                return await this.open();
+            }
+            let now = options.clock();
+            let left = if (deadline > now) deadline - now else 0;
+            let mine = s.idle.clone();
+            let _ = s.waiting.fetchAdd(1);
+            let waited: Result<Waited<C>, Waited<C>> =
+                await Async.timeout(left, Waited<C>.TimedOut, async move () => match (await mine.recvAsync()) {
+                    Ok(item) => match (item) {
+                        Some(i) => Ok(Waited.Item(i)),
+                        null => Ok(Waited<C>.Closed),
+                    },
+                    Err(_) => Err(Waited<C>.Cancelled),
+                });
+            let _ = s.waiting.fetchSub(1);
+            let outcome = match (waited) {
+                Ok(w) => w,
+                Err(w) => w,
+            };
+            match (outcome) {
+                Waited.Item(item) => {
+                    match (await this.take(item)) {
+                        Some(lease) => { return lease; }
+                        null => {}
+                    }
+                }
+                Waited.Closed => { return Err(PoolError.Closed); }
+                Waited.TimedOut => { return Err(PoolError.Timeout); }
+                Waited.Cancelled => { return Err(PoolError.Cancelled); }
+            }
+        }
+    }
+
+    /// Opens a connection in a place already counted.
+    async fn open(borrow this) -> Result<Lease<C, E, M>, PoolError<E>> {
+        let s = this.shared.get();
+        match (await s.manager.connect()) {
+            Ok(c) => { return this.lease(c, s.options.clock()); }
+            Err(e) => {
+                s.free();
+                return Err(PoolError.Connect(e));
+            }
+        }
+    }
+
+    /// An item taken from the idle channel: a lease of its connection if it is still good, else the result of
+    /// opening one in its place if the caller should, or null to look again.
+    async fn take(borrow this, item: Returned<C>) -> Result<Lease<C, E, M>, PoolError<E>>? {
+        let s = this.shared.get();
+        let options = borrow s.options;
+        let now = options.clock();
+        var it = item;
+        let openedAt = it.openedAt;
+        let usedAt = it.usedAt;
+        match (it.connection) {
+            Some(c) => {
+                let _ = s.idleCount.fetchSub(1);
+                var connection = c;
+                let kept = s.open.load() <= options.minIdle;
+                let idleTooLong = match (options.idleTimeoutMs) {
+                    Some(ms) => !kept && now - usedAt >= ms,
+                    null => false,
+                };
+                if (idleTooLong || pastLifetime(options, openedAt, now)) {
+                    let _ = s.open.fetchSub(1);
+                    return null;
+                }
+                if (now - usedAt >= options.checkAfterMs) {
+                    if (!await s.manager.check(mut connection)) {
+                        let _ = s.open.fetchSub(1);
+                        return null;
+                    }
+                }
+                return Some(this.lease(connection, openedAt));
+            }
+            null => {
+                // A place came free: this task opens a connection in it.
+                let _ = s.freeCount.fetchSub(1);
+                return Some(await this.open());
+            }
+        }
+    }
+
+    /// A lease of `connection`, or, if memory runs out making it, the connection dropped and its place freed.
+    fn lease(borrow this, connection: C, openedAt: u64) -> Result<Lease<C, E, M>, PoolError<E>> {
+        var slot = Vector<C>.create();
+        match (slot.push(connection)) {
+            Ok() => {}
+            Err(_) => {
+                this.shared.get().free();
+                return Err(PoolError.OutOfMemory);
+            }
+        }
+        return Ok(Lease { shared: this.shared.clone(), slot: slot, openedAt: openedAt });
+    }
+
+    /// Drops an item taken from the channel after `close`.
+    fn dropItem(borrow this, item: Returned<C>) {
+        let s = this.shared.get();
+        if (item.connection.isSome()) {
+            let _ = s.idleCount.fetchSub(1);
+        } else {
+            let _ = s.freeCount.fetchSub(1);
+        }
+        let _ = s.open.fetchSub(1);
+    }
+}
+
+fn pastLifetime(options: borrow PoolOptions, openedAt: u64, now: u64) -> bool => match (options.maxLifetimeMs) {
+    Some(ms) => now - openedAt >= ms,
+    null => false,
+};
+
+/// A connection lent by a pool. Dropping the lease gives the connection back, idle; if the driver says it is not
+/// reusable, or it is past its lifetime, or the pool is closed, it is dropped and its place freed.
+public struct Lease<C: Send, E: Send, M: PoolManager<C, E> + Share> {
+    shared: Arc<Shared<C, E, M>>;
+    /// The connection, or nothing once `detach` or `discard` took it.
+    slot: Vector<C>;
+    openedAt: u64;
+
+    /// The connection.
+    public fn connection(borrow mut this) -> borrow mut C => borrow mut this.slot[0];
+
+    /// Drops the connection instead of returning it, freeing its place (it failed in a way the driver cannot see).
+    public fn discard(this) {
+        var lease = this;
+        let _ = lease.slot.pop();
+    }
+
+    /// Takes the connection out of the pool for good; its place is freed.
+    public fn detach(this) -> C {
+        var lease = this;
+        return lease.slot.pop()!;
+    }
+
+    drop {
+        let s = this.shared.get();
+        let options = borrow s.options;
+        let now = options.clock();
+        match (this.slot.pop()) {
+            Some(c) => {
+                let keep = !s.closed.load() && s.manager.reusable(borrow c) && !pastLifetime(
+                    options,
+                    this.openedAt,
+                    now,
+                );
+                if (keep) {
+                    let _ = s.idleCount.fetchAdd(1);
+                    match (s.idle.trySend(Returned<C> { connection: Some(c), openedAt: this.openedAt, usedAt: now })) {
+                        Ok() => {}
+                        Err(_) => {
+                            // Closed meanwhile: the connection is dropped here.
+                            let _ = s.idleCount.fetchSub(1);
+                            let _ = s.open.fetchSub(1);
+                        }
+                    }
+                } else {
+                    s.free();
+                }
+            }
+            null => { s.free(); }
+        }
+    }
+}
