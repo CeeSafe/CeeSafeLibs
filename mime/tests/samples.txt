@@ -40,6 +40,7 @@ Content-Transfer-Encoding: quoted-printable
 <p>Total: <b>10 =E2=82=AC</b></p>
 
 --=_4oj2yitREj1xyG1tPbcvHwq0rK8wij--
+
 ### related and mixed
 @@ input {"from": [["Billing \"Dept\"", "billing@acme.test"]], "to": [["", "ana@example.org"]], "subject": "Invoice", "text": "See the invoice.", "html": "<p><img src=\"cid:logo\"> See the invoice.</p>", "inline": ["logo", "image/png", "89504e470d0a1a0a00ff"], "attachment": ["invoice.pdf", "application/pdf", "255044462d312e342066616b650a2525454f460a"], "attachment": ["Rechnung für März.txt", "text/plain", "706c61696e206174746163686d656e740a"], "attachment": ["a very long attachment name that goes past the sixty characters of one line.csv", "text/csv", "612c620a312c320a"]}
 Date: Thu, 17 Dec 2026 10:33:20 +0100
@@ -107,6 +108,7 @@ Content-Disposition: attachment;
 
 YSxiCjEsMgo=
 --=_4oj2yitREj1xyG1tPbcvHwq0rK8wij--
+
 ### folding
 @@ input {"from": [["", "app@example.com"]], "to": [["Person One", "one@example.org"], ["Person Two", "two@example.org"], ["Person Three", "three@example.org"], ["Person Four", "four@example.org"], ["Person Five", "five@example.org"]], "cc": [["Ünïcödé Ñame That Is Quite Long Indeed And Goes On", "cc@example.org"]], "subject": "A subject that is long enough that it has to be folded across more than one line of the header", "text": "short"}
 Date: Thu, 17 Dec 2026 10:33:20 +0100
@@ -124,6 +126,7 @@ Content-Type: text/plain; charset=utf-8
 Content-Transfer-Encoding: 7bit
 
 short
+
 ### quoted-printable
 @@ input {"from": [["", "app@example.com"]], "to": [["", "ana@example.org"]], "subject": "Zażółć gęślą jaźń — a long subject in Polish that needs several encoded words to fit 75 each", "text": "A line that is much longer than seventy-six characters, so it is written as quoted-printable with soft breaks.\u000d\u000ax = 1, y == 2 \u000aTrailing space \u000a-- not a boundary\u000a.\u000aÄÖÜ\u0009and tabs\u0009\u000a\u000a"}
 Date: Thu, 17 Dec 2026 10:33:20 +0100
@@ -158,6 +161,7 @@ Content-Type: text/html; charset=utf-8
 Content-Transfer-Encoding: 7bit
 
 <h1>Only HTML</h1>
+
 ### headers and empty body
 @@ input {"from": [["", "app@example.com"]], "to": [["", "ana@example.org"]], "reply-to": [["Support", "support@example.com"]], "bcc": [["", "audit@example.com"]], "header": ["X-Mailer-Tag", "orders"], "header": ["List-Unsubscribe", "<https://example.com/unsubscribe?u=1>"], "subject": "Headers", "text": ""}
 Date: Thu, 17 Dec 2026 10:33:20 +0100
@@ -192,3 +196,4 @@ Content-Disposition: attachment;
 
 AAECA/7/
 --=_4oj2yitREj1xyG1tPbcvHwq0rK8wij--
+

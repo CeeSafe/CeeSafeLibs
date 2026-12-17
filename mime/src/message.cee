@@ -429,6 +429,11 @@ public struct MailMessage {
             w.unstructured(this.headers[k].name.view(), this.headers[k].value.view())?;
         }
         this.writeBody(mut w)?;
+        // Every line ends in CRLF, the multipart's last delimiter line too.
+        let out = w.out.view();
+        if (out.length < 2 || out[out.length - 2] != '\r' || out[out.length - 1] != '\n') {
+            oom(w.out.extend("\r\n".bytes()))?;
+        }
         return Ok(w.out);
     }
 

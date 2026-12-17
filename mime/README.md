@@ -38,7 +38,10 @@ let envelope = m.envelope()?;              // MAIL FROM and every RCPT TO, Bcc i
   `Subject`, `Message-ID` (random, at the From domain, unless `messageId` sets it), `MIME-Version`, then the others
   given with `header`. `Bcc` is never written: it is in `envelope()` only.
 - Boundaries are `=_` and 30 random letters and digits, from the system's randomness; `seed(n)` makes them, and the
-  Message-ID, repeatable for tests.
+  Message-ID, repeatable for tests. A boundary cannot occur in a part, so none is searched for: `=_` is never in
+  Base64, in quoted-printable (`=` is written `=3D`) or in a `7bit` part (which has no `=`).
+- Every line ends in CRLF, the last one included.
+- `Date` takes a `MailDate` until ADR 0390's `OffsetDateTime` lands; `MailDate.utcNow()` is the usual one.
 
 ## What it refuses (`MimeError`)
 
