@@ -1,0 +1,786 @@
+// AWS Signature Version 4: the canonical request, the string to sign, the derived key, and the signature in an
+// `Authorization` header or in a presigned URL, as botocore's `SigV4Auth`, `S3SigV4Auth`, `SigV4QueryAuth` and
+// `S3SigV4QueryAuth` compute them.
+
+const ALGORITHM: StringView = "AWS4-HMAC-SHA256";
+const UNSIGNED: StringView = "UNSIGNED-PAYLOAD";
+const EMPTY_SHA256: StringView = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+const MAX_EXPIRES: u32 = 604800;
+
+/// Headers never signed: those a proxy or the HTTP client may change (botocore's list).
+const UNSIGNED_HEADERS: [StringView; 14] = [
+    "baggage", "connection", "expect", "keep-alive", "proxy-authenticate", "proxy-authorization", "te",
+    "traceparent", "tracestate", "trailer", "transfer-encoding", "upgrade", "user-agent", "x-amzn-trace-id",
+];
+
+/// What went wrong.
+public enum SigV4Error {
+    /// The URL has no `scheme://host`.
+    BadUrl,
+    /// A presigned URL may last 1 to 604800 seconds (seven days).
+    BadExpiry,
+    OutOfMemory,
+}
+
+fn oom<T>(r: Result<T, AllocError>) -> Result<T, SigV4Error> => match (r) {
+    Ok(v) => Ok(v),
+    Err(_) => Err(SigV4Error.OutOfMemory),
+};
+
+/// An access key: its id, its secret, and the session token of temporary credentials.
+public struct Credentials {
+    accessKeyId: String;
+    secretAccessKey: Vector<u8>;
+    sessionToken: String;
+    hasToken: bool;
+
+    drop {
+        Secret.wipe(mut this.secretAccessKey[..]);
+    }
+
+    public fn create(accessKeyId: StringView, secretAccessKey: StringView) -> Result<Credentials, AllocError> =>
+        Ok(Credentials {
+            accessKeyId: String.from(accessKeyId)?,
+            secretAccessKey: bytesOf(secretAccessKey)?,
+            sessionToken: String.create(),
+            hasToken: false,
+        });
+
+    /// The same credentials with the session token temporary credentials come with (`x-amz-security-token`).
+    public fn withSessionToken(this, token: StringView) -> Result<Credentials, AllocError> {
+        var c = this;
+        c.sessionToken.clear();
+        c.sessionToken.append(token)?;
+        c.hasToken = true;
+        return Ok(c);
+    }
+
+    public fn accessKey(borrow this) -> StringView => this.accessKeyId.view();
+}
+
+/// The key a day's signatures in one region and service are made with: it may be kept for the day.
+public struct SigningKey {
+    bytes: [u8; 32];
+
+    drop {
+        Secret.wipe(mut this.bytes);
+    }
+
+    /// HMAC-SHA-256 of `AWS4` and the secret over the date (`YYYYMMDD`), then the region, the service and
+    /// `aws4_request`.
+    public fn derive(
+        credentials: borrow Credentials,
+        date: StringView,
+        region: StringView,
+        service: StringView,
+    ) -> Result<SigningKey, AllocError> {
+        var secret = Vector<u8>.create();
+        // Reserved first, so that growing leaves no copy of the secret behind.
+        secret.reserve(4 + credentials.secretAccessKey.length)?;
+        for (b in "AWS4".bytes()) {
+            secret.push(b)?;
+        }
+        for (b in credentials.secretAccessKey[..]) {
+            secret.push(b)?;
+        }
+        var k = HmacSha256.of(secret[..], date.bytes());
+        Secret.wipe(mut secret[..]);
+        var next = HmacSha256.of(k[..], region.bytes());
+        k = HmacSha256.of(next[..], service.bytes());
+        next = HmacSha256.of(k[..], "aws4_request".bytes());
+        Secret.wipe(mut k);
+        let key = SigningKey { bytes: next };
+        Secret.wipe(mut next);
+        return Ok(key);
+    }
+
+    /// The signature of `text`, in lower-case hex.
+    public fn sign(borrow this, text: StringView) -> Result<String, AllocError> {
+        let mac = HmacSha256.of(this.bytes[..], text.bytes());
+        return hexOf(mac[..]);
+    }
+}
+
+/// The hash of the payload a request is signed with.
+public struct PayloadHash {
+    text: String;
+
+    /// `UNSIGNED-PAYLOAD`: the body is not part of the signature (S3 over HTTPS, and presigned URLs).
+    public fn unsigned() -> Result<PayloadHash, AllocError> => Ok(PayloadHash { text: String.from(UNSIGNED)? });
+
+    /// The SHA-256 of `body`.
+    public fn ofBody(body: Slice<u8>) -> Result<PayloadHash, AllocError> {
+        let digest = Sha256.of(body);
+        return Ok(PayloadHash { text: hexOf(digest[..])? });
+    }
+
+    /// A SHA-256 computed elsewhere (of a body read in parts).
+    public fn sha256(digest: [u8; 32]) -> Result<PayloadHash, AllocError> =>
+        Ok(PayloadHash { text: hexOf(digest[..])? });
+
+    public fn view(borrow this) -> StringView => this.text.view();
+}
+
+/// A request to sign: its method, its URL (with the path and query already percent-encoded as they are sent), and
+/// its headers. `SigV4.sign` adds `x-amz-date`, `authorization` and the others to the headers.
+public struct SignableRequest {
+    method: String;
+    url: String;
+    names: Vector<String>;
+    values: Vector<String>;
+
+    public fn create(method: StringView, url: StringView) -> Result<SignableRequest, SigV4Error> {
+        let _ = parseUrl(url) ?? { return Err(SigV4Error.BadUrl); };
+        return Ok(SignableRequest {
+            method: oom(String.from(method))?,
+            url: oom(String.from(url))?,
+            names: Vector<String>.create(),
+            values: Vector<String>.create(),
+        });
+    }
+
+    /// Adds a header; one given again is signed with its values joined by commas.
+    public fn header(borrow mut this, name: StringView, value: StringView) -> Result<void, AllocError> {
+        this.names.push(String.from(name)?)?;
+        return this.values.push(String.from(value)?);
+    }
+
+    fn removeHeader(borrow mut this, name: StringView) {
+        var k: usize = 0;
+        while (k < this.names.length) {
+            if (equalsIgnoringCase(this.names[k].view(), name)) {
+                let _ = this.names.remove(k);
+                let _ = this.values.remove(k);
+            } else {
+                k += 1;
+            }
+        }
+    }
+
+    public fn headerCount(borrow this) -> usize => this.names.length;
+    public fn headerName(borrow this, i: usize) -> StringView => this.names[i].view();
+    public fn headerValue(borrow this, i: usize) -> StringView => this.values[i].view();
+
+    /// The (first) value of header `name`, whatever its case.
+    public fn value(borrow this, name: StringView) -> StringView? {
+        for (k in 0..this.names.length) {
+            if (equalsIgnoringCase(this.names[k].view(), name)) {
+                return Some(this.values[k].view());
+            }
+        }
+        return null;
+    }
+
+    public fn urlText(borrow this) -> StringView => this.url.view();
+}
+
+/// The parts of a URL the signature reads.
+struct UrlParts<region r> {
+    scheme: StringView<r>;
+    authority: StringView<r>;
+    path: StringView<r>;
+    query: StringView<r>;
+}
+
+fn parseUrl<region r>(url: StringView<r>) -> UrlParts<r>? {
+    let colon = url.indexOf("://") ?? { return null; };
+    let scheme = url[..colon];
+    var rest = url[colon + 3..];
+    match (rest.indexOf("#")) {
+        Some(h) => { rest = rest[..h]; }
+        null => {}
+    }
+    var end = rest.length;
+    match (rest.indexOf("/")) {
+        Some(s) => { end = s; }
+        null => {}
+    }
+    match (rest[..end].indexOf("?")) {
+        Some(q) => { end = q; }
+        null => {}
+    }
+    let authority = rest[..end];
+    if (authority.length == 0 || scheme.length == 0) {
+        return null;
+    }
+    var path = rest[end..];
+    var query = rest[rest.length..];
+    match (path.indexOf("?")) {
+        Some(q) => {
+            query = path[q + 1..];
+            path = path[..q];
+        }
+        null => {}
+    }
+    return Some(UrlParts { scheme: scheme, authority: authority, path: path, query: query });
+}
+
+/// The `host` header: the host in lower case, with its port unless it is the scheme's default; no user info.
+fn hostOf(parts: borrow UrlParts, out: borrow mut String) -> Result<void, AllocError> {
+    var authority = parts.authority;
+    match (authority.indexOf("@")) {
+        Some(at) => { authority = authority[at + 1..]; }
+        null => {}
+    }
+    var host = authority;
+    var port = authority[authority.length..];
+    if (authority.startsWith("[")) {
+        let close = authority.indexOf("]") ?? authority.length - 1;
+        host = authority[..close + 1];
+        if (close + 1 < authority.length && authority[close + 1] == ':') {
+            port = authority[close + 2..];
+        }
+    } else {
+        match (authority.indexOf(":")) {
+            Some(c) => {
+                host = authority[..c];
+                port = authority[c + 1..];
+            }
+            null => {}
+        }
+    }
+    appendLower(out, host)?;
+    let defaultPort = (parts.scheme == "https" && port == "443") || (parts.scheme == "http" && port == "80");
+    if (port.length > 0 && !defaultPort) {
+        out.append(":")?;
+        out.append(port)?;
+    }
+    return Ok();
+}
+
+/// Signing and presigning.
+public struct SigV4 {
+    /// `YYYYMMDDTHHMMSSZ`, as `x-amz-date` and the string to sign hold it.
+    public fn timestamp(at: UnixTime) -> Result<String, AllocError> {
+        var s = String.create();
+        writeTimestamp(at.seconds, mut s)?;
+        return Ok(s);
+    }
+
+    /// Signs `request` in its headers: `x-amz-date`, `x-amz-security-token` with a session token,
+    /// `x-amz-content-sha256` (for S3 always, for other services when the payload is unsigned) and
+    /// `authorization`. S3's path is signed as it is; other services' paths are normalised and encoded once more.
+    public fn sign(
+        request: borrow mut SignableRequest,
+        credentials: borrow Credentials,
+        region: StringView,
+        service: StringView,
+        at: UnixTime,
+        payload: borrow PayloadHash,
+    ) -> Result<void, SigV4Error> {
+        let stamp = oom(SigV4.timestamp(at))?;
+        request.removeHeader("authorization");
+        request.removeHeader("x-amz-date");
+        oom(request.header("X-Amz-Date", stamp.view()))?;
+        if (credentials.hasToken) {
+            request.removeHeader("x-amz-security-token");
+            oom(request.header("X-Amz-Security-Token", credentials.sessionToken.view()))?;
+        }
+        let s3 = service == "s3";
+        if (s3 || payload.view() == UNSIGNED) {
+            request.removeHeader("x-amz-content-sha256");
+            oom(request.header("X-Amz-Content-SHA256", payload.view()))?;
+        }
+        let parts = parseUrl(request.url.view()) ?? { return Err(SigV4Error.BadUrl); };
+        var canonical = oom(String.from(request.method.view()))?;
+        oom(canonical.append("\n"))?;
+        oom(canonicalUri(borrow parts, s3, mut canonical))?;
+        oom(canonical.append("\n"))?;
+        var pairs = Vector<String>.create();
+        oom(splitQuery(parts.query, mut pairs))?;
+        oom(joinSorted(mut pairs, mut canonical))?;
+        oom(canonical.append("\n"))?;
+        var signed = String.create();
+        oom(canonicalHeaders(request, borrow parts, mut canonical, mut signed))?;
+        oom(canonical.append("\n"))?;
+        oom(canonical.append(signed.view()))?;
+        oom(canonical.append("\n"))?;
+        oom(canonical.append(request.value("x-amz-content-sha256") ?? payload.view()))?;
+        var scope = String.create();
+        oom(writeScope(stamp.view(), region, service, mut scope))?;
+        let signature = oom(signatureOf(credentials, stamp.view(), region, service, scope.view(), canonical.view()))?;
+        var auth = oom(String.from(ALGORITHM))?;
+        oom(auth.append(" Credential="))?;
+        oom(auth.append(credentials.accessKeyId.view()))?;
+        oom(auth.append("/"))?;
+        oom(auth.append(scope.view()))?;
+        oom(auth.append(", SignedHeaders="))?;
+        oom(auth.append(signed.view()))?;
+        oom(auth.append(", Signature="))?;
+        oom(auth.append(signature.view()))?;
+        return oom(request.header("Authorization", auth.view()));
+    }
+
+    /// A presigned URL for `method` on `url`, valid `expires` seconds (1 to 604800) from `at`, signing only the
+    /// host: S3's `UNSIGNED-PAYLOAD`, other services' empty payload.
+    public fn presign(
+        method: StringView,
+        url: StringView,
+        credentials: borrow Credentials,
+        region: StringView,
+        service: StringView,
+        at: UnixTime,
+        expires: u32,
+    ) -> Result<String, SigV4Error> {
+        var request = SignableRequest.create(method, url)?;
+        return SigV4.presignRequest(borrow request, credentials, region, service, at, expires);
+    }
+
+    /// The same for a request with headers of its own, which are signed too and must be sent with it.
+    public fn presignRequest(
+        request: borrow SignableRequest,
+        credentials: borrow Credentials,
+        region: StringView,
+        service: StringView,
+        at: UnixTime,
+        expires: u32,
+    ) -> Result<String, SigV4Error> {
+        if (expires == 0 || expires > MAX_EXPIRES) {
+            return Err(SigV4Error.BadExpiry);
+        }
+        let parts = parseUrl(request.url.view()) ?? { return Err(SigV4Error.BadUrl); };
+        let s3 = service == "s3";
+        let stamp = oom(SigV4.timestamp(at))?;
+        var scope = String.create();
+        oom(writeScope(stamp.view(), region, service, mut scope))?;
+        var signed = String.create();
+        var ignored = String.create();
+        oom(canonicalHeaders(request, borrow parts, mut ignored, mut signed))?;
+        // The query: the URL's own parameters, decoded and encoded again, then the signature's.
+        var query = String.create();
+        oom(rewriteQuery(parts.query, mut query))?;
+        if (query.length > 0) {
+            oom(query.append("&"))?;
+        }
+        oom(query.append("X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential="))?;
+        var credential = oom(String.from(credentials.accessKeyId.view()))?;
+        oom(credential.append("/"))?;
+        oom(credential.append(scope.view()))?;
+        oom(percentEncode(credential.view(), mut query))?;
+        oom(query.append("&X-Amz-Date="))?;
+        oom(query.append(stamp.view()))?;
+        oom(query.append("&X-Amz-Expires="))?;
+        oom(query.appendNumber(expires))?;
+        oom(query.append("&X-Amz-SignedHeaders="))?;
+        oom(percentEncode(signed.view(), mut query))?;
+        if (credentials.hasToken) {
+            oom(query.append("&X-Amz-Security-Token="))?;
+            oom(percentEncode(credentials.sessionToken.view(), mut query))?;
+        }
+        var canonical = oom(String.from(request.method.view()))?;
+        oom(canonical.append("\n"))?;
+        oom(canonicalUri(borrow parts, s3, mut canonical))?;
+        oom(canonical.append("\n"))?;
+        var pairs = Vector<String>.create();
+        oom(splitQuery(query.view(), mut pairs))?;
+        oom(joinSorted(mut pairs, mut canonical))?;
+        oom(canonical.append("\n"))?;
+        oom(canonicalHeaders(request, borrow parts, mut canonical, mut ignored))?;
+        oom(canonical.append("\n"))?;
+        oom(canonical.append(signed.view()))?;
+        oom(canonical.append("\n"))?;
+        oom(canonical.append(if (s3) UNSIGNED else EMPTY_SHA256))?;
+        let signature = oom(signatureOf(credentials, stamp.view(), region, service, scope.view(), canonical.view()))?;
+        var out = oom(String.from(parts.scheme))?;
+        oom(out.append("://"))?;
+        oom(out.append(parts.authority))?;
+        oom(out.append(parts.path))?;
+        oom(out.append("?"))?;
+        oom(out.append(query.view()))?;
+        oom(out.append("&X-Amz-Signature="))?;
+        oom(out.append(signature.view()))?;
+        return Ok(out);
+    }
+}
+
+fn writeScope(
+    stamp: StringView,
+    region: StringView,
+    service: StringView,
+    out: borrow mut String,
+) -> Result<void, AllocError> {
+    out.append(stamp[..8])?;
+    out.append("/")?;
+    out.append(region)?;
+    out.append("/")?;
+    out.append(service)?;
+    return out.append("/aws4_request");
+}
+
+fn signatureOf(
+    credentials: borrow Credentials,
+    stamp: StringView,
+    region: StringView,
+    service: StringView,
+    scope: StringView,
+    canonical: StringView,
+) -> Result<String, AllocError> {
+    var text = String.from(ALGORITHM)?;
+    text.append("\n")?;
+    text.append(stamp)?;
+    text.append("\n")?;
+    text.append(scope)?;
+    text.append("\n")?;
+    let digest = Sha256.of(canonical.bytes());
+    text.append(hexOf(digest[..])?.view())?;
+    let key = SigningKey.derive(credentials, stamp[..8], region, service)?;
+    return key.sign(text.view());
+}
+
+/// The path: S3's as it is; another service's with `.` and `..` segments and repeated slashes removed, then
+/// encoded once more (`%` becomes `%25`).
+fn canonicalUri(parts: borrow UrlParts, s3: bool, out: borrow mut String) -> Result<void, AllocError> {
+    if (s3) {
+        return out.append(if (parts.path.length == 0) "/" else parts.path);
+    }
+    let path = parts.path;
+    if (path.length == 0) {
+        return out.append("/");
+    }
+    var segments = Vector<StringView>.create();
+    for (segment in path.split("/")) {
+        if (segment.length == 0 || segment == ".") {
+            continue;
+        }
+        if (segment == "..") {
+            let _ = segments.pop();
+        } else {
+            segments.push(segment)?;
+        }
+    }
+    var normal = String.create();
+    if (path.startsWith("/")) {
+        normal.append("/")?;
+    }
+    for (k in 0..segments.length) {
+        if (k > 0) {
+            normal.append("/")?;
+        }
+        normal.append(segments[k])?;
+    }
+    if (path.endsWith("/") && segments.length > 0) {
+        normal.append("/")?;
+    }
+    for (b in normal.view().bytes()) {
+        if (unreserved(b) || b == '/') {
+            let _ = out.appendChar(b as u32)?;
+        } else {
+            appendEscape(out, b)?;
+        }
+    }
+    return Ok();
+}
+
+/// The query's `key=value` pairs, as written (`key` alone is `key=`).
+fn splitQuery(query: StringView, out: borrow mut Vector<String>) -> Result<void, AllocError> {
+    if (query.length == 0) {
+        return Ok();
+    }
+    for (pair in query.split("&")) {
+        var s = String.from(pair)?;
+        if (pair.indexOf("=").isNull()) {
+            s.append("=")?;
+        }
+        out.push(s)?;
+    }
+    return Ok();
+}
+
+/// Sorted by key, then by value (byte order), joined by `&`.
+fn joinSorted(pairs: borrow mut Vector<String>, out: borrow mut String) -> Result<void, AllocError> {
+    var order = Vector<usize>.create();
+    for (k in 0..pairs.length) {
+        var pos: usize = 0;
+        while (pos < order.length && !pairLess(pairs[k].view(), pairs[order[pos]].view())) {
+            pos += 1;
+        }
+        order.insert(pos, k)?;
+    }
+    for (k in 0..order.length) {
+        if (k > 0) {
+            out.append("&")?;
+        }
+        out.append(pairs[order[k]].view())?;
+    }
+    return Ok();
+}
+
+fn pairLess(a: StringView, b: StringView) -> bool {
+    let ea = a.indexOf("=") ?? a.length;
+    let eb = b.indexOf("=") ?? b.length;
+    let ka = a[..ea];
+    let kb = b[..eb];
+    if (ka != kb) {
+        return ka.compare(kb) < 0;
+    }
+    return a[ea..].compare(b[eb..]) < 0;
+}
+
+/// The URL's query as botocore's presigner rewrites it: each key's first value, decoded (`+` a space) and
+/// encoded again, in the order the keys first appear.
+fn rewriteQuery(query: StringView, out: borrow mut String) -> Result<void, AllocError> {
+    var keys = Vector<String>.create();
+    var values = Vector<String>.create();
+    if (query.length > 0) {
+        for (pair in query.split("&")) {
+            if (pair.length == 0) {
+                continue;
+            }
+            let eq = pair.indexOf("=") ?? pair.length;
+            let key = decodeComponent(pair[..eq])?;
+            let value = decodeComponent(if (eq < pair.length) pair[eq + 1..] else pair[pair.length..])?;
+            if (!contains(borrow keys, key.view())) {
+                keys.push(key)?;
+                values.push(value)?;
+            }
+        }
+    }
+    for (k in 0..keys.length) {
+        if (k > 0) {
+            out.append("&")?;
+        }
+        percentEncode(keys[k].view(), out)?;
+        out.append("=")?;
+        percentEncode(values[k].view(), out)?;
+    }
+    return Ok();
+}
+
+fn contains(list: borrow Vector<String>, text: StringView) -> bool {
+    for (k in 0..list.length) {
+        if (list[k].view() == text) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn hexValue(b: u8) -> u8? {
+    if (b >= '0' && b <= '9') {
+        return Some(b - '0');
+    }
+    if (b >= 'a' && b <= 'f') {
+        return Some(b - 'a' + 10);
+    }
+    if (b >= 'A' && b <= 'F') {
+        return Some(b - 'A' + 10);
+    }
+    return null;
+}
+
+/// `+` as a space and `%XX` as its byte; a `%` not followed by two hex digits stays.
+fn decodeComponent(text: StringView) -> Result<String, AllocError> {
+    var bytes = Vector<u8>.create();
+    let b = text.bytes();
+    var i: usize = 0;
+    while (i < b.length) {
+        if (b[i] == '+') {
+            bytes.push(' ')?;
+            i += 1;
+        } else if (b[i] == '%' && i + 2 < b.length && hexValue(b[i + 1]).isSome() && hexValue(b[i + 2]).isSome()) {
+            let h = hexValue(b[i + 1]) ?? 0;
+            let l = hexValue(b[i + 2]) ?? 0;
+            bytes.push(h * 16 + l)?;
+            i += 3;
+        } else {
+            bytes.push(b[i])?;
+            i += 1;
+        }
+    }
+    return String.from(StringView.fromUtf8(bytes[..]) ?? text);
+}
+
+fn unreserved(b: u8) -> bool =>
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '_' ||
+        b == '.' || b == '~';
+
+fn appendEscape(out: borrow mut String, b: u8) -> Result<void, AllocError> {
+    out.append("%")?;
+    return out.appendHex(b as u64, 2, true);
+}
+
+/// Every byte but `A-Z a-z 0-9 - _ . ~` as `%XX`.
+fn percentEncode(text: StringView, out: borrow mut String) -> Result<void, AllocError> {
+    for (b in text.bytes()) {
+        if (unreserved(b)) {
+            let _ = out.appendChar(b as u32)?;
+        } else {
+            appendEscape(out, b)?;
+        }
+    }
+    return Ok();
+}
+
+/// The canonical headers (`name:value` lines, sorted, values trimmed, repeated ones joined by commas) into
+/// `out`, and their names joined by `;` into `signed`. `host` comes from the URL unless a header gives it.
+fn canonicalHeaders(
+    request: borrow SignableRequest,
+    parts: borrow UrlParts,
+    out: borrow mut String,
+    signed: borrow mut String,
+) -> Result<void, AllocError> {
+    var names = Vector<String>.create();
+    var values = Vector<String>.create();
+    for (k in 0..request.names.length) {
+        var name = String.create();
+        appendLower(mut name, request.names[k].view())?;
+        if (isUnsigned(name.view())) {
+            continue;
+        }
+        var trimmed = String.create();
+        trimAll(request.values[k].view(), mut trimmed)?;
+        var found: usize? = null;
+        for (j in 0..names.length) {
+            if (names[j].view() == name.view()) {
+                found = Some(j);
+            }
+        }
+        match (found) {
+            Some(j) => {
+                values[j].append(",")?;
+                values[j].append(trimmed.view())?;
+            }
+            null => {
+                names.push(name)?;
+                values.push(trimmed)?;
+            }
+        }
+    }
+    if (!contains(borrow names, "host")) {
+        var host = String.create();
+        hostOf(parts, mut host)?;
+        names.push(String.from("host")?)?;
+        values.push(host)?;
+    }
+    var order = Vector<usize>.create();
+    for (k in 0..names.length) {
+        var pos: usize = 0;
+        while (pos < order.length && names[order[pos]].view().compare(names[k].view()) < 0) {
+            pos += 1;
+        }
+        order.insert(pos, k)?;
+    }
+    for (k in 0..order.length) {
+        if (k > 0) {
+            out.append("\n")?;
+            signed.append(";")?;
+        }
+        out.append(names[order[k]].view())?;
+        out.append(":")?;
+        out.append(values[order[k]].view())?;
+        signed.append(names[order[k]].view())?;
+    }
+    out.append("\n")?;
+    return Ok();
+}
+
+fn isUnsigned(name: StringView) -> bool {
+    for (k in 0..UNSIGNED_HEADERS.length) {
+        if (UNSIGNED_HEADERS[k] == name) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn isSpace(b: u8) -> bool => b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0b || b == 0x0c ||
+    (b >= 0x1c && b <= 0x1f);
+
+/// Whitespace before and after removed, and each run inside made one space.
+fn trimAll(value: StringView, out: borrow mut String) -> Result<void, AllocError> {
+    var pendingSpace = false;
+    var any = false;
+    for (b in value.bytes()) {
+        if (isSpace(b)) {
+            pendingSpace = any;
+            continue;
+        }
+        if (pendingSpace) {
+            out.append(" ")?;
+            pendingSpace = false;
+        }
+        let _ = out.appendChar(b as u32)?;
+        any = true;
+    }
+    return Ok();
+}
+
+fn appendLower(out: borrow mut String, text: StringView) -> Result<void, AllocError> {
+    for (b in text.bytes()) {
+        let _ = out.appendChar(if (b >= 'A' && b <= 'Z') (b + 32) as u32 else b as u32)?;
+    }
+    return Ok();
+}
+
+fn equalsIgnoringCase(a: StringView, b: StringView) -> bool {
+    if (a.length != b.length) {
+        return false;
+    }
+    let x = a.bytes();
+    let y = b.bytes();
+    for (k in 0..x.length) {
+        let p = if (x[k] >= 'A' && x[k] <= 'Z') x[k] + 32 else x[k];
+        let q = if (y[k] >= 'A' && y[k] <= 'Z') y[k] + 32 else y[k];
+        if (p != q) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn bytesOf(text: StringView) -> Result<Vector<u8>, AllocError> {
+    var v = Vector<u8>.create();
+    v.reserve(text.length)?;
+    for (b in text.bytes()) {
+        v.push(b)?;
+    }
+    return Ok(v);
+}
+
+fn hexOf(bytes: Slice<u8>) -> Result<String, AllocError> {
+    var s = String.create();
+    for (b in bytes) {
+        s.appendHex(b as u64, 2, false)?;
+    }
+    return Ok(s);
+}
+
+fn two(out: borrow mut String, v: i64) -> Result<void, AllocError> {
+    if (v < 10) {
+        out.append("0")?;
+    }
+    return out.appendNumber(v);
+}
+
+/// `YYYYMMDDTHHMMSSZ` for seconds since 1970 (the civil calendar from days, Howard Hinnant's algorithm).
+fn writeTimestamp(seconds: i64, out: borrow mut String) -> Result<void, AllocError> {
+    var days = seconds / 86400;
+    var rest = seconds % 86400;
+    if (rest < 0) {
+        rest += 86400;
+        days -= 1;
+    }
+    let z = days + 719468;
+    let era = (if (z >= 0) z else z - 146096) / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if (mp < 10) mp + 3 else mp - 9;
+    let year = yoe + era * 400 + if (month <= 2) 1 else 0;
+    var y = String.create();
+    y.appendNumber(year)?;
+    for (k in y.length..4) {
+        out.append("0")?;
+        let _ = k;
+    }
+    out.append(y.view())?;
+    two(out, month)?;
+    two(out, day)?;
+    out.append("T")?;
+    two(out, rest / 3600)?;
+    two(out, rest % 3600 / 60)?;
+    two(out, rest % 60)?;
+    return out.append("Z");
+}

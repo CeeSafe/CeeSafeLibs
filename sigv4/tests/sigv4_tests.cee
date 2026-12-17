@@ -1,0 +1,228 @@
+// The vectors in out/vectors.txt, which tools/oracle/sign.py writes by signing random requests with botocore
+// 1.45.3 (they are made where the tests run, not committed: ADR 0404), and examples from AWS's documentation.
+
+fn at(seconds: i64) -> UnixTime => UnixTime { seconds: seconds, nanoseconds: 0 };
+
+fn field<region r>(line: StringView<r>, name: StringView) -> StringView<r>? {
+    if (line.length > name.length && line.startsWith(name) && line[name.length] == '\t') {
+        return Some(line[name.length + 1..]);
+    }
+    return null;
+}
+
+fn nibble(b: u8) -> u8 => if (b <= '9') b - '0' else b - 'a' + 10;
+
+fn unhex(text: StringView) -> Vector<u8> {
+    var out = Vector<u8>.create();
+    let b = text.bytes();
+    var i: usize = 0;
+    while (i + 1 < b.length) {
+        out.push(nibble(b[i]) * 16 + nibble(b[i + 1]))!;
+        i += 2;
+    }
+    return out;
+}
+
+fn readAll(path: StringView) -> String? {
+    var file = match (File.open(path)) {
+        Ok(f) => f,
+        Err(_) => { return null; }
+    };
+    var bytes = Vector<u8>.create();
+    var buffer = [0u8; 65536];
+    loop {
+        let n = file.read(mut buffer[..])!;
+        if (n == 0) {
+            break;
+        }
+        for (b in buffer[..n]) {
+            bytes.push(b)!;
+        }
+    }
+    return Some(String.from(StringView.fromUtf8(bytes[..])!)!);
+}
+
+/// One case: its fields, then signing it as botocore did.
+struct Case {
+    mode: String;
+    service: String;
+    region: String;
+    method: String;
+    url: String;
+    key: String;
+    secret: String;
+    token: String;
+    at: i64;
+    unsigned: bool;
+    expires: u32;
+    body: Vector<u8>;
+    names: Vector<String>;
+    values: Vector<String>;
+    wantNames: Vector<String>;
+    wantValues: Vector<String>;
+}
+
+fn blank() -> Case => Case {
+    mode: String.create(),
+    service: String.create(),
+    region: String.create(),
+    method: String.create(),
+    url: String.create(),
+    key: String.create(),
+    secret: String.create(),
+    token: String.create(),
+    at: 0,
+    unsigned: false,
+    expires: 0,
+    body: Vector<u8>.create(),
+    names: Vector<String>.create(),
+    values: Vector<String>.create(),
+    wantNames: Vector<String>.create(),
+    wantValues: Vector<String>.create(),
+};
+
+/// The differences between what `c` gives and what botocore gave, written to the console; their count.
+fn run(c: borrow Case) -> u64 {
+    var credentials = Credentials.create(c.key.view(), c.secret.view())!;
+    if (c.token.length > 0) {
+        credentials = credentials.withSessionToken(c.token.view())!;
+    }
+    var request = SignableRequest.create(c.method.view(), c.url.view())!;
+    for (k in 0..c.names.length) {
+        request.header(c.names[k].view(), c.values[k].view())!;
+    }
+    var wrong: u64 = 0;
+    if (c.mode.view() == "presign") {
+        let got = SigV4.presignRequest(borrow request, borrow credentials, c.region.view(), c.service.view(),
+            at(c.at), c.expires)!;
+        if (got.view() != c.wantValues[0].view()) {
+            let w = c.wantValues[0].view();
+            let g = got.view();
+            Console.writeLine($"{c.url}\n  want {w}\n  got  {g}");
+            wrong += 1;
+        }
+        return wrong;
+    }
+    // botocore signs the body over plain HTTP whatever it is told, except S3's explicit setting.
+    let unsigned = c.unsigned && (c.service.view() == "s3" || c.url.view().startsWith("https"));
+    let payload = if (unsigned) PayloadHash.unsigned()! else PayloadHash.ofBody(c.body[..])!;
+    SigV4.sign(mut request, borrow credentials, c.region.view(), c.service.view(), at(c.at), borrow payload)!;
+    for (k in 0..c.wantNames.length) {
+        let got = request.value(c.wantNames[k].view()) ?? "";
+        if (got != c.wantValues[k].view()) {
+            let n = c.wantNames[k].view();
+            let w = c.wantValues[k].view();
+            Console.writeLine($"{c.url} {n}\n  want {w}\n  got  {got}");
+            wrong += 1;
+        }
+    }
+    return wrong;
+}
+
+@test
+fn botocoreVectors() -> Result<void, TestFailure> {
+    let text = readAll("out/vectors.txt") ?? readAll("../out/vectors.txt") ?? {
+        Console.writeLine("out/vectors.txt is missing: run tools/oracle/sign.py (see the README) to test against botocore");
+        return Ok();
+    };
+    var c = blank();
+    var cases: u64 = 0;
+    var failures: u64 = 0;
+    for (line in text.view().split("\n")) {
+        if (line.startsWith("case\t")) {
+            c = blank();
+        } else if (line == "end") {
+            cases += 1;
+            failures += run(borrow c);
+        } else if (line.startsWith("header\t")) {
+            let rest = line[7..];
+            let tab = rest.indexOf("\t")!;
+            c.names.push(String.from(rest[..tab])!)!;
+            c.values.push(String.from(rest[tab + 1..])!)!;
+        } else if (line.startsWith("want-header\t")) {
+            let rest = line[12..];
+            let tab = rest.indexOf("\t")!;
+            c.wantNames.push(String.from(rest[..tab])!)!;
+            c.wantValues.push(String.from(rest[tab + 1..])!)!;
+        } else if (line.startsWith("want-url\t")) {
+            c.wantValues.push(String.from(line[9..])!)!;
+        } else {
+            match (field(line, "mode")) { Some(v) => { c.mode.append(v)!; } null => {} }
+            match (field(line, "service")) { Some(v) => { c.service.append(v)!; } null => {} }
+            match (field(line, "region")) { Some(v) => { c.region.append(v)!; } null => {} }
+            match (field(line, "method")) { Some(v) => { c.method.append(v)!; } null => {} }
+            match (field(line, "url")) { Some(v) => { c.url.append(v)!; } null => {} }
+            match (field(line, "key")) { Some(v) => { c.key.append(v)!; } null => {} }
+            match (field(line, "secret")) { Some(v) => { c.secret.append(v)!; } null => {} }
+            match (field(line, "token")) { Some(v) => { c.token.append(v)!; } null => {} }
+            match (field(line, "at")) { Some(v) => { c.at = v.parseInt<i64>()!; } null => {} }
+            match (field(line, "payload")) { Some(v) => { c.unsigned = v == "unsigned"; } null => {} }
+            match (field(line, "expires")) { Some(v) => { c.expires = v.parseInt<u32>()!; } null => {} }
+            match (field(line, "body")) { Some(v) => { c.body = unhex(v); } null => {} }
+        }
+    }
+    Console.writeLine($"{cases} botocore cases, {failures} differences");
+    Check.isTrue(cases > 0, "the file has cases")?;
+    return Check.equalU64(0, failures);
+}
+
+const GET_OBJECT_AUTHORIZATION: StringView = "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request, "
+    + "SignedHeaders=host;range;x-amz-content-sha256;x-amz-date, "
+    + "Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41";
+
+const PRESIGNED: StringView = "https://examplebucket.s3.amazonaws.com/test.txt?X-Amz-Algorithm=AWS4-HMAC-SHA256"
+    + "&X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%2F20130524%2Fus-east-1%2Fs3%2Faws4_request"
+    + "&X-Amz-Date=20130524T000000Z&X-Amz-Expires=86400&X-Amz-SignedHeaders=host"
+    + "&X-Amz-Signature=aeeed9bbccd4d02ee5c0109b86d86835f995330da4c265957d157751f604d404";
+
+fn example() -> Credentials => Credentials.create("AKIAIOSFODNN7EXAMPLE", "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY")!;
+
+/// Amazon S3's "GET Object" example of a signature in the Authorization header (2013-05-24, us-east-1).
+@test
+fn s3GetObjectExample() -> Result<void, TestFailure> {
+    let credentials = example();
+    var request = SignableRequest.create("GET", "https://examplebucket.s3.amazonaws.com/test.txt")!;
+    request.header("Range", "bytes=0-9")!;
+    let payload = PayloadHash.ofBody("".bytes())!;
+    SigV4.sign(mut request, borrow credentials, "us-east-1", "s3", at(1369353600), borrow payload)!;
+    Check.equalText(GET_OBJECT_AUTHORIZATION, request.value("authorization") ?? "")?;
+    return Check.equalText("20130524T000000Z", request.value("x-amz-date") ?? "");
+}
+
+/// Amazon S3's presigned URL example (a day from 2013-05-24, us-east-1).
+@test
+fn s3PresignExample() -> Result<void, TestFailure> {
+    let credentials = example();
+    let url = SigV4.presign("GET", "https://examplebucket.s3.amazonaws.com/test.txt", borrow credentials, "us-east-1",
+        "s3", at(1369353600), 86400)!;
+    return Check.equalText(PRESIGNED, url.view());
+}
+
+@test
+fn limitsAndErrors() -> Result<void, TestFailure> {
+    let credentials = example();
+    Check.isTrue(SigV4.presign("GET", "https://a.example/", borrow credentials, "us-east-1", "s3", at(0), 0).isErr(),
+        "no zero expiry")?;
+    Check.isTrue(SigV4.presign("GET", "https://a.example/", borrow credentials, "us-east-1", "s3", at(0), 604801)
+        .isErr(), "seven days at most")?;
+    Check.isTrue(SigV4.presign("GET", "https://a.example/", borrow credentials, "us-east-1", "s3", at(0), 604800)
+        .isOk(), "seven days")?;
+    Check.isTrue(SignableRequest.create("GET", "no-scheme/x").isErr(), "a URL needs a scheme and a host")?;
+    Check.equalText("19700101T000000Z", SigV4.timestamp(at(0))!.view())?;
+    Check.equalText("20000229T235959Z", SigV4.timestamp(at(951868799))!.view())?;
+    return Check.equalText("19691231T235959Z", SigV4.timestamp(at(-1))!.view());
+}
+
+/// A retried request is signed afresh: the old Authorization and dates are replaced, not repeated.
+@test
+fn signingTwiceReplaces() -> Result<void, TestFailure> {
+    let credentials = example().withSessionToken("token")!;
+    var request = SignableRequest.create("POST", "https://sqs.us-east-1.amazonaws.com/")!;
+    let payload = PayloadHash.ofBody("Action=ListQueues".bytes())!;
+    SigV4.sign(mut request, borrow credentials, "us-east-1", "sqs", at(1000), borrow payload)!;
+    let first = String.from(request.value("authorization") ?? "")!;
+    SigV4.sign(mut request, borrow credentials, "us-east-1", "sqs", at(1000), borrow payload)!;
+    Check.equalText(first.view(), request.value("authorization") ?? "")?;
+    Check.equalU64(3, request.headerCount() as u64)?;
+    return Check.equalText("token", request.value("X-Amz-Security-Token") ?? "");
+}
