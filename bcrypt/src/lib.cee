@@ -1,5 +1,6 @@
-// bcrypt (Provos and Mazières, 1999), as OpenBSD defines it: `$2b$` hashes, and `$2a$`/`$2y$`, which verify the same
-// way for passwords of up to 72 bytes. Pure CeeSafe; the Blowfish tables are pi's digits (src/tables.cee).
+// bcrypt (Provos and Mazières, 1999), as OpenBSD defines it: hashes labelled `$2b$` (the default), `$2a$`, `$2x$` or
+// `$2y$`, all computed the same way, as the Rust `bcrypt` crate does. Only the canonical spelling of a hash is read.
+// Pure CeeSafe; the Blowfish tables are pi's digits (src/tables.cee).
 
 import sha256.constantTimeEqual;
 
@@ -13,6 +14,31 @@ public enum BcryptError {
     /// The system's random source failed.
     Random,
     OutOfMemory,
+}
+
+/// The version a hash is labelled with: the two letters after its first `$`. All four are computed the same way, as
+/// OpenBSD's `$2b$` and the Rust `bcrypt` crate's `Version`; they differ only in the label, which other implementations
+/// read. PHP and Laravel write `$2y$`; OpenBSD, Python and the Rust crate `$2b$`. (crypt_blowfish computes `$2x$`
+/// with its old sign-extension bug, so for a password with a byte of 0x80 or more its `$2x$` hashes differ from these.)
+@derive(Equal)
+public enum BcryptVersion {
+    /// `$2a$`
+    TwoA,
+    /// `$2b$`, the default.
+    TwoB,
+    /// `$2x$`
+    TwoX,
+    /// `$2y$`, PHP's and Laravel's.
+    TwoY,
+}
+
+fn versionLetter(version: BcryptVersion) -> u8 {
+    return match (version) {
+        BcryptVersion.TwoA => 0x61,
+        BcryptVersion.TwoB => 0x62,
+        BcryptVersion.TwoX => 0x78,
+        BcryptVersion.TwoY => 0x79,
+    };
 }
 
 /// Blowfish's key schedule state.
@@ -165,7 +191,9 @@ fn value64(c: u8) -> u8 {
     return 255;
 }
 
-/// Decodes `text` (bcrypt's base64) into `out`; false on a character outside the alphabet.
+/// Decodes `text` (bcrypt's base64) into `out`, all of it; false on a character outside the alphabet, a length that is
+/// not the encoding's, or a last character whose unused low bits are not zero (only the canonical spelling is read, as
+/// the Rust `bcrypt` crate's base64 does).
 fn decode64(text: Slice<u8>, out: SliceMut<u8>) -> bool {
     var o: usize = 0;
     var i: usize = 0;
@@ -181,7 +209,7 @@ fn decode64(text: Slice<u8>, out: SliceMut<u8>) -> bool {
         out[o] = (c1 << 2) | ((c2 & 0x30) >> 4);
         o += 1;
         if (o >= out.length) {
-            return true;
+            return (c2 & 0x0f) == 0 && i + 2 == text.length;
         }
         if (i + 2 >= text.length) {
             return false;
@@ -193,7 +221,7 @@ fn decode64(text: Slice<u8>, out: SliceMut<u8>) -> bool {
         out[o] = ((c2 & 0x0f) << 4) | ((c3 & 0x3c) >> 2);
         o += 1;
         if (o >= out.length) {
-            return true;
+            return (c3 & 0x03) == 0 && i + 3 == text.length;
         }
         if (i + 3 >= text.length) {
             return false;
@@ -206,7 +234,7 @@ fn decode64(text: Slice<u8>, out: SliceMut<u8>) -> bool {
         o += 1;
         i += 4;
     }
-    return true;
+    return i == text.length;
 }
 
 /// The key bcrypt uses: the password, its terminating NUL, at most 72 bytes.
@@ -217,8 +245,9 @@ fn keyOf(password: Slice<u8>, out: borrow mut [u8; 73]) -> usize {
     return if (n + 1 > 72) 72 else n + 1;
 }
 
-/// The cost, salt and digest of a `$2a$`, `$2b$` or `$2y$` hash; `null` if it is not one.
+/// The version, cost, salt and digest of a `$2a$`, `$2b$`, `$2x$` or `$2y$` hash; `null` if it is not one.
 struct Parsed {
+    version: BcryptVersion;
     cost: u32;
     salt: [u8; 16];
     digest: [u8; 23];
@@ -228,10 +257,13 @@ fn parse(hash: Slice<u8>) -> Parsed? {
     if (hash.length != 60 || hash[0] != 0x24 || hash[1] != 0x32 || hash[3] != 0x24 || hash[6] != 0x24) {
         return null;
     }
-    let variant = hash[2];
-    if (variant != 0x61 && variant != 0x62 && variant != 0x79) {
-        return null;
-    }
+    let version = match (hash[2]) {
+        0x61 => BcryptVersion.TwoA,
+        0x62 => BcryptVersion.TwoB,
+        0x78 => BcryptVersion.TwoX,
+        0x79 => BcryptVersion.TwoY,
+        _ => { return null; }
+    };
     if (hash[4] < 0x30 || hash[4] > 0x39 || hash[5] < 0x30 || hash[5] > 0x39) {
         return null;
     }
@@ -239,7 +271,7 @@ fn parse(hash: Slice<u8>) -> Parsed? {
     if (cost < 4 || cost > 31) {
         return null;
     }
-    var parsed = Parsed { cost: cost, salt: [0u8; 16], digest: [0u8; 23] };
+    var parsed = Parsed { version: version, cost: cost, salt: [0u8; 16], digest: [0u8; 23] };
     if (!decode64(hash[7..29], mut parsed.salt[..]) || !decode64(hash[29..60], mut parsed.digest[..])) {
         return null;
     }
@@ -248,7 +280,9 @@ fn parse(hash: Slice<u8>) -> Parsed? {
 
 /// Hashing and checking passwords.
 public struct Bcrypt {
-    /// Whether `password` matches `hash` (`$2a$`, `$2b$` or `$2y$`). A malformed hash matches nothing. The compare
+    /// Whether `password` matches `hash` (`$2a$`, `$2b$`, `$2x$` or `$2y$`). A malformed hash matches nothing, and so
+    /// does a non-canonical one: a salt or digest whose last character has unused low bits set, which other
+    /// implementations may read as the same value (as the Rust `bcrypt` crate does, since bcrypt 0.2.0). The compare
     /// takes the same time wherever the digests differ. CPU-bound for 2^cost rounds (about 0.25 s at cost 12): async
     /// code calls it through `Async.blocking`.
     public fn verify(password: Slice<u8>, hash: StringView) -> bool {
@@ -264,16 +298,31 @@ public struct Bcrypt {
 
     /// A new `$2b$` hash of `password` at `cost` (10 to 12 is usual), with a random salt.
     public fn hash(password: Slice<u8>, cost: u32) -> Result<String, BcryptError> {
+        return Bcrypt.hashVersion(password, cost, BcryptVersion.TwoB);
+    }
+
+    /// As `hash`, labelled `version` (`BcryptVersion.TwoY` for PHP and Laravel).
+    public fn hashVersion(password: Slice<u8>, cost: u32, version: BcryptVersion) -> Result<String, BcryptError> {
         var salt = [0u8; 16];
         match (Random.fill(mut salt[..])) {
             Ok() => {}
             Err(_) => { return Err(BcryptError.Random); }
         }
-        return Bcrypt.hashWithSalt(password, cost, salt[..]);
+        return Bcrypt.hashWithSaltVersion(password, cost, salt[..], version);
     }
 
     /// As `hash`, with a given 16-byte salt (for tests and imports).
     public fn hashWithSalt(password: Slice<u8>, cost: u32, salt: Slice<u8>) -> Result<String, BcryptError> {
+        return Bcrypt.hashWithSaltVersion(password, cost, salt, BcryptVersion.TwoB);
+    }
+
+    /// As `hashWithSalt`, labelled `version`.
+    public fn hashWithSaltVersion(
+        password: Slice<u8>,
+        cost: u32,
+        salt: Slice<u8>,
+        version: BcryptVersion,
+    ) -> Result<String, BcryptError> {
         if (cost < 4 || cost > 31 || salt.length != 16) {
             return Err(BcryptError.Cost);
         }
@@ -281,7 +330,7 @@ public struct Bcrypt {
         let length = keyOf(password, mut key);
         let d = digest(cost, salt, key[0..length]);
         var out = Vector<u8>.create();
-        match (fill(mut out, cost, salt, d[..])) {
+        match (fill(mut out, version, cost, salt, d[..])) {
             Ok() => {}
             Err(_) => { return Err(BcryptError.OutOfMemory); }
         }
@@ -297,10 +346,24 @@ public struct Bcrypt {
         let parsed = parse(hash.bytes())?;
         return parsed.cost;
     }
+
+    /// The version a bcrypt hash is labelled with, or `null` if it is not one (to rehash with another label).
+    public fn versionOf(hash: StringView) -> BcryptVersion? {
+        let parsed = parse(hash.bytes())?;
+        return parsed.version;
+    }
 }
 
-fn fill(out: borrow mut Vector<u8>, cost: u32, salt: Slice<u8>, d: Slice<u8>) -> Result<void, AllocError> {
-    out.extend("$2b$".bytes())?;
+fn fill(
+    out: borrow mut Vector<u8>,
+    version: BcryptVersion,
+    cost: u32,
+    salt: Slice<u8>,
+    d: Slice<u8>,
+) -> Result<void, AllocError> {
+    out.extend("$2".bytes())?;
+    out.push(versionLetter(version))?;
+    out.push(0x24)?;
     out.push(0x30 + truncate<u8>(cost / 10))?;
     out.push(0x30 + truncate<u8>(cost % 10))?;
     out.push(0x24)?;
