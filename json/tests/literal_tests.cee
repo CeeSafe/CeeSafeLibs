@@ -1,0 +1,227 @@
+// Json.literal, Json.value and JsonValue.with/and (ADR 0415).
+
+/// `Json.literal(text)` written compact must be `expected`.
+fn literalIs(text: StringView, expected: StringView) -> Result<void, TestFailure> {
+    let v = Json.literal(text)!;
+    var out = Vector<u8>.create();
+    v.write(mut out)!;
+    return Check.equalText(expected, bytesText(out));
+}
+
+/// The literal must be refused with `kind` (what `Json.literal` panics with).
+fn literalRefuses(text: StringView, kind: JsonErrorKind) -> Result<void, TestFailure> {
+    match (parseLiteral(text)) {
+        Ok(_) => { return Check.fail(text); }
+        Err(e) => { return Check.isTrue(e.kind == kind, text); }
+    }
+}
+
+/// The tree of `value` must equal what `encode` writes, parsed.
+fn valueMatchesEncode<T: ToJson>(value: borrow T) -> Result<void, TestFailure> {
+    let tree = Json.value(value)!;
+    let text = Json.encode(value)!;
+    let parsed = Json.parse(text.view())!;
+    return Check.isTrue(tree.equals(parsed), bytesText(text));
+}
+
+@test
+fn literalsAreJson() -> Result<void, TestFailure> {
+    literalIs("{\"message\": \"Not Found\"}", "{\"message\":\"Not Found\"}")?;
+    literalIs(
+        """
+        {
+            "data": [{"name": "Taylor"}, {"name": "Abigail"}],
+            "meta": {"page": 1, "total": -2, "ratio": 0.5, "done": true, "next": null}
+        }
+        """,
+        "{\"data\":[{\"name\":\"Taylor\"},{\"name\":\"Abigail\"}],\"meta\":{\"page\":1,\"total\":-2,\"ratio\":0.5,\"done\":true,\"next\":null}}",
+    )?;
+    literalIs("[]", "[]")?;
+    return literalIs(" 18446744073709551615 ", "18446744073709551615");
+}
+
+@test
+fn literalsTakeSingleQuotes() -> Result<void, TestFailure> {
+    literalIs("{'message': 'Not Found'}", "{\"message\":\"Not Found\"}")?;
+    // Each quote may hold the other; \' and the JSON escapes work in both.
+    literalIs("['say \"hi\"', \"it's\"]", "[\"say \\\"hi\\\"\",\"it's\"]")?;
+    literalIs("['it\\'s', \"it\\'s\", '\\n\\u00e9\\\\']", "[\"it's\",\"it's\",\"\\né\\\\\"]")?;
+    literalIs("{'a': {\"b\": ['']}}", "{\"a\":{\"b\":[\"\"]}}")?;
+    literalRefuses("'open", JsonErrorKind.UnexpectedEnd)?;
+    literalRefuses("{'a\": 1}", JsonErrorKind.UnexpectedEnd)?;
+    // Json.parse stays strict.
+    rejects("'a'", JsonErrorKind.ExpectedValue)?;
+    rejects("{'a': 1}", JsonErrorKind.ExpectedKey)?;
+    return rejects("[\"it\\'s\"]", JsonErrorKind.InvalidEscape);
+}
+
+@test
+fn literalsRefuseWhatJsonRefuses() -> Result<void, TestFailure> {
+    literalRefuses("{\"a\": 1,}", JsonErrorKind.TrailingComma)?;
+    literalRefuses("{'a': 1, 'a': 2}", JsonErrorKind.DuplicateKey)?;
+    literalRefuses("{a: 1}", JsonErrorKind.ExpectedKey)?;
+    literalRefuses("[1] // one", JsonErrorKind.TrailingCharacters)?;
+    literalRefuses("[NaN]", JsonErrorKind.ExpectedValue)?;
+    return literalRefuses("", JsonErrorKind.UnexpectedEnd);
+}
+
+@test
+fn literalPanicMessages() -> Result<void, TestFailure> {
+    let e = parseLiteral("{'a': 1,}").err()!;
+    let m = literalPanicMessage("{'a': 1,}", e);
+    Check.equalText("Json.literal: trailing comma at line 1 column 9 in {'a': 1,}", m.view())?;
+    // A long literal is cut at 40 bytes, on a whole character.
+    let long = "{'k': 'ééééééééééééééééééééééééééé', 'k': 1}";
+    let d = parseLiteral(long).err()!;
+    let cut = literalPanicMessage(long, d);
+    return Check.equalText(
+        "Json.literal: duplicate key at line 1 column 65 in {'k': 'éééééééééééééééé…",
+        cut.view(),
+    );
+}
+
+/// Every JSONTestSuite text that Json.parse takes, Json.literal takes as the same tree; every one it refuses,
+/// Json.literal refuses too, but those §2.2 allows (single quotes); duplicate keys it refuses (§2.3).
+@test
+fn literalsAgreeWithTheSuite() -> Result<void, TestFailure> {
+    let names = Directory.list(SUITE)!;
+    var checked: u64 = 0;
+    var failures: u64 = 0;
+    for (i in 0..names.length) {
+        let name = names[i].view();
+        if (!name.endsWith(".json") || name.startsWith("i_")) {
+            continue;
+        }
+        let path = pathOf(name);
+        let bytes = readFile(path.view());
+        let text = match (StringView.fromUtf8(bytes.view())) {
+            Some(t) => t,
+            null => { continue; } // a StringView is UTF-8: these cannot be literals
+        };
+        checked += 1;
+        let parsed = Json.parse(bytes.view());
+        let literal = parseLiteral(text);
+        let allowed = name == "n_object_single_quote.json" || name == "n_string_single_quote.json";
+        var same = false;
+        match (parsed) {
+            Ok(a) => {
+                match (literal) {
+                    Ok(b) => { same = a.equals(b); }
+                    // Duplicate keys are refused in a literal (§2.3).
+                    Err(e) => { same = e.kind == JsonErrorKind.DuplicateKey && name.contains("duplicated_key"); }
+                }
+            }
+            Err(_) => { same = literal.isErr() || allowed; }
+        }
+        if (!same) {
+            Console.write("literal differs: ");
+            Console.writeLine(name);
+            failures += 1;
+        }
+    }
+    Check.isTrue(checked > 250, "the suite was read")?;
+    return Check.equalU64(0, failures);
+}
+
+struct Point {
+    x: i32;
+    y: f32;
+    label: String;
+    tags: Vector<String>;
+    weight: u32?;
+}
+
+impl ToJson for Point {
+    fn toJson(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> {
+        w.beginObject()?;
+        w.field("x", this.x)?;
+        w.field("y", this.y)?;
+        w.field("label", this.label)?;
+        w.sliceField("tags", this.tags.view())?;
+        w.optionalField("weight", this.weight)?;
+        w.key("raw")?;
+        w.stringLossy("a\u{1}b".bytes())?;
+        w.key("nothing")?;
+        w.nullValue()?;
+        return w.endObject();
+    }
+}
+
+@test
+fn valuesAreWhatEncodingWrites() -> Result<void, TestFailure> {
+    var tags = Vector<String>.create();
+    tags.push(String.from("a")!)!;
+    tags.push(String.from("b")!)!;
+    let p = Point { x: -3, y: 0.1, label: String.from("pt \"1\"")!, tags: tags, weight: null };
+    valueMatchesEncode(p)?;
+    let tree = Json.value(p)!;
+    Check.isTrue(tree.get("y")!.asF64()! == 0.1, "f32 0.1 reads as 0.1")?;
+    valueMatchesEncode(true)?;
+    valueMatchesEncode(18446744073709551615u64)?;
+    valueMatchesEncode(-9223372036854775807i64)?;
+    valueMatchesEncode(1.5e300)?;
+    valueMatchesEncode(-0.0)?;
+    // A StringView cannot meet a bound (`str` has no impls, ceesafec 0.95.102): text goes in as a String.
+    let text = String.from("text")!;
+    valueMatchesEncode(text)?;
+    let doc = Json.literal("{'a': [1, {'b': null}], 'c': 'd'}")!;
+    valueMatchesEncode(doc)?;
+    // NaN builds nothing.
+    let nan = 0.0 / 0.0;
+    match (Json.value(nan)) {
+        Ok(_) => { return Check.fail("NaN was accepted"); }
+        Err(e) => { Check.isTrue(e == JsonWriteError.NonFiniteNumber, "NonFiniteNumber")?; }
+    }
+    // A writer misused is refused as when writing.
+    return Check.isTrue(Json.value(Unbalanced {}).err()! == JsonWriteError.UnbalancedEnd, "UnbalancedEnd");
+}
+
+struct Unbalanced {}
+
+impl ToJson for Unbalanced {
+    fn toJson(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> {
+        w.beginArray()?;
+        return w.endObject();
+    }
+}
+
+struct Deep {
+    levels: usize;
+}
+
+impl ToJson for Deep {
+    fn toJson(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> {
+        for (i in 0..this.levels) {
+            w.beginArray()?;
+        }
+        w.u64(1)?;
+        for (i in 0..this.levels) {
+            w.endArray()?;
+        }
+        return Ok();
+    }
+}
+
+@test
+fn valuesNestAsDeepAsWriting() -> Result<void, TestFailure> {
+    valueMatchesEncode(Deep { levels: 128 })?;
+    return Check.isTrue(
+        Json.value(Deep { levels: 129 }).err()! == JsonWriteError.DepthLimitExceeded,
+        "129 levels",
+    );
+}
+
+@test
+fn withAndChain() -> Result<void, TestFailure> {
+    let error = String.from("bad token")!;
+    let two = String.from("two")!;
+    let n: u32 = 7;
+    let doc = Json.literal("{'ok': false, 'error': null}")!.with("error", error)!.with("count", n)!.with(
+        "list",
+        Json.literal("[1]")!.and(two)!.and(Json.literal("{}")!)!,
+    )!;
+    var out = Vector<u8>.create();
+    doc.write(mut out)!;
+    // A key it has keeps its place.
+    return Check.equalText("{\"ok\":false,\"error\":\"bad token\",\"count\":7,\"list\":[1,\"two\",{}]}", bytesText(out));
+}

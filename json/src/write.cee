@@ -95,6 +95,10 @@ public struct JsonWriter {
     afterKey: bool;
     complete: bool;
     scratch: String;
+    /// Building a tree (`Json.value`) instead of writing text: the open containers, and the whole value.
+    building: bool;
+    frames: Vector<TreeFrame>;
+    root: JsonValue;
 
     /// A writer of compact JSON into a new vector.
     public fn compact() -> JsonWriter => JsonWriter.appendingTo(Vector<u8>.create(), WriteOptions.compact());
@@ -113,7 +117,25 @@ public struct JsonWriter {
         afterKey: false,
         complete: false,
         scratch: String.create(),
+        building: false,
+        frames: Vector<TreeFrame>.create(),
+        root: JsonValue.Null,
     };
+
+    /// A writer that builds a tree instead of text (`Json.value`): the same calls, checked the same way.
+    fn tree() -> JsonWriter {
+        var w = JsonWriter.compact();
+        w.building = true;
+        return w;
+    }
+
+    /// The tree a `tree()` writer built, once it is one whole value.
+    fn finishTree(this) -> Result<JsonValue, JsonWriteError> {
+        if (!this.complete) {
+            return Err(JsonWriteError.Incomplete);
+        }
+        return Ok(this.root);
+    }
 
     /// The output so far.
     public fn written(borrow this) -> Slice<u8> => this.out.view();
@@ -150,7 +172,16 @@ public struct JsonWriter {
     /// Writes the key of the next member of the innermost object.
     public fn key(borrow mut this, name: StringView) -> Result<void, JsonWriteError> {
         this.keyStart()?;
-        this.quoted(name.bytes())?;
+        if (this.building) {
+            let k = Writes.oomValue(String.from(name))?;
+            match (this.frames.pop()) {
+                Some(TreeFrame.InObject(o, _)) => { Writes.oom(this.frames.push(TreeFrame.InObject(o, k)))?; }
+                Some(other) => { Writes.oom(this.frames.push(other))?; }
+                null => {}
+            }
+        } else {
+            this.quoted(name.bytes())?;
+        }
         return this.keyEnd();
     }
 
@@ -165,6 +196,9 @@ public struct JsonWriter {
     /// A string value.
     public fn string(borrow mut this, text: StringView) -> Result<void, JsonWriteError> {
         this.valueStart()?;
+        if (this.building) {
+            return this.place(Writes.oomValue(JsonValue.string(text))?);
+        }
         this.quoted(text.bytes())?;
         this.valueEnd();
         return Ok();
@@ -182,6 +216,7 @@ public struct JsonWriter {
     /// does (one for each maximal subpart, the Unicode Standard's §3.9 practice).
     public fn stringLossy(borrow mut this, bytes: Slice<u8>) -> Result<void, JsonWriteError> {
         this.valueStart()?;
+        let start = this.out.length;
         this.byte('"')?;
         var i: usize = 0;
         while (i < bytes.length) {
@@ -203,6 +238,9 @@ public struct JsonWriter {
             }
         }
         this.byte('"')?;
+        if (this.building) {
+            return this.placeWritten(start);
+        }
         this.valueEnd();
         return Ok();
     }
@@ -210,6 +248,9 @@ public struct JsonWriter {
     /// An unsigned integer.
     public fn u64(borrow mut this, n: u64) -> Result<void, JsonWriteError> {
         this.valueStart()?;
+        if (this.building) {
+            return this.place(JsonValue.Number(JsonNumber.PosInt(n)));
+        }
         this.decimal(n, false)?;
         this.valueEnd();
         return Ok();
@@ -218,6 +259,9 @@ public struct JsonWriter {
     /// A signed integer.
     public fn i64(borrow mut this, n: i64) -> Result<void, JsonWriteError> {
         this.valueStart()?;
+        if (this.building) {
+            return this.place(JsonValue.Number(JsonNumber.fromI64(n)));
+        }
         this.decimal(n.unsignedAbs(), n < 0)?;
         this.valueEnd();
         return Ok();
@@ -230,6 +274,9 @@ public struct JsonWriter {
             return Err(JsonWriteError.NonFiniteNumber);
         }
         this.valueStart()?;
+        if (this.building) {
+            return this.place(JsonValue.Number(JsonNumber.Float(f)));
+        }
         this.scratch.clear();
         if (f == 0.0) {
             this.text(if (f.bits() >> 63 != 0) "-0.0" else "0.0")?;
@@ -247,12 +294,17 @@ public struct JsonWriter {
             return Err(JsonWriteError.NonFiniteNumber);
         }
         this.valueStart()?;
+        let start = this.out.length;
         this.scratch.clear();
         if (f == 0.0) {
             this.text(if (f.bits() >> 31 != 0) "-0.0" else "0.0")?;
         } else {
             Writes.oom(this.scratch.appendNumber(f))?;
             this.shortest()?;
+        }
+        if (this.building) {
+            // The f64 that f32's shortest digits read as (`0.1f32` is `0.1`), as encoding and parsing would give.
+            return this.placeWritten(start);
         }
         this.valueEnd();
         return Ok();
@@ -270,6 +322,9 @@ public struct JsonWriter {
     /// `true` or `false`.
     public fn bool(borrow mut this, b: bool) -> Result<void, JsonWriteError> {
         this.valueStart()?;
+        if (this.building) {
+            return this.place(JsonValue.Bool(b));
+        }
         this.text(if (b) "true" else "false")?;
         this.valueEnd();
         return Ok();
@@ -278,6 +333,9 @@ public struct JsonWriter {
     /// `null`.
     public fn nullValue(borrow mut this) -> Result<void, JsonWriteError> {
         this.valueStart()?;
+        if (this.building) {
+            return this.place(JsonValue.Null);
+        }
         this.text("null")?;
         this.valueEnd();
         return Ok();
@@ -388,6 +446,9 @@ public struct JsonWriter {
         let top = this.stack.length - 1;
         let hadItems = this.stack[top] & HAS_ITEMS != 0;
         this.stack[top] = this.stack[top] | HAS_ITEMS;
+        if (this.building) {
+            return Ok();
+        }
         if (hadItems) {
             this.byte(',')?;
         }
@@ -428,7 +489,9 @@ public struct JsonWriter {
     }
 
     fn keyEnd(borrow mut this) -> Result<void, JsonWriteError> {
-        this.text(if (this.options.pretty) ": " else ":")?;
+        if (!this.building) {
+            this.text(if (this.options.pretty) ": " else ":")?;
+        }
         this.afterKey = true;
         return Ok();
     }
@@ -439,6 +502,11 @@ public struct JsonWriter {
         }
         this.valueStart()?;
         Writes.oom(this.stack.push(kind))?;
+        if (this.building) {
+            let frame = if (kind == IN_OBJECT) TreeFrame.InObject(JsonObject.create(), String.create())
+                else TreeFrame.InArray(Vector<JsonValue>.create());
+            return Writes.oom(this.frames.push(frame));
+        }
         return this.byte(bracket);
     }
 
@@ -451,12 +519,50 @@ public struct JsonWriter {
             return Err(JsonWriteError.UnbalancedEnd);
         }
         let _ = this.stack.pop();
+        if (this.building) {
+            let value = match (this.frames.pop()) {
+                Some(TreeFrame.InArray(items)) => JsonValue.Array(items),
+                Some(TreeFrame.InObject(o, _)) => JsonValue.Object(o),
+                null => JsonValue.Null,
+            };
+            return this.place(value);
+        }
         if (this.options.pretty && top & HAS_ITEMS != 0) {
             this.newline(this.stack.length)?;
         }
         this.byte(bracket)?;
         this.valueEnd();
         return Ok();
+    }
+
+    /// Puts `value` where the tree being built expects it: into the innermost container, or as the whole value.
+    fn place(borrow mut this, value: JsonValue) -> Result<void, JsonWriteError> {
+        match (this.frames.pop()) {
+            Some(TreeFrame.InArray(var items)) => {
+                Writes.oom(items.push(value))?;
+                return Writes.oom(this.frames.push(TreeFrame.InArray(items)));
+            }
+            Some(TreeFrame.InObject(var o, key)) => {
+                let _ = Writes.oomValue(o.put(key, value))?;
+                return Writes.oom(this.frames.push(TreeFrame.InObject(o, String.create())));
+            }
+            null => {
+                this.root = value;
+                this.complete = true;
+                return Ok();
+            }
+        }
+    }
+
+    /// Places the scalar whose text was just written from `start` (in building mode `out` holds nothing else), and
+    /// removes the text.
+    fn placeWritten(borrow mut this, start: usize) -> Result<void, JsonWriteError> {
+        let parsed = Json.parse(this.out[start..]);
+        this.out.truncate(start);
+        match (parsed) {
+            Ok(v) => { return this.place(v); }
+            Err(_) => { return Err(JsonWriteError.OutOfMemory); }
+        }
     }
 
     /// `n` in decimal, after a `-` when `negative`.
@@ -635,6 +741,19 @@ struct Writes {
             Err(_) => { return Err(JsonWriteError.OutOfMemory); }
         }
     }
+
+    fn oomValue<T>(outcome: Result<T, AllocError>) -> Result<T, JsonWriteError> {
+        match (outcome) {
+            Ok(v) => { return Ok(v); }
+            Err(_) => { return Err(JsonWriteError.OutOfMemory); }
+        }
+    }
+}
+
+/// An open container of a tree being built: its items, or its members and the key of the next one.
+enum TreeFrame {
+    InArray(Vector<JsonValue>),
+    InObject(JsonObject, String),
 }
 
 impl JsonValue {

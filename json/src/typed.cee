@@ -435,6 +435,34 @@ impl Json {
         return w.finish();
     }
 
+    /// The program's own JSON text as a tree, the stand-in for serde_json's `json!` (ADR 0415):
+    /// `Json.literal("{'message': 'Not Found'}")!`, or a raw `"""` literal for several lines. Besides JSON it takes
+    /// `'…'` strings (keys too) with `\'`, so a one-line literal needs no backslashes; nothing else (no comments, no
+    /// trailing commas). The text is the program's, so a syntax error or a duplicate key is a bug in it: it
+    /// **panics**, with the reason, where in the literal, and the literal's start (`Json.literal: trailing comma at
+    /// line 1 column 9 in {'a': 1,}`). Running out of memory is the `Err`. Values computed by the program go in
+    /// after it, with `with` and `and`.
+    public fn literal(text: StringView) -> Result<JsonValue, AllocError> {
+        match (parseLiteral(text)) {
+            Ok(v) => { return Ok(v); }
+            Err(e) => {
+                if (e.kind == JsonErrorKind.OutOfMemory) {
+                    return Err(AllocError.OutOfMemory);
+                }
+                let message = literalPanicMessage(text, e);
+                panic(message.view());
+            }
+        }
+    }
+
+    /// The tree of any `ToJson` value, a program's struct included (serde_json's `to_value`): what `encode` would
+    /// write, read back, but built directly. `NonFiniteNumber` for NaN or an infinity, as when writing.
+    public fn value<T: ToJson>(value: borrow T) -> Result<JsonValue, JsonWriteError> {
+        var w = JsonWriter.tree();
+        value.toJson(mut w)?;
+        return w.finishTree();
+    }
+
     /// A `T` from the JSON `text`, parsed with the default options.
     public fn decode<T: FromJson>(text: Slice<u8>) -> Result<T, DecodeError> =>
         Json.decodeWith<T>(text, ParseOptions.defaults());
@@ -445,6 +473,51 @@ impl Json {
             Ok(tree) => { return T.fromJson(tree); }
             Err(e) => { return Err(DecodeError.fromSyntax(e)); }
         }
+    }
+}
+
+/// `Json.literal`'s panic message: the reason, where, and the literal's first 40 bytes (fewer, to end on a whole
+/// character), after `…` if it is cut.
+fn literalPanicMessage(text: StringView, e: JsonError) -> String {
+    var m = String.create();
+    let _ = m.append("Json.literal: ");
+    let _ = e.describe(mut m);
+    let _ = m.append(" in ");
+    var n = text.length.min(40);
+    while (n > 0 && StringView.fromUtf8(text.bytes()[..n]).isNull()) {
+        n -= 1;
+    }
+    let _ = m.append(text[..n]);
+    if (n < text.length) {
+        let _ = m.append("…");
+    }
+    return m;
+}
+
+impl JsonValue {
+    /// This object with the member `key` set to the tree of `value` (`Json.value`), for chains after
+    /// `Json.literal`: `Json.literal("{'ok': false}")!.with("error", error)?`. A key it has keeps its place and takes
+    /// the new value. Panics on a value that is not an object (a bug in the program).
+    public fn with<T: ToJson>(this, key: StringView, value: borrow T) -> Result<JsonValue, JsonWriteError> {
+        var me = this;
+        let v = Json.value(value)?;
+        match (me.asObjectMut()) {
+            Some(o) => { let _ = Writes.oomValue(o.insert(key, v))?; }
+            null => { panic("JsonValue.with: the value is not an object"); }
+        }
+        return Ok(me);
+    }
+
+    /// This array with the tree of `value` pushed onto it, for chains: `Json.literal("[1]")!.and(n)?`. Panics on a
+    /// value that is not an array (a bug in the program).
+    public fn and<T: ToJson>(this, value: borrow T) -> Result<JsonValue, JsonWriteError> {
+        var me = this;
+        let v = Json.value(value)?;
+        match (me.asArrayMut()) {
+            Some(items) => { Writes.oom(items.push(v))?; }
+            null => { panic("JsonValue.and: the value is not an array"); }
+        }
+        return Ok(me);
     }
 }
 

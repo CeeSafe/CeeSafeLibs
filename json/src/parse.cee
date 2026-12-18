@@ -4,7 +4,7 @@
 // only. There are no comments, trailing commas, NaN, infinities, leading zeros, `+` signs or single quotes. A `\u`
 // escape of a surrogate must be the first half of a pair followed by the second; a lone one is an error. Containers
 // are parsed with a stack of open ones on the heap, so the depth is limited by `ParseOptions.maxDepth`, not by the
-// machine's stack.
+// machine's stack. `Json.literal` (ADR 0415) parses with single-quoted strings too, and refuses duplicate keys.
 
 /// Why a text is not JSON (or not JSON the options accept).
 public enum JsonErrorKind {
@@ -126,9 +126,27 @@ public struct Json {
             Some(v) => v,
             null => StringView.fromUtf8(text[..Utf8.firstInvalid(text) ?? 0]) ?? "",
         };
-        var p = Parser { view: view, end: view.length, total: text.length, pos: 0, options: options };
+        var p = Parser {
+            view: view,
+            end: view.length,
+            total: text.length,
+            pos: 0,
+            options: options,
+            singleQuotes: false,
+        };
         return p.document();
     }
+}
+
+/// Parses a program's own literal (`Json.literal`): JSON, with `'…'` strings and `\'` too, and duplicate keys refused.
+fn parseLiteral(text: StringView) -> Result<JsonValue, JsonError> {
+    var options = ParseOptions.defaults();
+    options.rejectDuplicateKeys = true;
+    if (text.length > options.maxInputBytes) {
+        return Err(JsonError { kind: JsonErrorKind.InputTooLarge, line: 1, column: 1, offset: 0 });
+    }
+    var p = Parser { view: text, end: text.length, total: text.length, pos: 0, options: options, singleQuotes: true };
+    return p.document();
 }
 
 /// An open container while parsing.
@@ -145,6 +163,8 @@ struct Parser<region r> {
     total: usize;
     pos: usize;
     options: ParseOptions;
+    /// `'…'` strings too (`Json.literal` only).
+    singleQuotes: bool;
 
     fn document(borrow mut this) -> Result<JsonValue, JsonError> {
         var stack = Vector<Frame>.create();
@@ -257,7 +277,7 @@ struct Parser<region r> {
         if (this.pos >= this.end) {
             return Err(this.error(JsonErrorKind.UnexpectedEnd));
         }
-        if (this.view[this.pos] != '"') {
+        if (!this.quoteHere()) {
             return Err(this.error(JsonErrorKind.ExpectedKey));
         }
         let key = this.string()?;
@@ -274,7 +294,7 @@ struct Parser<region r> {
 
     /// A value that is not a container, starting with `c`.
     fn scalar(borrow mut this, c: u8) -> Result<JsonValue, JsonError> {
-        if (c == '"') {
+        if (this.quoteHere()) {
             return Ok(JsonValue.String(this.string()?));
         }
         if (c == '-' || (c >= '0' && c <= '9')) {
@@ -397,14 +417,18 @@ struct Parser<region r> {
         return Ok();
     }
 
-    /// A string, at its opening `"`.
+    /// Whether a string starts here: at `"`, or at `'` in a literal.
+    fn quoteHere(borrow this) -> bool => this.peekIs('"') || (this.singleQuotes && this.peekIs('\''));
+
+    /// A string, at its opening `"` (or `'`, in a literal: then it ends at `'`, and `"` is an ordinary character).
     fn string(borrow mut this) -> Result<String, JsonError> {
+        let quote = this.view[this.pos];
         this.pos += 1;
         let start = this.pos;
         // Most strings have no escapes: find the end, and copy them once.
         while (this.pos < this.end) {
             let b = this.view[this.pos];
-            if (b == '"') {
+            if (b == quote) {
                 let s = this.oom(String.from(this.view[start..this.pos]))?;
                 this.pos += 1;
                 return Ok(s);
@@ -424,7 +448,7 @@ struct Parser<region r> {
                 return Err(this.error(JsonErrorKind.UnexpectedEnd));
             }
             let b = this.view[this.pos];
-            if (b == '"') {
+            if (b == quote) {
                 this.oom(s.append(this.view[run..this.pos]))?;
                 this.pos += 1;
                 return Ok(s);
@@ -445,6 +469,13 @@ struct Parser<region r> {
             this.pos += 1;
             match (e) {
                 '"' => { this.oom(s.append("\""))?; }
+                '\'' => {
+                    if (!this.singleQuotes) {
+                        this.pos -= 1;
+                        return Err(this.error(JsonErrorKind.InvalidEscape));
+                    }
+                    this.oom(s.append("'"))?;
+                }
                 '\\' => { this.oom(s.append("\\"))?; }
                 '/' => { this.oom(s.append("/"))?; }
                 'b' => { this.oom(s.append("\u{8}"))?; }

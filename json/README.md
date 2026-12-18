@@ -19,9 +19,8 @@ let name = doc.get("name");                      // get(key), at(index): borrow 
 var out = Vector<u8>.create();
 doc.write(mut out)?;                             // compact; writePretty for serde_json's 2-space form
 
-var cfg = JsonValue.object();                    // builders stand in for serde's json! macro
-cfg.insert("name", JsonValue.string("edge")?)?;
-cfg.insert("port", JsonValue.fromU64(8080))?;
+let cfg = Json.literal("{'name': 'edge', 'port': 8080}")!;     // serde's json!, below; panics on bad syntax
+let reply = Json.literal("{'ok': false}")!.with("error", e)?;   // values go in through ToJson
 
 var w = JsonWriter.pretty();                     // streaming: commas, colons and indentation are its business
 w.beginObject()?;
@@ -69,6 +68,44 @@ let encoded = Json.encodePretty(config)?;        // ToJson
   4`. Allocation failure is `OutOfMemory` everywhere, never a panic. `JsonWriteError` says why a write failed, and the
   writer refuses misuse: a value in an object without its key (`ExpectedKey`), a key outside an object
   (`UnexpectedKey`), an end that does not match (`UnbalancedEnd`), a second value at the top (`AlreadyComplete`).
+
+## Literals: `json!` without a macro
+
+CeeSafe has no macros (ADR 0087); ADR 0415 gives serde_json's `json!` these stand-ins:
+
+```ceesafe
+r.assertJson(Json.literal("{'message': 'Not Found'}")!)?;     // Result<JsonValue, AllocError>
+let page = Json.literal("""
+    {"data": [{"name": "Taylor"}, {"name": "Abigail"}], "meta": {"page": 1}}
+    """)!;
+let refusal = Json.literal("{'ok': false}")!.with("error", error)?;   // with<T: ToJson>(key, borrow T)
+let list = Json.literal("[1]")!.and(count)?;                          // and<T: ToJson>(borrow T)
+let row = Json.value(user)?;                                          // serde_json::to_value
+```
+
+- **`Json.literal(text)`** parses the program's own text. Besides JSON it takes `'…'` strings and keys, with `\'`
+  and JSON's escapes, so a one-line literal needs no backslashes (a raw `"""` literal must span lines); a `"` may
+  sit in a `'…'` string and the other way round. Nothing else is relaxed: no comments, trailing commas or bare keys.
+  `Json.parse` stays strict.
+- **A syntax error or a duplicate key panics**: the text is the program's, so it is a bug, found the first time the
+  line runs (a test of the route or handler finds it). The message gives the reason, the place in the literal and its
+  first 40 bytes, since the panic's own location is in this package: `Json.literal: trailing comma at line 1 column
+  9 in {'a': 1,}`. Only running out of memory is the `Err`; a package with `out-of-memory = "panic"` writes no `!`.
+- **`Json.value(v)`** is the tree of any `ToJson` value, a program's struct included: what `Json.encode` writes, read
+  back, but built directly by a `JsonWriter` that makes a tree instead of text, with the same checks
+  (`NonFiniteNumber`, `UnbalancedEnd`, the depth limit). An `f32` reads as its shortest digits (`0.1f32` is `0.1`).
+- **`with(key, v)`** sets a member of an object (a key it has keeps its place) and **`and(v)`** pushes onto an array;
+  both take the value by `this` and give it back, so they chain, and panic on a value of the other kind. A value deep
+  inside a literal goes in with `pointerMut`, or is built in its own chain and given to `with`.
+- Text goes in as a `String` (or as a `JsonValue`): a `StringView` cannot meet the `ToJson` bound in ceesafec
+  0.95.102.
+
+| serde_json | here |
+|---|---|
+| `json!({ "a": 1 })` | `Json.literal("{'a': 1}")!` |
+| `json!({ "ok": false, "error": error })` | `Json.literal("{'ok': false}")!.with("error", error)?` |
+| `json!([1, n])` | `Json.literal("[1]")!.and(n)?` |
+| `serde_json::to_value(&user)?` | `Json.value(user)?` |
 
 ## Typed encoding and decoding
 
@@ -140,7 +177,11 @@ and where it is reported; line and column of errors; the depth limit (128 levels
 compact and pretty output; float output against ryu's form and the round trip of 4000 random floats; escape
 options; lossy and strict byte strings; the streaming writer's checks; builders, accessors, `insert`/`remove` order
 in a 1000-member object; JSON Pointer with RFC 6901's examples; equality and copies; typed decoding of a nested
-config with every error path; integer ranges of each type.
+config with every error path; integer ranges of each type; literals (`tests/literal_tests.cee`): single quotes and
+their escapes, the refusals and the panic's message, every JSONTestSuite file through `Json.literal` against
+`Json.parse` (the same trees; the same refusals, but the two single-quote files it takes and the two duplicate-key
+files it refuses), `Json.value` against `encode` then `parse` for a struct, scalars, a literal, 128 levels, NaN and
+a misused writer, and `with`/`and` chains.
 
 **JSONTestSuite.** `tests/JSONTestSuite/` holds its `test_parsing/` files and LICENSE (see its README for the
 commit). `tests/suite_tests.cee` reads them with `Directory.list`: all 95 `y_` files parse, all 188 `n_` files are
@@ -148,6 +189,6 @@ refused, and each of the 35 `i_` files does what `tests/JSONTestSuite/i_results.
 5 accepted, 30 refused). It also writes each `y_` value compact and pretty and parses it back, and does the same for
 400 generated values with every write option (`parse(write(v)) == v`).
 
-All 40 tests pass natively and with `ceesafec test --interp` (which takes several minutes: the interpreter's float
+All 48 tests pass natively and with `ceesafec test --interp` (which takes several minutes: the interpreter's float
 printing and the 100000-level text are slow there). `ceesafec test --sweep alloc` finds no failure: no panic,
 crash or leak in the library at any failed allocation (about 2000 runs; tests with many allocations are sampled).
