@@ -1,0 +1,799 @@
+// The signatures FileType.sniff checks, each as `infer` 0.19.0 decides it, down to the length it requires (often
+// one byte more than the signature: `infer` tests `len() > n`).
+
+/// Whether `b` holds `sig` at `offset`.
+fn has(b: Slice<u8>, offset: usize, sig: Slice<u8>) -> bool {
+    if (b.length < offset || b.length - offset < sig.length) {
+        return false;
+    }
+    for (i in 0..sig.length) {
+        if (b[offset + i] != sig[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// `has` for ASCII text.
+fn hasText(b: Slice<u8>, offset: usize, sig: StringView) -> bool => has(b, offset, sig.bytes());
+
+/// `has` when `b` is at least `min` bytes long.
+fn longHas(b: Slice<u8>, min: usize, offset: usize, sig: Slice<u8>) -> bool => b.length >= min && has(b, offset, sig);
+
+fn le32(b: Slice<u8>, i: usize) -> u32 =>
+    b[i] as u32 | (b[i + 1] as u32) << 8 | (b[i + 2] as u32) << 16 | (b[i + 3] as u32) << 24;
+
+fn be32(b: Slice<u8>, i: usize) -> u32 =>
+    (b[i] as u32) << 24 | (b[i + 1] as u32) << 16 | (b[i + 2] as u32) << 8 | b[i + 3] as u32;
+
+// Programs.
+
+fn isWasm(b: Slice<u8>) -> bool => longHas(b, 8, 0, [0x00u8, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00][..]);
+
+fn isElf(b: Slice<u8>) -> bool => longHas(b, 53, 0, [0x7Fu8, 0x45, 0x4C, 0x46][..]);
+
+fn isExe(b: Slice<u8>) -> bool => hasText(b, 0, "MZ");
+
+/// A Java class: `CAFEBABE` and a class file version of at least 45 (fat Mach-O binaries share the magic).
+fn isJava(b: Slice<u8>) -> bool {
+    if (b.length < 8 || !has(b, 0, [0xCAu8, 0xFE, 0xBA, 0xBE][..])) {
+        return false;
+    }
+    return be32(b, 4) >= 45 && ((b[6] as u32) << 8 | b[7] as u32) >= 45;
+}
+
+fn isLlvm(b: Slice<u8>) -> bool => hasText(b, 0, "BC");
+
+fn isMach(b: Slice<u8>) -> bool {
+    if (b.length < 4) {
+        return false;
+    }
+    if ((b[0] == 0xCF || b[0] == 0xCE) && has(b, 1, [0xFAu8, 0xED, 0xFE][..])) {
+        return true;
+    }
+    if (has(b, 0, [0xFEu8, 0xED, 0xFA][..]) && (b[3] == 0xCF || b[3] == 0xCE)) {
+        return true;
+    }
+    return b.length >= 8 && has(b, 0, [0xCAu8, 0xFE, 0xBA, 0xBE][..]) && be32(b, 4) < 45;
+}
+
+fn isDex(b: Slice<u8>) -> bool => b.length > 36 && hasText(b, 0, "dex\n") && b[36] == 0x70;
+
+fn isDey(b: Slice<u8>) -> bool => b.length > 100 && hasText(b, 0, "dey\n") && isDex(b[40..100]);
+
+fn isDer(b: Slice<u8>) -> bool => longHas(b, 3, 0, [0x30u8, 0x82][..]);
+
+fn isCoff(b: Slice<u8>) -> bool =>
+    longHas(
+        b,
+        3,
+        0,
+        [0x64u8, 0x86][..],
+    ) || longHas(b, 3, 0, [0x4Cu8, 0x01][..]) || longHas(b, 3, 0, [0x00u8, 0x02][..]);
+
+fn isPem(b: Slice<u8>) -> bool => b.length > 11 && hasText(b, 0, "-----BEGIN ");
+
+// Books.
+
+fn isEpub(b: Slice<u8>) -> bool =>
+    b.length > 57 && hasText(b, 0, "PK\u{03}\u{04}") && hasText(b, 30, "mimetypeapplication/epub+zip");
+
+fn isMobi(b: Slice<u8>) -> bool => b.length > 67 && hasText(b, 60, "BOOKMOBI");
+
+// Images.
+
+fn isJpeg(b: Slice<u8>) -> bool => has(b, 0, [0xFFu8, 0xD8, 0xFF][..]);
+
+fn isJpeg2000(b: Slice<u8>) -> bool =>
+    has(b, 0, [0x00u8, 0x00, 0x00, 0x0C, 0x6A, 0x50, 0x20, 0x20, 0x0D, 0x0A, 0x87, 0x0A, 0x00][..]);
+
+fn isPng(b: Slice<u8>) -> bool => has(b, 0, [0x89u8, 0x50, 0x4E, 0x47][..]);
+
+fn isGif(b: Slice<u8>) -> bool => hasText(b, 0, "GIF");
+
+fn isWebp(b: Slice<u8>) -> bool => hasText(b, 8, "WEBP");
+
+fn tiffHeader(b: Slice<u8>) -> bool => hasText(b, 0, "II*\u{00}") || hasText(b, 0, "MM\u{00}*");
+
+fn isCr2(b: Slice<u8>) -> bool => b.length > 10 && tiffHeader(b) && b[8] == 0x43 && b[9] == 0x52 && b[10] == 0x02;
+
+fn isTiff(b: Slice<u8>) -> bool => b.length > 9 && tiffHeader(b) && b[8] != 0x43 && b[9] != 0x52 && !isCr2(b);
+
+fn isBmp(b: Slice<u8>) -> bool => hasText(b, 0, "BM");
+
+fn isJxr(b: Slice<u8>) -> bool => has(b, 0, [0x49u8, 0x49, 0xBC][..]);
+
+fn isPsd(b: Slice<u8>) -> bool => hasText(b, 0, "8BPS");
+
+fn isIco(b: Slice<u8>) -> bool => has(b, 0, [0x00u8, 0x00, 0x01, 0x00][..]);
+
+fn isJxl(b: Slice<u8>) -> bool =>
+    longHas(b, 3, 0, [0xFFu8, 0x0A][..]) ||
+        longHas(b, 13, 0, [0x00u8, 0x00, 0x00, 0x0C, 0x4A, 0x58, 0x4C, 0x20, 0x0D, 0x0A, 0x87, 0x0A][..]);
+
+/// An ISO base media file that begins with a whole `ftyp` box: its length, then whether its major brand or one of
+/// its compatible brands is one of `brands`, or (with `majorOnly`) whether the major brand is.
+fn ftypLength(b: Slice<u8>) -> usize? {
+    if (b.length < 16 || !hasText(b, 4, "ftyp")) {
+        return null;
+    }
+    let length = be32(b, 0) as usize;
+    return if (b.length >= length) Some(length) else null;
+}
+
+/// Whether the `ftyp` box (`length` bytes) lists `brand` among its compatible brands.
+fn compatible(b: Slice<u8>, length: usize, brand: StringView) -> bool {
+    let count = if (length / 4 > 4) length / 4 - 4 else 0;
+    var i: usize = 0;
+    while (i < count && 16 + 4 * i + 4 <= b.length) {
+        if (hasText(b, 16 + 4 * i, brand)) {
+            return true;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+fn isHeif(b: Slice<u8>) -> bool {
+    let length = ftypLength(b) ?? { return false; };
+    if (hasText(b, 8, "heic") || hasText(b, 8, "heix")) {
+        return true;
+    }
+    return (hasText(b, 8, "mif1") || hasText(b, 8, "msf1")) && compatible(b, length, "heic");
+}
+
+fn isAvif(b: Slice<u8>) -> bool {
+    let length = ftypLength(b) ?? { return false; };
+    if (hasText(b, 8, "avif") || hasText(b, 8, "avis")) {
+        return true;
+    }
+    return compatible(b, length, "avif") || compatible(b, length, "avis");
+}
+
+fn isOra(b: Slice<u8>) -> bool =>
+    b.length > 57 && hasText(b, 0, "PK\u{03}\u{04}") && hasText(b, 30, "mimetypeimage/openraster");
+
+fn isDjvu(b: Slice<u8>) -> bool => b.length > 14 && hasText(b, 0, "AT&TFORM") && hasText(b, 12, "DJV");
+
+// Video.
+
+const MP4_BRANDS: StringView =
+    "avc1dashiso2iso3iso4iso5iso6isommmp4mp41mp42mp4vmp71MSNVNDASNDSCNSDCNDSHNDSMNDSPNDSSNDXCNDXHNDXMNDXPNDXSF4V F4P ";
+
+fn isMp4(b: Slice<u8>) -> bool {
+    if (b.length < 12 || !hasText(b, 4, "ftyp")) {
+        return false;
+    }
+    let brands = MP4_BRANDS.bytes();
+    var i: usize = 0;
+    while (i < brands.length) {
+        if (has(b, 8, brands[i..i + 4])) {
+            return true;
+        }
+        i += 4;
+    }
+    return false;
+}
+
+fn isM4v(b: Slice<u8>) -> bool => hasText(b, 4, "ftypM4V");
+
+fn isMkv(b: Slice<u8>) -> bool =>
+    has(b, 0, [0x1Au8, 0x45, 0xDF, 0xA3, 0x93, 0x42, 0x82, 0x88, 0x6D, 0x61, 0x74, 0x72, 0x6F, 0x73, 0x6B, 0x61][..]) ||
+        hasText(b, 31, "matroska");
+
+fn isWebm(b: Slice<u8>) -> bool => has(b, 0, [0x1Au8, 0x45, 0xDF, 0xA3][..]);
+
+fn isMov(b: Slice<u8>) -> bool =>
+    b.length > 15 &&
+        (hasText(b, 4, "ftypqt  ") || hasText(b, 4, "moov") || hasText(b, 4, "mdat") || hasText(b, 12, "mdat"));
+
+fn isAvi(b: Slice<u8>) -> bool => b.length > 10 && hasText(b, 0, "RIFF") && hasText(b, 8, "AVI");
+
+fn isWmv(b: Slice<u8>) -> bool => has(b, 0, [0x30u8, 0x26, 0xB2, 0x75, 0x8E, 0x66, 0xCF, 0x11, 0xA6, 0xD9][..]);
+
+fn isMpeg(b: Slice<u8>) -> bool => b.length > 3 && has(b, 0, [0x00u8, 0x00, 0x01][..]) && b[3] >= 0xB0 && b[3] <= 0xBF;
+
+fn isFlv(b: Slice<u8>) -> bool => hasText(b, 0, "FLV\u{01}");
+
+// Audio.
+
+fn isMidi(b: Slice<u8>) -> bool => hasText(b, 0, "MThd");
+
+fn isMp3(b: Slice<u8>) -> bool => longHas(b, 3, 0, "ID3".bytes()) || longHas(b, 3, 0, [0xFFu8, 0xFB][..]);
+
+fn isM4a(b: Slice<u8>) -> bool => b.length > 10 && (hasText(b, 4, "ftypM4A") || hasText(b, 0, "M4A "));
+
+fn isOgg(b: Slice<u8>) -> bool => hasText(b, 0, "OggS");
+
+fn isOggOpus(b: Slice<u8>) -> bool => isOgg(b) && hasText(b, 28, "OpusHead");
+
+fn isFlac(b: Slice<u8>) -> bool => hasText(b, 0, "fLaC");
+
+fn isWav(b: Slice<u8>) -> bool => hasText(b, 0, "RIFF") && hasText(b, 8, "WAVE");
+
+fn isAmr(b: Slice<u8>) -> bool => longHas(b, 12, 0, "#!AMR\n".bytes());
+
+fn isAac(b: Slice<u8>) -> bool => b.length > 1 && b[0] == 0xFF && (b[1] == 0xF1 || b[1] == 0xF9);
+
+fn isAiff(b: Slice<u8>) -> bool => hasText(b, 0, "FORM") && hasText(b, 8, "AIFF");
+
+fn isDsf(b: Slice<u8>) -> bool => longHas(b, 5, 0, "DSD ".bytes());
+
+fn isApe(b: Slice<u8>) -> bool => longHas(b, 5, 0, "MAC ".bytes());
+
+// Fonts.
+
+fn isWoff(b: Slice<u8>) -> bool => has(b, 0, [0x77u8, 0x4F, 0x46, 0x46, 0x00, 0x01, 0x00, 0x00][..]);
+
+fn isWoff2(b: Slice<u8>) -> bool => has(b, 0, [0x77u8, 0x4F, 0x46, 0x32, 0x00, 0x01, 0x00, 0x00][..]);
+
+fn isTtf(b: Slice<u8>) -> bool => has(b, 0, [0x00u8, 0x01, 0x00, 0x00, 0x00][..]);
+
+fn isOtf(b: Slice<u8>) -> bool => has(b, 0, [0x4Fu8, 0x54, 0x54, 0x4F, 0x00][..]);
+
+// Office documents.
+
+fn isDoc(b: Slice<u8>) -> bool => compoundClass(b) == Some(OfficeClass.Word);
+
+fn isXls(b: Slice<u8>) -> bool => compoundClass(b) == Some(OfficeClass.Excel);
+
+fn isPpt(b: Slice<u8>) -> bool => compoundClass(b) == Some(OfficeClass.PowerPoint);
+
+fn isDocx(b: Slice<u8>) -> bool => openXml(b) == Some(OfficeClass.Word);
+
+fn isXlsx(b: Slice<u8>) -> bool => openXml(b) == Some(OfficeClass.Excel);
+
+fn isPptx(b: Slice<u8>) -> bool => openXml(b) == Some(OfficeClass.PowerPoint);
+
+fn isOdt(b: Slice<u8>) -> bool => openDocument(b, "vnd.oasis.opendocument.text");
+
+fn isOds(b: Slice<u8>) -> bool => openDocument(b, "vnd.oasis.opendocument.spreadsheet");
+
+fn isOdp(b: Slice<u8>) -> bool => openDocument(b, "vnd.oasis.opendocument.presentation");
+
+@derive(Equal)
+enum OfficeClass {
+    Word,
+    Excel,
+    PowerPoint,
+    Other,
+}
+
+/// What a zip entry's name at `offset` says: `word/`, `ppt/` or `xl/`.
+fn openXmlPart(b: Slice<u8>, offset: usize) -> OfficeClass? {
+    if (hasText(b, offset, "word/")) {
+        return Some(OfficeClass.Word);
+    }
+    if (hasText(b, offset, "ppt/")) {
+        return Some(OfficeClass.PowerPoint);
+    }
+    if (hasText(b, offset, "xl/")) {
+        return Some(OfficeClass.Excel);
+    }
+    return null;
+}
+
+/// The next local file header at or after `start`, within 6000 bytes: its distance from `start`.
+fn nextEntry(b: Slice<u8>, start: usize) -> usize? {
+    let end = if (start + 6000 > b.length) b.length else start + 6000;
+    var i = start;
+    while (i + 4 <= end) {
+        if (hasText(b, i, "PK\u{03}\u{04}")) {
+            return Some(i - start);
+        }
+        i += 1;
+    }
+    return null;
+}
+
+/// An Office Open XML file: a zip archive whose first entry is a part of the document, or whose first entry is
+/// `[Content_Types].xml`, `_rels/.rels` or `docProps` and whose third or fourth names the part (`Other` when it is
+/// none of the three: `infer` calls that OOXML and gives no type).
+fn openXml(b: Slice<u8>) -> OfficeClass? {
+    if (!hasText(b, 0, "PK\u{03}\u{04}")) {
+        return null;
+    }
+    let first = openXmlPart(b, 0x1E);
+    if (first.isSome()) {
+        return first;
+    }
+    if (!hasText(b, 0x1E, "[Content_Types].xml") && !hasText(b, 0x1E, "_rels/.rels") && !hasText(b, 0x1E, "docProps")) {
+        return null;
+    }
+    let size = le32(b, 18);
+    if (size > 0xFFFFFFFF - 49) {
+        return null;
+    }
+    var offset = size as usize + 49;
+    offset += nextEntry(b, offset)? + 30;
+    offset += nextEntry(b, offset)? + 30;
+    openXmlPart(b, offset)?;
+    offset += 26;
+    offset += nextEntry(b, offset) ?? { return Some(OfficeClass.Other); };
+    offset += 30;
+    return openXmlPart(b, offset) ?? Some(OfficeClass.Other);
+}
+
+fn openDocument(b: Slice<u8>, kind: StringView) -> bool =>
+    hasText(b, 0, "PK\u{03}\u{04}") && hasText(b, 0x1E, "mimetype") && hasText(b, 0x32, kind);
+
+const END_OF_CHAIN: u32 = 0xFFFFFFFE;
+const FREE_SECTOR: u32 = 0xFFFFFFFF;
+const FAT_SECTOR: u32 = 0xFFFFFFFD;
+const DIFAT_SECTOR: u32 = 0xFFFFFFFC;
+const INVALID_SECTOR: u32 = 0xFFFFFFFB;
+const MAX_REGULAR_SECTOR: u32 = 0xFFFFFFFA;
+const NO_STREAM: u32 = 0xFFFFFFFF;
+
+/// A compound file's sectors, as far as `FileType` reads them.
+struct Compound<region r> {
+    b: Slice<r, u8>;
+    sectorLength: usize;
+    sectors: u32;
+    fat: Vector<u32>;
+}
+
+impl<region r> Compound<r> {
+    /// Where sector `n` begins, when the whole sector is in the buffer.
+    fn sector(borrow this, n: u32) -> usize? {
+        let start = (n as usize + 1) * this.sectorLength;
+        return if (n < this.sectors && start + this.sectorLength <= this.b.length) Some(start) else null;
+    }
+
+    /// The FAT's next sector after `n`, checked as `cfb`'s `Allocator.next`.
+    fn next(borrow this, n: u32) -> u32? {
+        if (n as usize >= this.fat.length) {
+            return null;
+        }
+        let next = this.fat[n as usize];
+        if (next != END_OF_CHAIN && (next > MAX_REGULAR_SECTOR || next as usize >= this.fat.length)) {
+            return null;
+        }
+        return Some(next);
+    }
+
+    /// The sectors of the chain from `first`, in order (a chain that comes back to its start is refused).
+    fn chain(borrow this, first: u32) -> Vector<u32>? {
+        var ids = Vector<u32>.create();
+        var current = first;
+        while (current != END_OF_CHAIN) {
+            if (ids.push(current).isErr() || ids.length > this.fat.length + 1) {
+                return null;
+            }
+            current = this.next(current)?;
+            if (current == first) {
+                return null;
+            }
+        }
+        return Some(ids);
+    }
+}
+
+/// Whether one 128-byte directory entry at `e` reads as `cfb` reads it: a name of at most 64 bytes, even, in valid
+/// UTF-16 and (but for the root) without `/ \\ : !`; an object type, a colour, siblings and a child in range.
+fn entryValid(b: Slice<u8>, e: usize) -> bool {
+    let nameBytes = (b[e + 64] as usize) | (b[e + 65] as usize) << 8;
+    if (nameBytes > 64 || nameBytes % 2 != 0) {
+        return false;
+    }
+    let kind = b[e + 66];
+    if (kind != 0 && kind != 1 && kind != 2 && kind != 5) {
+        return false;
+    }
+    let units = if (nameBytes > 0) nameBytes / 2 - 1 else 0;
+    var k: usize = 0;
+    while (k < units) {
+        let u = (b[e + 2 * k] as u32) | (b[e + 2 * k + 1] as u32) << 8;
+        if (u >= 0xD800 && u < 0xDC00) {
+            if (k + 1 >= units) {
+                return false;
+            }
+            let v = (b[e + 2 * k + 2] as u32) | (b[e + 2 * k + 3] as u32) << 8;
+            if (v < 0xDC00 || v >= 0xE000) {
+                return false;
+            }
+            k += 2;
+            continue;
+        }
+        if (u >= 0xDC00 && u < 0xE000) {
+            return false;
+        }
+        if (kind != 5 && (u == '/' as u32 || u == '\\' as u32 || u == ':' as u32 || u == '!' as u32)) {
+            return false;
+        }
+        k += 1;
+    }
+    if (b[e + 67] > 1) {
+        return false;
+    }
+    let left = le32(b, e + 68);
+    let right = le32(b, e + 72);
+    let child = le32(b, e + 76);
+    if ((left != NO_STREAM && left > MAX_REGULAR_SECTOR) || (right != NO_STREAM && right > MAX_REGULAR_SECTOR)) {
+        return false;
+    }
+    return child == NO_STREAM || (kind != 2 && child <= MAX_REGULAR_SECTOR);
+}
+
+/// Whether the entries (at `starts`) form a tree from the root entry that reaches no entry twice, as `cfb`
+/// checks it (but for the order of names).
+fn treeValid(b: Slice<u8>, starts: borrow Vector<usize>) -> bool {
+    var seen = Vector<bool>.create();
+    for (n in 0..starts.length) {
+        if (seen.push(false).isErr()) {
+            return false;
+        }
+    }
+    var stack = Vector<usize>.create();
+    if (stack.push(0).isErr()) {
+        return false;
+    }
+    while (stack.length > 0) {
+        let id = stack.pop()!;
+        if (seen[id]) {
+            return false;
+        }
+        seen[id] = true;
+        let e = starts[id];
+        let kind = b[e + 66];
+        if (if (id == 0) kind != 5 else kind != 1 && kind != 2) {
+            return false;
+        }
+        for (link in [le32(b, e + 68), le32(b, e + 72), le32(b, e + 76)]) {
+            if (link != NO_STREAM) {
+                if (link as usize >= starts.length || stack.push(link as usize).isErr()) {
+                    return false;
+                }
+            }
+        }
+    }
+    return true;
+}
+
+/// The class of a compound file (Word, Excel and PowerPoint's binary formats): its root entry's CLSID, if the file
+/// opens as the crate `cfb` 0.7.3 opens it (header, DIFAT, FAT, directory entries and tree, MiniFAT); `cfb` also
+/// checks the order of names in the tree, which this does not.
+fn compoundClass(b: Slice<u8>) -> OfficeClass? {
+    if (b.length < 512 || !has(b, 0, [0xD0u8, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1][..])) {
+        return null;
+    }
+    let version = (b[26] as u32) | (b[27] as u32) << 8;
+    let shift: u32 = if (version == 3) 9 else if (version == 4) 12 else { return null; };
+    if (b[28] != 0xFE || b[29] != 0xFF || b[30] as u32 != shift || b[31] != 0 || b[32] != 6 || b[33] != 0) {
+        return null;
+    }
+    if (le32(b, 56) != 4096) {
+        return null;
+    }
+    let sectorLength: usize = 1 << shift;
+    if (b.length < sectorLength || b.length as u64 > (MAX_REGULAR_SECTOR as u64 + 1) * sectorLength as u64) {
+        return null;
+    }
+    let sectors = checkedTruncate<u32>((b.length + sectorLength - 1) / sectorLength - 1) ?? { return null; };
+    var c = Compound { b: b, sectorLength: sectorLength, sectors: sectors, fat: Vector<u32>.create() };
+    let per = sectorLength / 4;
+    // The header's 109 DIFAT entries, then the DIFAT chain.
+    var difat = Vector<u32>.create();
+    var h: usize = 0;
+    while (h < 109) {
+        let next = le32(b, 76 + 4 * h);
+        h += 1;
+        if (next == FREE_SECTOR) {
+            break;
+        }
+        if (next > MAX_REGULAR_SECTOR || difat.push(next).isErr()) {
+            return null;
+        }
+    }
+    var difatIds = Vector<u32>.create();
+    var difatSector = le32(b, 68);
+    if (difatSector == FREE_SECTOR) {
+        difatSector = END_OF_CHAIN;
+    }
+    while (difatSector != END_OF_CHAIN) {
+        if (difatSector > MAX_REGULAR_SECTOR || difatSector >= sectors) {
+            return null;
+        }
+        for (k in 0..difatIds.length) {
+            if (difatIds[k] == difatSector) {
+                return null;
+            }
+        }
+        if (difatIds.push(difatSector).isErr()) {
+            return null;
+        }
+        let start = c.sector(difatSector) ?? { return null; };
+        for (k in 0..per - 1) {
+            let next = le32(b, start + 4 * k);
+            if ((next != FREE_SECTOR && next > MAX_REGULAR_SECTOR) || difat.push(next).isErr()) {
+                return null;
+            }
+        }
+        difatSector = le32(b, start + 4 * (per - 1));
+    }
+    if (le32(b, 72) as usize != difatIds.length) {
+        return null;
+    }
+    while (difat.length > 0 && difat[difat.length - 1] == FREE_SECTOR) {
+        let _ = difat.pop();
+    }
+    if (le32(b, 44) as usize != difat.length) {
+        return null;
+    }
+    // The FAT, trimmed as `cfb` trims it, and checked as its `Allocator` checks it.
+    for (k in 0..difat.length) {
+        let start = c.sector(difat[k]) ?? { return null; };
+        for (j in 0..per) {
+            if (c.fat.push(le32(b, start + 4 * j)).isErr()) {
+                return null;
+            }
+        }
+    }
+    while (c.fat.length > sectors as usize && c.fat[c.fat.length - 1] == 0) {
+        let _ = c.fat.pop();
+    }
+    while (c.fat.length > 0 && c.fat[c.fat.length - 1] == FREE_SECTOR) {
+        let _ = c.fat.pop();
+    }
+    let entries = c.fat.length;
+    if (entries > sectors as usize) {
+        return null;
+    }
+    for (k in 0..difatIds.length) {
+        if (difatIds[k] as usize >= entries || c.fat[difatIds[k] as usize] != DIFAT_SECTOR) {
+            return null;
+        }
+    }
+    for (k in 0..difat.length) {
+        if (difat[k] as usize >= entries || c.fat[difat[k] as usize] != FAT_SECTOR) {
+            return null;
+        }
+    }
+    var pointed = Vector<bool>.create();
+    for (k in 0..entries) {
+        if (pointed.push(false).isErr()) {
+            return null;
+        }
+    }
+    for (k in 0..entries) {
+        let to = c.fat[k];
+        if (to <= MAX_REGULAR_SECTOR) {
+            if (to as usize >= entries || pointed[to as usize]) {
+                return null;
+            }
+            pointed[to as usize] = true;
+        } else if (to == INVALID_SECTOR) {
+            return null;
+        }
+    }
+    // The directory: each sector of its chain, each entry checked; the root entry first.
+    var starts = Vector<usize>.create();
+    var seenDir = Vector<u32>.create();
+    var current = le32(b, 48);
+    while (current != END_OF_CHAIN) {
+        if (current > MAX_REGULAR_SECTOR || current >= sectors) {
+            return null;
+        }
+        for (k in 0..seenDir.length) {
+            if (seenDir[k] == current) {
+                return null;
+            }
+        }
+        if (seenDir.push(current).isErr()) {
+            return null;
+        }
+        let start = c.sector(current) ?? { return null; };
+        var e: usize = 0;
+        while (e < sectorLength) {
+            if (!entryValid(b, start + e) || starts.push(start + e).isErr()) {
+                return null;
+            }
+            e += 128;
+        }
+        current = c.next(current)?;
+    }
+    if (starts.length == 0) {
+        return null;
+    }
+    let root = starts[0];
+    let mask: u64 = if (version == 3) 0xFFFFFFFF else 0xFFFFFFFFFFFFFFFF;
+    let rootLength = (le32(b, root + 120) as u64 | (le32(b, root + 124) as u64) << 32) & mask;
+    if (rootLength % 64 != 0 || !treeValid(b, borrow starts)) {
+        return null;
+    }
+    // The MiniFAT: its chain as long as the header says, its entries within the root stream and pointed to once.
+    let miniChain = c.chain(le32(b, 60))?;
+    if (le32(b, 64) as usize != miniChain.length) {
+        return null;
+    }
+    var mini = Vector<u32>.create();
+    for (k in 0..miniChain.length) {
+        let start = c.sector(miniChain[k]) ?? { return null; };
+        for (j in 0..per) {
+            if (mini.push(le32(b, start + 4 * j)).isErr()) {
+                return null;
+            }
+        }
+    }
+    while (mini.length > 0 && mini[mini.length - 1] == FREE_SECTOR) {
+        let _ = mini.pop();
+    }
+    if (rootLength / 64 < mini.length as u64) {
+        return null;
+    }
+    var miniPointed = Vector<bool>.create();
+    for (k in 0..mini.length) {
+        if (miniPointed.push(false).isErr()) {
+            return null;
+        }
+    }
+    for (k in 0..mini.length) {
+        let to = mini[k];
+        if (to <= MAX_REGULAR_SECTOR) {
+            if (to as usize >= mini.length || miniPointed[to as usize]) {
+                return null;
+            }
+            miniPointed[to as usize] = true;
+        }
+    }
+    let id = b[root + 80..root + 96];
+    if (has(id, 0, [0x06u8, 0x09, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0, 0, 0, 0, 0, 0, 0x46][..])) {
+        return Some(OfficeClass.Word);
+    }
+    if (has(id, 0, [0x10u8, 0x08, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0, 0, 0, 0, 0, 0, 0x46][..]) ||
+        has(id, 0, [0x20u8, 0x08, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0, 0, 0, 0, 0, 0, 0x46][..])) {
+        return Some(OfficeClass.Excel);
+    }
+    if (has(
+        id,
+        0,
+        [0x10u8, 0x8D, 0x81, 0x64, 0x9B, 0x4F, 0xCF, 0x11, 0x86, 0xEA, 0x00, 0xAA, 0x00, 0xB9, 0x29, 0xE8][..],
+    )) {
+        return Some(OfficeClass.PowerPoint);
+    }
+    return Some(OfficeClass.Other);
+}
+
+// Archives.
+
+fn isZip(b: Slice<u8>) -> bool =>
+    hasText(b, 0, "PK\u{03}\u{04}") || hasText(b, 0, "PK\u{05}\u{06}") || hasText(b, 0, "PK\u{07}\u{08}") ||
+        hasText(b, 0, "PK00PK\u{03}\u{04}");
+
+fn isTar(b: Slice<u8>) -> bool => hasText(b, 257, "ustar");
+
+fn isPar2(b: Slice<u8>) -> bool => longHas(b, 9, 0, "PAR2\u{00}PKT".bytes());
+
+fn isRar(b: Slice<u8>) -> bool => hasText(b, 0, "Rar!\u{1A}\u{07}") && b.length > 6 && (b[6] == 0 || b[6] == 1);
+
+fn isGz(b: Slice<u8>) -> bool => has(b, 0, [0x1Fu8, 0x8B, 0x08][..]);
+
+fn isBz2(b: Slice<u8>) -> bool => hasText(b, 0, "BZh");
+
+fn isBz3(b: Slice<u8>) -> bool => hasText(b, 0, "BZ3v1");
+
+fn is7z(b: Slice<u8>) -> bool => has(b, 0, [0x37u8, 0x7A, 0xBC, 0xAF, 0x27, 0x1C][..]);
+
+fn isXz(b: Slice<u8>) -> bool => has(b, 0, [0xFDu8, 0x37, 0x7A, 0x58, 0x5A, 0x00][..]);
+
+fn isPdf(b: Slice<u8>) -> bool => hasText(b, 0, "%PDF");
+
+fn isSwf(b: Slice<u8>) -> bool => b.length > 2 && (b[0] == 'C' || b[0] == 'F') && hasText(b, 1, "WS");
+
+fn isRtf(b: Slice<u8>) -> bool => hasText(b, 0, "{\\rtf");
+
+fn isEot(b: Slice<u8>) -> bool =>
+    b.length > 35 && hasText(b, 34, "LP") &&
+        (has(
+            b,
+            8,
+            [0x02u8, 0x00, 0x01][..],
+        ) || has(b, 8, [0x01u8, 0x00, 0x00][..]) || has(b, 8, [0x02u8, 0x00, 0x02][..]));
+
+fn isPs(b: Slice<u8>) -> bool => hasText(b, 0, "%!");
+
+fn isSqlite(b: Slice<u8>) -> bool => hasText(b, 0, "SQLi");
+
+fn isNes(b: Slice<u8>) -> bool => hasText(b, 0, "NES\u{1A}");
+
+fn isCrx(b: Slice<u8>) -> bool => hasText(b, 0, "Cr24");
+
+fn isCab(b: Slice<u8>) -> bool => hasText(b, 0, "MSCF") || hasText(b, 0, "ISc(");
+
+fn isDeb(b: Slice<u8>) -> bool => hasText(b, 0, "!<arch>\ndebian-binary");
+
+fn isAr(b: Slice<u8>) -> bool => hasText(b, 0, "!<arch>");
+
+fn isZ(b: Slice<u8>) -> bool => b.length > 1 && b[0] == 0x1F && (b[1] == 0xA0 || b[1] == 0x9D);
+
+fn isLz(b: Slice<u8>) -> bool => hasText(b, 0, "LZIP");
+
+fn isRpm(b: Slice<u8>) -> bool => longHas(b, 97, 0, [0xEDu8, 0xAB, 0xEE, 0xDB][..]);
+
+fn isDcm(b: Slice<u8>) -> bool => hasText(b, 128, "DICM");
+
+/// A frame with `magic`, after any number of skippable frames (`0x184D2A5?`, a length, that many bytes).
+fn framed(b: Slice<u8>, magic: Slice<u8>) -> bool {
+    var rest = b;
+    loop {
+        if (has(rest, 0, magic)) {
+            return true;
+        }
+        if (rest.length < 8 || le32(rest, 0) & 0xFFFFFFF0 != 0x184D2A50) {
+            return false;
+        }
+        let length = le32(rest, 4) as usize;
+        if (rest.length - 8 < length) {
+            return false;
+        }
+        rest = rest[8 + length..];
+    }
+}
+
+fn isZst(b: Slice<u8>) -> bool => framed(b, [0x28u8, 0xB5, 0x2F, 0xFD][..]);
+
+fn isLz4(b: Slice<u8>) -> bool => framed(b, [0x04u8, 0x22, 0x4D, 0x18][..]);
+
+fn isMsi(b: Slice<u8>) -> bool => has(b, 0, [0xD0u8, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1][..]);
+
+fn isCpio(b: Slice<u8>) -> bool =>
+    longHas(b, 2, 0, [0xC7u8, 0x71][..]) || longHas(b, 2, 0, [0x71u8, 0xC7][..]) || longHas(b, 7, 0, "070701".bytes());
+
+// Text.
+
+fn isSpace(c: u8) -> bool => c == 0x09 || c == 0x0A || c == 0x0C || c == 0x0D || c == 0x20;
+
+fn trimSpace(b: Slice<u8>) -> Slice<u8> {
+    var i: usize = 0;
+    while (i < b.length && isSpace(b[i])) {
+        i += 1;
+    }
+    return b[i..];
+}
+
+fn startsWithFolded(b: Slice<u8>, prefix: StringView) -> bool {
+    let p = prefix.bytes();
+    if (b.length < p.length) {
+        return false;
+    }
+    for (i in 0..p.length) {
+        let c = if (b[i] >= 'a' && b[i] <= 'z') b[i] - 32 else b[i];
+        let d = if (p[i] >= 'a' && p[i] <= 'z') p[i] - 32 else p[i];
+        if (c != d) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static HTML_STARTS: [StringView; 17] = [
+    "<!DOCTYPE HTML", "<HTML", "<HEAD", "<SCRIPT", "<IFRAME", "<H1", "<DIV", "<FONT", "<TABLE", "<A", "<STYLE",
+    "<TITLE", "<B", "<BODY", "<BR", "<P", "<!--",
+];
+
+fn isHtml(b: Slice<u8>) -> bool {
+    let t = trimSpace(b);
+    for (start in HTML_STARTS) {
+        let n = start.length;
+        if (startsWithFolded(t, start) && t.length > n && (t[n] == 0x20 || t[n] == 0x3E)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn isXml(b: Slice<u8>) -> bool {
+    var t = trimSpace(b);
+    while (t.length >= 3) {
+        if (t[0] == 0xEF && t[1] == 0xBB && t[2] == 0xBF) {
+            t = t[3..];
+        } else if ((t[0] == 0xFE && t[1] == 0xFF) || (t[0] == 0xFF && t[1] == 0xFE)) {
+            t = t[2..];
+        } else {
+            break;
+        }
+    }
+    return startsWithFolded(t, "<?xml");
+}
+
+fn isShellScript(b: Slice<u8>) -> bool => b.length > 2 && hasText(b, 0, "#!");

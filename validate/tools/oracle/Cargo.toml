@@ -1,0 +1,16 @@
+[package]
+name = "validate-oracle"
+version = "0.1.0"
+edition = "2021"
+publish = false
+default-run = "validate-oracle"
+
+[dependencies]
+email_address = "=0.2.10"
+idna = "=1.1.0"
+uuid = "=1.29.3"
+ulid = "=1.2.1"
+infer = "=0.19.0"
+cfb = "=0.7.3"
+
+[workspace]

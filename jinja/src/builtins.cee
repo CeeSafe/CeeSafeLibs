@@ -1,0 +1,1847 @@
+// The built-in filters, tests and functions, and the operators' arithmetic, as MiniJinja's documentation describes
+// them.
+
+/// The text of `v` as `{{ }}` prints it, unescaped.
+fn display(v: borrow Value) -> Result<String, AllocError> {
+    var s = String.create();
+    v.writeTo(mut s)?;
+    return Ok(s);
+}
+
+fn lowered(text: StringView) -> Result<String, AllocError> {
+    var s = String.withCapacity(text.length)?;
+    for (c in text.chars()) {
+        let _ = s.appendChar(Unicode.toLowercase(c.value))?;
+    }
+    return Ok(s);
+}
+
+fn uppered(text: StringView) -> Result<String, AllocError> {
+    var s = String.withCapacity(text.length)?;
+    for (c in text.chars()) {
+        let _ = s.appendChar(Unicode.toUppercase(c.value))?;
+    }
+    return Ok(s);
+}
+
+fn isWhite(c: u32) -> bool => Unicode.isWhitespace(c);
+
+/// A string value with `v`'s safety, from `text`.
+fn sameSafety(v: borrow Value, text: String) -> Result<Value, Fail> => Ok(Value.fromString(text, v.isSafe())?);
+
+fn needText<region q>(v: borrow(q) Value, what: StringView) -> Result<StringView<q>, Fail> {
+    match (v.text()) {
+        Some(t) => { return Ok(t); }
+        null => {
+            var e = TemplateError.create(ErrorKind.InvalidOperation, what);
+            e.detail.append(" expects a string, got ")?;
+            e.detail.append(v.kindName())?;
+            return Err(Fail.Error(e));
+        }
+    }
+}
+
+fn needInt(v: borrow Value, what: StringView) -> Result<i64, Fail> {
+    match (v.asInt()) {
+        Some(i) => { return Ok(i); }
+        null => {
+            match (v) {
+                Value.Float(f) => {
+                    if (f.trunc() == *f) {
+                        match (checkedTruncate<i64>(*f)) {
+                            Some(i) => { return Ok(i); }
+                            null => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+            var e = TemplateError.create(ErrorKind.InvalidOperation, what);
+            e.detail.append(" expects an integer, got ")?;
+            e.detail.append(v.kindName())?;
+            return Err(Fail.Error(e));
+        }
+    }
+}
+
+fn boolArg(args: borrow Arguments, i: usize, name: StringView, fallback: bool) -> bool {
+    match (args.get(i, name)) {
+        Some(v) => { return v.isTrue(); }
+        null => { return fallback; }
+    }
+}
+
+fn floorDiv(a: i64, b: i64) -> i64 {
+    let q = a / b;
+    if ((a % b != 0) && ((a < 0) != (b < 0))) {
+        return q - 1;
+    }
+    return q;
+}
+
+/// The remainder that is never negative, as Rust's `rem_euclid`.
+fn euclidRem(a: i64, b: i64) -> i64 {
+    let r = a % b;
+    if (r < 0) {
+        return if (b < 0) r - b else r + b;
+    }
+    return r;
+}
+
+/// The built-ins.
+struct Builtins {
+    // ---- operators ----
+    fn arithmetic(op: BinOp, a: borrow Value, b: borrow Value) -> Result<Value, Fail> {
+        match (op) {
+            BinOp.Add => {
+                match (a) {
+                    Value.Str(x) => {
+                        match (b) {
+                            Value.Str(y) => {
+                                var s = String.from(x.view())?;
+                                s.append(y.view())?;
+                                return Ok(Value.fromString(s, x.safe && y.safe)?);
+                            }
+                            _ => {}
+                        }
+                    }
+                    Value.List(x) => {
+                        match (b) {
+                            Value.List(y) => {
+                                var items = Vector<Value>.withCapacity(x.get().length + y.get().length)?;
+                                for (k in 0..x.get().length) {
+                                    items.push(x.get()[k].clone())?;
+                                }
+                                for (k in 0..y.get().length) {
+                                    items.push(y.get()[k].clone())?;
+                                }
+                                return Ok(Value.list(items)?);
+                            }
+                            _ => {}
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            BinOp.Mul => {
+                match (a) {
+                    Value.List(x) => {
+                        match (b.asInt()) {
+                            Some(n) => {
+                                var items = Vector<Value>.create();
+                                var k: i64 = 0;
+                                while (k < n) {
+                                    for (j in 0..x.get().length) {
+                                        items.push(x.get()[j].clone())?;
+                                    }
+                                    k += 1;
+                                }
+                                return Ok(Value.list(items)?);
+                            }
+                            null => {}
+                        }
+                    }
+                    Value.Str(x) => {
+                        match (b.asInt()) {
+                            Some(n) => {
+                                var s = String.create();
+                                var k: i64 = 0;
+                                while (k < n) {
+                                    s.append(x.view())?;
+                                    k += 1;
+                                }
+                                return Ok(Value.fromString(s, x.safe)?);
+                            }
+                            null => {}
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        if (!(a.isNumber() || a.asInt().isSome()) || !(b.isNumber() || b.asInt().isSome())) {
+            return Err(Builtins.badOperands(op, a, b));
+        }
+        let ai = a.asInt();
+        let bi = b.asInt();
+        if (ai.isSome() && bi.isSome() && !(op == BinOp.Div)) {
+            let x = ai ?? 0;
+            let y = bi ?? 0;
+            var r: i64? = null;
+            match (op) {
+                BinOp.Add => { r = x.checkedAdd(y); }
+                BinOp.Sub => { r = x.checkedSub(y); }
+                BinOp.Mul => { r = x.checkedMul(y); }
+                BinOp.FloorDiv => {
+                    if (y == 0) {
+                        return Err(invalid("division by zero"));
+                    }
+                    if (!(x == -9223372036854775807 - 1 && y == -1)) {
+                        r = Some(floorDiv(x, y));
+                    }
+                }
+                BinOp.Rem => {
+                    if (y == 0) {
+                        return Err(invalid("remainder by zero"));
+                    }
+                    r = Some(if (y == -1) 0 else euclidRem(x, y));
+                }
+                BinOp.Pow => {
+                    if (y < 0) {
+                        return Err(Builtins.badOperands(op, a, b));
+                    }
+                    if (y >= 0) {
+                        var acc: i64? = Some(1);
+                        var k: i64 = 0;
+                        while (k < y) {
+                            match (acc) {
+                                Some(v) => { acc = v.checkedMul(x); }
+                                null => { break; }
+                            }
+                            k += 1;
+                        }
+                        r = acc;
+                    } else {
+                        let f = (round<f64>(x)).pow(round<f64>(y));
+                        return Ok(Value.Float(f));
+                    }
+                }
+                _ => {}
+            }
+            match (r) {
+                Some(v) => { return Ok(Value.Int(v)); }
+                null => {
+                    return Err(Builtins.badOperands(op, a, b));
+                }
+            }
+        }
+        let x = a.asFloat() ?? 0.0;
+        let y = b.asFloat() ?? 0.0;
+        match (op) {
+            BinOp.Add => { return Ok(Value.Float(x + y)); }
+            BinOp.Sub => { return Ok(Value.Float(x - y)); }
+            BinOp.Mul => { return Ok(Value.Float(x * y)); }
+            BinOp.Div => { return Ok(Value.Float(x / y)); }
+            BinOp.FloorDiv => { return Ok(Value.Float((x / y).floor())); }
+            BinOp.Rem => {
+                return Ok(Value.Float(x.truncatingRemainder(y)));
+            }
+            BinOp.Pow => { return Ok(Value.Float(x.pow(y))); }
+            _ => { return Err(invalid("")); }
+        }
+    }
+
+    fn badOperands(op: BinOp, a: borrow Value, b: borrow Value) -> Fail {
+        let name: StringView = match (op) {
+            BinOp.Add => "+",
+            BinOp.Sub => "-",
+            BinOp.Mul => "*",
+            BinOp.Div => "/",
+            BinOp.FloorDiv => "//",
+            BinOp.Rem => "%",
+            BinOp.Pow => "**",
+            _ => "?",
+        };
+        var e = TemplateError.create(ErrorKind.InvalidOperation, "unable to calculate ");
+        let _ = e.detail.append(a.kindName());
+        let _ = e.detail.append(" ");
+        let _ = e.detail.append(name);
+        let _ = e.detail.append(" ");
+        let _ = e.detail.append(b.kindName());
+        return Fail.Error(e);
+    }
+
+    /// Whether `container` holds `item`: a substring, a list's item, a map's key.
+    fn contains(container: borrow Value, item: borrow Value) -> Result<bool, Fail> {
+        match (container) {
+            Value.Str(t) => {
+                let needle = needText(item, "in")?;
+                return Ok(t.view().contains(needle));
+            }
+            Value.List(l) => {
+                let items = l.get();
+                for (k in 0..items.length) {
+                    if (Values.equal(items[k], item)) {
+                        return Ok(true);
+                    }
+                }
+                return Ok(false);
+            }
+            Value.Map(m) => { return Ok(m.get().find(item).isSome()); }
+            Value.Undefined => { return Ok(false); }
+            _ => { return Err(invalid("value is not a container")); }
+        }
+    }
+
+    /// `v[start:stop:step]`, as Python slices.
+    fn slice(v: borrow Value, start: borrow Value, stop: borrow Value, step: borrow Value) -> Result<Value, Fail> {
+        var parts = Vector<Value>.create();
+        var isText = false;
+        match (v) {
+            Value.List(l) => {
+                for (k in 0..l.get().length) {
+                    parts.push(l.get()[k].clone())?;
+                }
+            }
+            Value.Str(t) => {
+                isText = true;
+                let text = t.view();
+                for (c in text.chars()) {
+                    parts.push(Value.string(text[c.offset..c.offset + c.length])?)?;
+                }
+            }
+            Value.Undefined => { return Ok(Value.Undefined); }
+            Value.None => { return Ok(Value.Undefined); }
+            _ => { return Err(invalid("value is not sliceable")); }
+        }
+        let n = truncate<i64>(parts.length);
+        let st = if (step.isNone()) 1 else needInt(step, "slice")?;
+        if (st == 0) {
+            return Err(invalid("cannot slice by step size of 0"));
+        }
+        var lo: i64 = 0;
+        var hi: i64 = 0;
+        if (st > 0) {
+            lo = if (start.isNone()) 0 else needInt(start, "slice")?;
+            hi = if (stop.isNone()) n else needInt(stop, "slice")?;
+            if (lo < 0) {
+                lo = (lo + n).max(0);
+            }
+            if (hi < 0) {
+                hi = (hi + n).max(0);
+            }
+            lo = lo.min(n);
+            hi = hi.min(n);
+        } else {
+            lo = if (start.isNone()) n - 1 else needInt(start, "slice")?;
+            hi = if (stop.isNone()) -1 else needInt(stop, "slice")?;
+            if (!start.isNone() && lo < 0) {
+                lo = lo + n;
+            }
+            if (!stop.isNone() && hi < 0) {
+                hi = (hi + n).max(-1);
+            }
+            lo = lo.min(n - 1);
+        }
+        var out = Vector<Value>.create();
+        var k = lo;
+        while ((st > 0 && k < hi) || (st < 0 && k > hi)) {
+            if (k >= 0 && k < n) {
+                out.push(parts[truncate<usize>(k)].clone())?;
+            }
+            k += st;
+        }
+        if (isText) {
+            var s = String.create();
+            for (j in 0..out.length) {
+                s.append(out[j].text() ?? "")?;
+            }
+            return sameSafety(v, s);
+        }
+        return Ok(Value.list(out)?);
+    }
+
+    // ---- loop ----
+
+    fn loopAttr(l: borrow LoopValue, name: StringView) -> Result<Value, Fail> {
+        let i = truncate<i64>(l.index);
+        let n = truncate<i64>(l.length);
+        if (name == "index") {
+            return Ok(Value.Int(i + 1));
+        }
+        if (name == "index0") {
+            return Ok(Value.Int(i));
+        }
+        if (name == "revindex") {
+            return Ok(Value.Int(n - i));
+        }
+        if (name == "revindex0") {
+            return Ok(Value.Int(n - i - 1));
+        }
+        if (name == "first") {
+            return Ok(Value.Bool(i == 0));
+        }
+        if (name == "last") {
+            return Ok(Value.Bool(i == n - 1));
+        }
+        if (name == "length") {
+            return Ok(Value.Int(n));
+        }
+        if (name == "depth") {
+            return Ok(Value.Int(truncate<i64>(l.depth)));
+        }
+        if (name == "depth0") {
+            return Ok(Value.Int(truncate<i64>(l.depth) - 1));
+        }
+        if (name == "previtem") {
+            return Ok(if (l.index > 0) l.items.get()[l.index - 1].clone() else Value.Undefined);
+        }
+        if (name == "nextitem") {
+            return Ok(if (l.index + 1 < l.length) l.items.get()[l.index + 1].clone() else Value.Undefined);
+        }
+        return Ok(Value.Undefined);
+    }
+
+    fn loopMethod(l: borrow LoopValue, name: StringView, args: borrow Arguments) -> Result<Value, Fail> {
+        if (name == "cycle") {
+            if (args.count() == 0) {
+                return Ok(Value.Undefined);
+            }
+            return Ok(args.at(l.index % args.count())!.clone());
+        }
+        if (name == "changed") {
+            var guard = l.changed.get().lock();
+            let last = guard.data();
+            var same = last.length == args.count();
+            if (same) {
+                for (k in 0..last.length) {
+                    if (!Values.equal(last[k], args.at(k)!)) {
+                        same = false;
+                    }
+                }
+            }
+            if (same) {
+                return Ok(Value.Bool(false));
+            }
+            last.clear();
+            for (k in 0..args.count()) {
+                last.push(args.at(k)!.clone())?;
+            }
+            return Ok(Value.Bool(true));
+        }
+        return Err(fail2(ErrorKind.UnknownMethod, "loop object has no method named ", name));
+    }
+
+    /// `x.name(args)` on a value that has no callable attribute `name`.
+    fn method(target: borrow Value, name: StringView, args: borrow Arguments) -> Result<Value, Fail> {
+        var e = TemplateError.create(ErrorKind.UnknownMethod, target.kindName());
+        e.detail.append(" has no method named ")?;
+        e.detail.append(name)?;
+        return Err(Fail.Error(e));
+    }
+
+    // ---- functions ----
+
+    fn function(state: borrow State, name: StringView, args: borrow Arguments) -> Result<Value?, Fail> {
+        if (name == "range") {
+            let count = args.count();
+            if (count == 0) {
+                return Err(fail(ErrorKind.MissingArgument, ""));
+            }
+            if (count > 3) {
+                return Err(fail(ErrorKind.TooManyArguments, ""));
+            }
+            var lo: i64 = 0;
+            var hi: i64 = 0;
+            var step: i64 = 1;
+            if (count == 1) {
+                hi = needInt(args.at(0)!, "range")?;
+            } else {
+                lo = needInt(args.at(0)!, "range")?;
+                hi = needInt(args.at(1)!, "range")?;
+            }
+            if (count == 3) {
+                step = needInt(args.at(2)!, "range")?;
+            }
+            if (step == 0) {
+                return Err(invalid("cannot create range with step of 0"));
+            }
+            var items = Vector<Value>.create();
+            var k = lo;
+            while ((step > 0 && k < hi) || (step < 0 && k > hi)) {
+                if (items.length >= 100000) {
+                    return Err(invalid("range has too many elements"));
+                }
+                items.push(Value.Int(k))?;
+                k += step;
+            }
+            return Ok(Some(Value.list(items)?));
+        }
+        if (name == "dict") {
+            var m = ValueMap.create();
+            match (args.at(0)) {
+                Some(first) => {
+                    match (first) {
+                        Value.Map(src) => { m = src.get().clone()?; }
+                        _ => { return Err(invalid("dict expects a map")); }
+                    }
+                }
+                null => {}
+            }
+            for (k in 0..args.namedCount()) {
+                m.set(args.nameAt(k), args.namedAt(k).clone())?;
+            }
+            return Ok(Some(Value.map(m)?));
+        }
+        if (name == "namespace") {
+            var m = ValueMap.create();
+            match (args.at(0)) {
+                Some(first) => {
+                    match (first) {
+                        Value.Map(src) => { m = src.get().clone()?; }
+                        _ => { return Err(invalid("namespace expects a map")); }
+                    }
+                }
+                null => {}
+            }
+            for (k in 0..args.namedCount()) {
+                m.set(args.nameAt(k), args.namedAt(k).clone())?;
+            }
+            return Ok(Some(Value.Namespace(Arc.create(Mutex.create(m)?)?)));
+        }
+        if (name == "debug") {
+            var s = String.create();
+            for (k in 0..state.scopes.length) {
+                s.append(state.scopes[k].name.view())?;
+                s.append(": ")?;
+                state.scopes[k].value.writeRepr(mut s)?;
+                s.append("\n")?;
+            }
+            return Ok(Some(Value.fromString(s, false)?));
+        }
+        return Ok(null);
+    }
+
+    // ---- tests ----
+
+    fn test<region r>(
+        rd: borrow mut Renderer<r>,
+        name: StringView,
+        v: borrow Value,
+        args: borrow Arguments,
+    ) -> Result<bool?, Fail> {
+        if (name == "defined") {
+            return Ok(Some(!v.isUndefined()));
+        }
+        if (name == "undefined") {
+            return Ok(Some(v.isUndefined()));
+        }
+        if (name == "none") {
+            return Ok(Some(v.isNone()));
+        }
+        if (name == "true") {
+            return Ok(Some(match (v) {
+                Value.Bool(b) => *b,
+                _ => false,
+            }));
+        }
+        if (name == "false") {
+            return Ok(Some(match (v) {
+                Value.Bool(b) => !*b,
+                _ => false,
+            }));
+        }
+        if (name == "boolean") {
+            return Ok(Some(match (v) {
+                Value.Bool(b) => true,
+                _ => false,
+            }));
+        }
+        if (name == "number") {
+            return Ok(Some(v.isNumber()));
+        }
+        if (name == "integer") {
+            return Ok(Some(match (v) {
+                Value.Int(i) => true,
+                _ => false,
+            }));
+        }
+        if (name == "float") {
+            return Ok(Some(match (v) {
+                Value.Float(f) => true,
+                _ => false,
+            }));
+        }
+        if (name == "string") {
+            return Ok(Some(v.text().isSome()));
+        }
+        if (name == "sequence") {
+            return Ok(Some(match (v) {
+                Value.List(l) => true,
+                Value.Str(t) => true,
+                _ => false,
+            }));
+        }
+        if (name == "mapping") {
+            return Ok(Some(match (v) {
+                Value.Map(m) => true,
+                Value.Namespace(n) => true,
+                _ => false,
+            }));
+        }
+        if (name == "iterable") {
+            return Ok(Some(match (v) {
+                Value.List(l) => true,
+                Value.Str(t) => true,
+                Value.Map(m) => true,
+                Value.Namespace(n) => true,
+                _ => false,
+            }));
+        }
+        if (name == "callable") {
+            return Ok(Some(match (v) {
+                Value.Macro(m) => true,
+                _ => false,
+            }));
+        }
+        if (name == "safe" || name == "escaped") {
+            return Ok(Some(v.isSafe()));
+        }
+        if (name == "odd" || name == "even") {
+            let i = v.asInt() ?? { return Ok(Some(false)); };
+            match (v) {
+                Value.Bool(b) => { return Ok(Some(false)); }
+                _ => {}
+            }
+            let odd = i % 2 != 0;
+            return Ok(Some(if (name == "odd") odd else !odd));
+        }
+        if (name == "divisibleby") {
+            let d = args.at(0) ?? { return Err(fail(ErrorKind.MissingArgument, "")); };
+            let x = v.asInt() ?? { return Ok(Some(false)); };
+            let y = d.asInt() ?? { return Ok(Some(false)); };
+            if (y == 0) {
+                return Ok(Some(false));
+            }
+            return Ok(Some(x % y == 0));
+        }
+        if (name == "eq" || name == "equalto" || name == "==") {
+            let other = args.at(0) ?? { return Err(fail(ErrorKind.MissingArgument, "")); };
+            return Ok(Some(Values.equal(v, other)));
+        }
+        if (name == "ne" || name == "!=") {
+            let other = args.at(0) ?? { return Err(fail(ErrorKind.MissingArgument, "")); };
+            return Ok(Some(!Values.equal(v, other)));
+        }
+        if (name == "lt" || name == "lessthan" || name == "<" || name == "le" || name == "<=" || name == "gt" ||
+            name == "greaterthan" || name == ">" || name == "ge" || name == ">=") {
+            let other = args.at(0) ?? { return Err(fail(ErrorKind.MissingArgument, "")); };
+            let c = rd.order(v, other)?;
+            if (name == "lt" || name == "lessthan" || name == "<") {
+                return Ok(Some(c < 0));
+            }
+            if (name == "le" || name == "<=") {
+                return Ok(Some(c <= 0));
+            }
+            if (name == "gt" || name == "greaterthan" || name == ">") {
+                return Ok(Some(c > 0));
+            }
+            return Ok(Some(c >= 0));
+        }
+        if (name == "in") {
+            let other = args.at(0) ?? { return Err(fail(ErrorKind.MissingArgument, "")); };
+            return Ok(Some(Builtins.contains(other, v)?));
+        }
+        if (name == "startingwith" || name == "endingwith") {
+            let other = args.at(0) ?? { return Err(fail(ErrorKind.MissingArgument, "")); };
+            let text = v.text() ?? { return Ok(Some(false)); };
+            let affix = needText(other, name)?;
+            return Ok(Some(if (name == "startingwith") text.startsWith(affix) else text.endsWith(affix)));
+        }
+        if (name == "lower" || name == "upper") {
+            let text = v.text() ?? { return Ok(Some(false)); };
+            for (c in text.chars()) {
+                if (Unicode.isAlphabetic(c.value)) {
+                    if (name == "lower" && !Unicode.isLowercase(c.value)) {
+                        return Ok(Some(false));
+                    }
+                    if (name == "upper" && !Unicode.isUppercase(c.value)) {
+                        return Ok(Some(false));
+                    }
+                }
+            }
+            return Ok(Some(true));
+        }
+        if (name == "filter" || name == "test") {
+            let n = needText(v, name)?;
+            var found = false;
+            if (name == "filter") {
+                for (k in 0..rd.env.filters.length) {
+                    found = found || rd.env.filters[k].name.view() == n;
+                }
+                found = found || Builtins.isFilter(n);
+            } else {
+                for (k in 0..rd.env.tests.length) {
+                    found = found || rd.env.tests[k].name.view() == n;
+                }
+                found = found || Builtins.isTest(n);
+            }
+            return Ok(Some(found));
+        }
+        return Ok(null);
+    }
+
+    fn isTest(name: StringView) -> bool {
+        for (n in "defined undefined none true false boolean number integer float string sequence mapping iterable callable safe escaped odd even divisibleby eq equalto == ne != lt lessthan < le <= gt greaterthan > ge >= in startingwith endingwith lower upper filter test".split(
+            " ",
+        )) {
+            if (n == name) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    fn isFilter(name: StringView) -> bool {
+        for (n in FILTERS.split(" ")) {
+            if (n == name) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // ---- filters ----
+
+    /// Refuses more positional arguments, or other named ones, than the filter `name` takes in MiniJinja.
+    fn checkArguments(name: StringView, args: borrow Arguments) -> Result<void, Fail> {
+        var most: usize = 0;
+        var names: StringView = "";
+        if (name == "replace" || name == "split" || name == "slice" || name == "batch") {
+            most = 2;
+        } else if (name == "trim" || name == "join" || name == "attr" || name == "round") {
+            most = 1;
+        } else if (name == "default" || name == "d") {
+            most = 2;
+            names = "default_value boolean";
+        } else if (name == "dictsort") {
+            names = "by case_sensitive reverse";
+        } else if (name == "sort") {
+            names = "reverse case_sensitive attribute";
+        } else if (name == "tojson") {
+            most = 1;
+            names = "indent";
+        } else if (name == "indent") {
+            most = 3;
+            names = "width first blank";
+        } else if (name == "groupby") {
+            most = 1;
+            names = "attribute default case_sensitive";
+        } else if (name == "unique") {
+            names = "attribute case_sensitive";
+        } else if (name == "map") {
+            most = 1000;
+            names = "attribute default";
+        } else if (name == "select" || name == "reject" || name == "selectattr" || name == "rejectattr" ||
+            name == "format") {
+            most = 1000;
+        } else if (name == "truncate") {
+            most = 4;
+            names = "length killwords end leeway";
+        }
+        if (args.count() > most) {
+            return Err(fail(ErrorKind.TooManyArguments, ""));
+        }
+        for (k in 0..args.namedCount()) {
+            var known = false;
+            for (n in names.split(" ")) {
+                known = known || (n.length > 0 && n == args.nameAt(k));
+            }
+            if (!known) {
+                return Err(fail(ErrorKind.TooManyArguments, ""));
+            }
+        }
+        return Ok();
+    }
+
+    /// The attribute path `path` (`user.name`, `items.0`) of `v`.
+    fn path<region r>(rd: borrow mut Renderer<r>, v: borrow Value, path: borrow Value) -> Result<Value, Fail> {
+        match (path) {
+            Value.Int(i) => { return rd.item(v, path); }
+            _ => {}
+        }
+        let text = needText(path, "attribute")?;
+        var current = v.clone();
+        for (part in text.split(".")) {
+            var key = Value.string(part)?;
+            match (part.parseInt<i64>()) {
+                Some(i) => { key = Value.Int(i); }
+                null => {}
+            }
+            let next = rd.item(borrow current, borrow key)?;
+            current = next;
+        }
+        return Ok(current);
+    }
+
+    /// The items of `v` for a filter: a list's, a map's keys, a string's characters.
+    fn items<region r>(rd: borrow mut Renderer<r>, v: borrow Value) -> Result<Arc<Vector<Value>>, Fail> =>
+        rd.iterate(v.clone());
+
+    /// The key `sort`, `min`, `max`, `unique` and `groupby` compare: the attribute, lowered unless case matters.
+    fn sortKey<region r>(
+        rd: borrow mut Renderer<r>,
+        v: borrow Value,
+        attribute: (borrow Value)?,
+        caseSensitive: bool,
+    ) -> Result<Value, Fail> {
+        var key = v.clone();
+        match (attribute) {
+            Some(a) => { key = Builtins.path(rd, v, a)?; }
+            null => {}
+        }
+        if (!caseSensitive) {
+            match (key.text()) {
+                Some(t) => { return Ok(Value.fromString(lowered(t)?, false)?); }
+                null => {}
+            }
+        }
+        return Ok(key);
+    }
+
+    /// Indexes of `keys` in a stable order.
+    fn sortedOrder<region r>(
+        rd: borrow mut Renderer<r>,
+        keys: borrow Vector<Value>,
+        reverse: bool,
+    ) -> Result<Vector<usize>, Fail> {
+        var order = Vector<usize>.withCapacity(keys.length)?;
+        for (k in 0..keys.length) {
+            order.push(k)?;
+        }
+        var scratch = Vector<usize>.withCapacity(keys.length)?;
+        for (k in 0..keys.length) {
+            scratch.push(k)?;
+        }
+        var width: usize = 1;
+        let n = keys.length;
+        while (width < n) {
+            var lo: usize = 0;
+            while (lo < n) {
+                let mid = (lo + width).min(n);
+                let hi = (lo + 2 * width).min(n);
+                var i = lo;
+                var j = mid;
+                var k = lo;
+                while (i < mid && j < hi) {
+                    var c = rd.order(keys[order[j]], keys[order[i]])?;
+                    if (reverse) {
+                        c = -c;
+                    }
+                    if (c < 0) {
+                        scratch[k] = order[j];
+                        j += 1;
+                    } else {
+                        scratch[k] = order[i];
+                        i += 1;
+                    }
+                    k += 1;
+                }
+                while (i < mid) {
+                    scratch[k] = order[i];
+                    i += 1;
+                    k += 1;
+                }
+                while (j < hi) {
+                    scratch[k] = order[j];
+                    j += 1;
+                    k += 1;
+                }
+                lo = hi;
+            }
+            swap(mut order, mut scratch);
+            width *= 2;
+        }
+        return Ok(order);
+    }
+
+    fn filter<region r>(
+        rd: borrow mut Renderer<r>,
+        name: StringView,
+        v: Value,
+        args: borrow Arguments,
+    ) -> Result<Value?, Fail> {
+        Builtins.checkArguments(name, args)?;
+        if (name == "safe") {
+            match (borrow v) {
+                Value.Str(t) => { return Ok(Some(Value.Str(Text { text: t.text.clone(), safe: true }))); }
+                _ => { return Ok(Some(Value.fromString(display(borrow v)?, true)?)); }
+            }
+        }
+        if (name == "escape" || name == "e") {
+            if (v.isSafe()) {
+                return Ok(Some(v));
+            }
+            var s = String.create();
+            Values.escapeHtml(display(borrow v)?.view(), mut s)?;
+            return Ok(Some(Value.fromString(s, true)?));
+        }
+        if (name == "upper" || name == "lower") {
+            let text = display(borrow v)?;
+            let r = if (name == "upper") uppered(text.view())? else lowered(text.view())?;
+            return Ok(Some(sameSafety(borrow v, r)?));
+        }
+        if (name == "capitalize") {
+            let text = display(borrow v)?;
+            var s = String.create();
+            var first = true;
+            for (c in text.view().chars()) {
+                let _ = s.appendChar(if (first) Unicode.toUppercase(c.value) else Unicode.toLowercase(c.value))?;
+                first = false;
+            }
+            return Ok(Some(sameSafety(borrow v, s)?));
+        }
+        if (name == "title") {
+            let text = display(borrow v)?;
+            var s = String.create();
+            var start = true;
+            for (c in text.view().chars()) {
+                if (Unicode.isAlphanumeric(c.value)) {
+                    let _ = s.appendChar(if (start) Unicode.toUppercase(c.value) else Unicode.toLowercase(c.value))?;
+                    start = false;
+                } else {
+                    let _ = s.appendChar(c.value)?;
+                    start = true;
+                }
+            }
+            return Ok(Some(sameSafety(borrow v, s)?));
+        }
+        if (name == "trim") {
+            let text = display(borrow v)?;
+            match (args.get(0, "chars")) {
+                Some(chars) => {
+                    let set = needText(chars, "trim")?;
+                    var lo: usize = 0;
+                    var hi = text.length;
+                    let t = text.view();
+                    var spans = Vector<usize>.create();
+                    for (c in t.chars()) {
+                        spans.push(c.offset)?;
+                    }
+                    spans.push(t.length)?;
+                    var i: usize = 0;
+                    while (i + 1 < spans.length && set.contains(t[spans[i]..spans[i + 1]])) {
+                        i += 1;
+                    }
+                    lo = spans[i];
+                    var j = spans.length - 1;
+                    while (j > i && set.contains(t[spans[j - 1]..spans[j]])) {
+                        j -= 1;
+                    }
+                    hi = spans[j];
+                    return Ok(Some(sameSafety(borrow v, String.from(t[lo..hi])?)?));
+                }
+                null => {
+                    let t = text.view();
+                    var lo: usize = t.length;
+                    var hi: usize = 0;
+                    for (c in t.chars()) {
+                        if (!isWhite(c.value)) {
+                            if (lo == t.length) {
+                                lo = c.offset;
+                            }
+                            hi = c.offset + c.length;
+                        }
+                    }
+                    if (lo > hi) {
+                        lo = hi;
+                    }
+                    return Ok(Some(sameSafety(borrow v, String.from(t[lo..hi])?)?));
+                }
+            }
+        }
+        if (name == "replace") {
+            let text = display(borrow v)?;
+            let old = needText(args.get(0, "old") ?? { return Err(fail(ErrorKind.MissingArgument, "")); }, "replace")?;
+            let new = needText(args.get(1, "new") ?? { return Err(fail(ErrorKind.MissingArgument, "")); }, "replace")?;
+            var limit: i64 = -1;
+            match (args.get(2, "count")) {
+                Some(c) => { limit = needInt(c, "replace")?; }
+                null => {}
+            }
+            var s = String.create();
+            var rest = text.view();
+            var done: i64 = 0;
+            if (old.length == 0) {
+                for (c in rest.chars()) {
+                    if (limit < 0 || done < limit) {
+                        s.append(new)?;
+                        done += 1;
+                    }
+                    s.append(rest[c.offset..c.offset + c.length])?;
+                }
+                if (limit < 0 || done < limit) {
+                    s.append(new)?;
+                }
+            } else {
+                loop {
+                    if (limit >= 0 && done >= limit) {
+                        break;
+                    }
+                    let at = rest.indexOf(old) ?? { break; };
+                    s.append(rest[..at])?;
+                    s.append(new)?;
+                    rest = rest[at + old.length..];
+                    done += 1;
+                }
+                s.append(rest)?;
+            }
+            return Ok(Some(sameSafety(borrow v, s)?));
+        }
+        if (name == "split") {
+            let text = display(borrow v)?;
+            let t = text.view();
+            var maxSplits: i64 = -1;
+            match (args.get(1, "maxsplit")) {
+                Some(m) => {
+                    if (!m.isNone()) {
+                        maxSplits = needInt(m, "split")?;
+                    }
+                }
+                null => {}
+            }
+            var parts = Vector<Value>.create();
+            let sep = args.get(0, "split");
+            var whitespace = true;
+            match (sep) {
+                Some(s) => { whitespace = s.isNone(); }
+                null => {}
+            }
+            if (whitespace) {
+                var start: usize? = null;
+                var count: i64 = 0;
+                var lastEnd: usize = 0;
+                for (c in t.chars()) {
+                    if (isWhite(c.value)) {
+                        match (start) {
+                            Some(st) => {
+                                if (maxSplits < 0 || count < maxSplits) {
+                                    parts.push(Value.string(t[st..c.offset])?)?;
+                                    count += 1;
+                                    start = null;
+                                }
+                            }
+                            null => {}
+                        }
+                    } else if (start.isNull()) {
+                        start = Some(c.offset);
+                    }
+                    lastEnd = c.offset + c.length;
+                }
+                match (start) {
+                    Some(st) => { parts.push(Value.string(t[st..].trimEnd())?)?; }
+                    null => {}
+                }
+            } else {
+                let separator = needText(sep!, "split")?;
+                if (separator.length == 0) {
+                    return Err(invalid("empty separator"));
+                }
+                var rest = t;
+                var count: i64 = 0;
+                loop {
+                    if (maxSplits >= 0 && count >= maxSplits) {
+                        break;
+                    }
+                    let at = rest.indexOf(separator) ?? { break; };
+                    parts.push(Value.string(rest[..at])?)?;
+                    rest = rest[at + separator.length..];
+                    count += 1;
+                }
+                parts.push(Value.string(rest)?)?;
+            }
+            return Ok(Some(Value.list(parts)?));
+        }
+        if (name == "lines") {
+            let text = display(borrow v)?;
+            var parts = Vector<Value>.create();
+            var t = text.view();
+            while (t.length > 0) {
+                let at = t.indexOf("\n") ?? t.length;
+                var line = t[..at];
+                if (line.endsWith("\r")) {
+                    line = line[..line.length - 1];
+                }
+                parts.push(Value.string(line)?)?;
+                t = if (at < t.length) t[at + 1..] else "";
+            }
+            return Ok(Some(Value.list(parts)?));
+        }
+        if (name == "length" || name == "count") {
+            let n = v.length() ?? {
+                var e = TemplateError.create(ErrorKind.InvalidOperation, "cannot calculate length of value of type ");
+                e.detail.append(v.kindName())?;
+                return Err(Fail.Error(e));
+            };
+            return Ok(Some(Value.Int(truncate<i64>(n))));
+        }
+        if (name == "wordcount") {
+            let text = display(borrow v)?;
+            var n: i64 = 0;
+            var inWord = false;
+            for (c in text.view().chars()) {
+                let w = Unicode.isAlphanumeric(c.value) || c.value == '_';
+                if (w && !inWord) {
+                    n += 1;
+                }
+                inWord = w;
+            }
+            return Ok(Some(Value.Int(n)));
+        }
+        if (name == "join") {
+            let items = Builtins.items(rd, borrow v)?;
+            var sep: StringView = "";
+            var sepSafe = false;
+            match (args.get(0, "d")) {
+                Some(d) => {
+                    sep = needText(d, "join")?;
+                    sepSafe = d.isSafe();
+                }
+                null => {}
+            }
+            let attribute = args.get(1, "attribute");
+            let escape = rd.st.autoEscape;
+            var s = String.create();
+            let all = items.get();
+            for (k in 0..all.length) {
+                if (k > 0) {
+                    if (escape && !sepSafe) {
+                        Values.escapeHtml(sep, mut s)?;
+                    } else {
+                        s.append(sep)?;
+                    }
+                }
+                var item = all[k].clone();
+                match (attribute) {
+                    Some(a) => { item = Builtins.path(rd, borrow all[k], a)?; }
+                    null => {}
+                }
+                if (escape && !item.isSafe()) {
+                    Values.escapeHtml(display(borrow item)?.view(), mut s)?;
+                } else {
+                    item.writeTo(mut s)?;
+                }
+            }
+            return Ok(Some(Value.fromString(s, escape)?));
+        }
+        if (name == "first" || name == "last") {
+            match (borrow v) {
+                Value.Str(t) => {
+                    let text = t.view();
+                    var piece: StringView = "";
+                    var any = false;
+                    for (c in text.chars()) {
+                        if (!any || name == "last") {
+                            piece = text[c.offset..c.offset + c.length];
+                        }
+                        any = true;
+                    }
+                    if (!any) {
+                        return Ok(Some(Value.Undefined));
+                    }
+                    return Ok(Some(Value.string(piece)?));
+                }
+                Value.Map(m) => { return Err(invalid("cannot get first or last item of a map")); }
+                _ => {}
+            }
+            let items = Builtins.items(rd, borrow v)?;
+            let all = items.get();
+            if (all.length == 0) {
+                return Ok(Some(Value.Undefined));
+            }
+            return Ok(Some(if (name == "first") all[0].clone() else all[all.length - 1].clone()));
+        }
+        if (name == "min" || name == "max") {
+            let items = Builtins.items(rd, borrow v)?;
+            let all = items.get();
+            let caseSensitive = true;
+            let attribute: (borrow Value)? = null;
+            var best: usize? = null;
+            var bestKey = Value.Undefined;
+            for (k in 0..all.length) {
+                let key = Builtins.sortKey(rd, borrow all[k], attribute, caseSensitive)?;
+                var better = best.isNull();
+                if (!better) {
+                    let c = rd.order(borrow key, borrow bestKey)?;
+                    better = if (name == "min") c < 0 else c > 0;
+                }
+                if (better) {
+                    best = Some(k);
+                    bestKey = key;
+                }
+            }
+            match (best) {
+                Some(k) => { return Ok(Some(all[k].clone())); }
+                null => { return Ok(Some(Value.Undefined)); }
+            }
+        }
+        if (name == "sum") {
+            let items = Builtins.items(rd, borrow v)?;
+            let all = items.get();
+            let attribute = args.get(0, "attribute");
+            var total = Value.Int(0);
+            match (args.get(1, "start")) {
+                Some(s) => { total = s.clone(); }
+                null => {}
+            }
+            for (k in 0..all.length) {
+                var item = all[k].clone();
+                match (attribute) {
+                    Some(a) => { item = Builtins.path(rd, borrow all[k], a)?; }
+                    null => {}
+                }
+                total = Builtins.arithmetic(BinOp.Add, borrow total, borrow item)?;
+            }
+            return Ok(Some(total));
+        }
+        if (name == "sort") {
+            let items = Builtins.items(rd, borrow v)?;
+            let all = items.get();
+            let reverse = boolArg(args, 0, "reverse", false);
+            let caseSensitive = boolArg(args, 1, "case_sensitive", false);
+            let attribute = args.get(2, "attribute");
+            var keys = Vector<Value>.withCapacity(all.length)?;
+            for (k in 0..all.length) {
+                keys.push(Builtins.sortKey(rd, borrow all[k], attribute, caseSensitive)?)?;
+            }
+            let order = Builtins.sortedOrder(rd, borrow keys, reverse)?;
+            var out = Vector<Value>.withCapacity(all.length)?;
+            for (k in 0..order.length) {
+                out.push(all[order[k]].clone())?;
+            }
+            return Ok(Some(Value.list(out)?));
+        }
+        if (name == "dictsort") {
+            let map = match (borrow v) {
+                Value.Map(m) => m.clone(),
+                _ => { return Err(invalid("dictsort expects a map")); },
+            };
+            let m = map.get();
+            let caseSensitive = boolArg(args, 0, "case_sensitive", false);
+            var byValue = false;
+            match (args.get(1, "by")) {
+                Some(b) => {
+                    let w = needText(b, "dictsort")?;
+                    if (w == "value") {
+                        byValue = true;
+                    } else if (w != "key") {
+                        return Err(invalid("invalid value for by"));
+                    }
+                }
+                null => {}
+            }
+            let reverse = boolArg(args, 2, "reverse", false);
+            var keys = Vector<Value>.withCapacity(m.length())?;
+            for (k in 0..m.length()) {
+                let item = if (byValue) m.valueAt(k) else m.keyAt(k);
+                keys.push(Builtins.sortKey(rd, item, null, caseSensitive)?)?;
+            }
+            let order = Builtins.sortedOrder(rd, borrow keys, reverse)?;
+            var out = Vector<Value>.withCapacity(m.length())?;
+            for (k in 0..order.length) {
+                var pair = Vector<Value>.withCapacity(2)?;
+                pair.push(m.keyAt(order[k]).clone())?;
+                pair.push(m.valueAt(order[k]).clone())?;
+                out.push(Value.list(pair)?)?;
+            }
+            return Ok(Some(Value.list(out)?));
+        }
+        if (name == "items") {
+            let map = match (borrow v) {
+                Value.Map(m) => m.clone(),
+                Value.Undefined => { return Ok(Some(Value.list(Vector<Value>.create())?)); },
+                _ => { return Err(invalid("cannot convert value into pair list")); },
+            };
+            let m = map.get();
+            var out = Vector<Value>.withCapacity(m.length())?;
+            for (k in 0..m.length()) {
+                var pair = Vector<Value>.withCapacity(2)?;
+                pair.push(m.keyAt(k).clone())?;
+                pair.push(m.valueAt(k).clone())?;
+                out.push(Value.list(pair)?)?;
+            }
+            return Ok(Some(Value.list(out)?));
+        }
+        if (name == "reverse") {
+            match (borrow v) {
+                Value.Str(t) => {
+                    var pieces = Vector<StringView>.create();
+                    let text = t.view();
+                    for (c in text.chars()) {
+                        pieces.push(text[c.offset..c.offset + c.length])?;
+                    }
+                    var s = String.create();
+                    var k = pieces.length;
+                    while (k > 0) {
+                        k -= 1;
+                        s.append(pieces[k])?;
+                    }
+                    return Ok(Some(sameSafety(borrow v, s)?));
+                }
+                _ => {}
+            }
+            let items = Builtins.items(rd, borrow v)?;
+            let all = items.get();
+            var out = Vector<Value>.withCapacity(all.length)?;
+            var k = all.length;
+            while (k > 0) {
+                k -= 1;
+                out.push(all[k].clone())?;
+            }
+            return Ok(Some(Value.list(out)?));
+        }
+        if (name == "unique") {
+            let items = Builtins.items(rd, borrow v)?;
+            let all = items.get();
+            let caseSensitive = boolArg(args, 0, "case_sensitive", false);
+            let attribute = args.get(1, "attribute");
+            var seen = Vector<Value>.create();
+            var out = Vector<Value>.create();
+            for (k in 0..all.length) {
+                let key = Builtins.sortKey(rd, borrow all[k], attribute, caseSensitive)?;
+                var dup = false;
+                for (j in 0..seen.length) {
+                    if (Values.equal(borrow seen[j], borrow key)) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup) {
+                    seen.push(key)?;
+                    out.push(all[k].clone())?;
+                }
+            }
+            return Ok(Some(Value.list(out)?));
+        }
+        if (name == "list") {
+            let items = Builtins.items(rd, borrow v)?;
+            let all = items.get();
+            var out = Vector<Value>.withCapacity(all.length)?;
+            for (k in 0..all.length) {
+                out.push(all[k].clone())?;
+            }
+            return Ok(Some(Value.list(out)?));
+        }
+        if (name == "map") {
+            let items = Builtins.items(rd, borrow v)?;
+            let all = items.get();
+            var out = Vector<Value>.withCapacity(all.length)?;
+            match (args.named("attribute")) {
+                Some(a) => {
+                    let fallback = args.named("default");
+                    for (k in 0..all.length) {
+                        var x = Builtins.path(rd, borrow all[k], a)?;
+                        if (x.isUndefined()) {
+                            match (fallback) {
+                                Some(d) => { x = d.clone(); }
+                                null => {}
+                            }
+                        }
+                        out.push(x)?;
+                    }
+                    return Ok(Some(Value.list(out)?));
+                }
+                null => {}
+            }
+            let f = needText(args.at(0) ?? { return Err(fail(ErrorKind.MissingArgument, "")); }, "map")?;
+            var rest = Arguments.create();
+            for (k in 1..args.count()) {
+                rest.push(args.at(k)!.clone())?;
+            }
+            for (k in 0..args.namedCount()) {
+                rest.pushNamed(args.nameAt(k), args.namedAt(k).clone())?;
+            }
+            for (k in 0..all.length) {
+                out.push(rd.applyFilter(f, all[k].clone(), borrow rest)?)?;
+            }
+            return Ok(Some(Value.list(out)?));
+        }
+        if (name == "select" || name == "reject") {
+            let items = Builtins.items(rd, borrow v)?;
+            let all = items.get();
+            var out = Vector<Value>.create();
+            var rest = Arguments.create();
+            for (k in 1..args.count()) {
+                rest.push(args.at(k)!.clone())?;
+            }
+            let testName = args.at(0);
+            for (k in 0..all.length) {
+                var ok = false;
+                match (testName) {
+                    Some(t) => { ok = rd.applyTest(needText(t, name)?, borrow all[k], borrow rest)?; }
+                    null => { ok = all[k].isTrue(); }
+                }
+                if (ok == (name == "select")) {
+                    out.push(all[k].clone())?;
+                }
+            }
+            return Ok(Some(Value.list(out)?));
+        }
+        if (name == "selectattr" || name == "rejectattr") {
+            let items = Builtins.items(rd, borrow v)?;
+            let all = items.get();
+            let attribute = args.at(0) ?? { return Err(fail(ErrorKind.MissingArgument, "")); };
+            var out = Vector<Value>.create();
+            var rest = Arguments.create();
+            for (k in 2..args.count()) {
+                rest.push(args.at(k)!.clone())?;
+            }
+            let testName = args.at(1);
+            for (k in 0..all.length) {
+                let x = Builtins.path(rd, borrow all[k], attribute)?;
+                var ok = false;
+                match (testName) {
+                    Some(t) => { ok = rd.applyTest(needText(t, name)?, borrow x, borrow rest)?; }
+                    null => { ok = x.isTrue(); }
+                }
+                if (ok == (name == "selectattr")) {
+                    out.push(all[k].clone())?;
+                }
+            }
+            return Ok(Some(Value.list(out)?));
+        }
+        if (name == "groupby") {
+            let items = Builtins.items(rd, borrow v)?;
+            let all = items.get();
+            let attribute = args.get(0, "attribute") ?? { return Err(fail(ErrorKind.MissingArgument, "")); };
+            let caseSensitive = boolArg(args, 2, "case_sensitive", false);
+            let fallback = args.named("default");
+            var keys = Vector<Value>.withCapacity(all.length)?;
+            var groupers = Vector<Value>.withCapacity(all.length)?;
+            for (k in 0..all.length) {
+                var g = Builtins.path(rd, borrow all[k], attribute)?;
+                if (g.isUndefined()) {
+                    match (fallback) {
+                        Some(d) => { g = d.clone(); }
+                        null => {}
+                    }
+                }
+                keys.push(Builtins.sortKey(rd, borrow g, null, caseSensitive)?)?;
+                groupers.push(g)?;
+            }
+            let order = Builtins.sortedOrder(rd, borrow keys, false)?;
+            var out = Vector<Value>.create();
+            var k: usize = 0;
+            while (k < order.length) {
+                var group = Vector<Value>.create();
+                let first = order[k];
+                while (k < order.length && Values.equal(borrow keys[order[k]], borrow keys[first])) {
+                    group.push(all[order[k]].clone())?;
+                    k += 1;
+                }
+                var pair = Vector<Value>.withCapacity(2)?;
+                pair.push(groupers[first].clone())?;
+                pair.push(Value.list(group)?)?;
+                out.push(Value.Group(Arc.create(pair)?))?;
+            }
+            return Ok(Some(Value.list(out)?));
+        }
+        if (name == "batch" || name == "slice") {
+            let items = Builtins.items(rd, borrow v)?;
+            let all = items.get();
+            let n = needInt(args.get(0, if (name == "batch") "count" else "count") ?? {
+                return Err(fail(ErrorKind.MissingArgument, ""));
+            }, name)?;
+            if (n <= 0) {
+                return Err(invalid("count must be positive"));
+            }
+            let size = truncate<usize>(n);
+            let fill = args.get(1, "fill_with");
+            var out = Vector<Value>.create();
+            if (name == "batch") {
+                var k: usize = 0;
+                while (k < all.length) {
+                    var group = Vector<Value>.create();
+                    var j: usize = 0;
+                    while (j < size) {
+                        if (k + j < all.length) {
+                            group.push(all[k + j].clone())?;
+                        } else {
+                            match (fill) {
+                                Some(f) => { group.push(f.clone())?; }
+                                null => {}
+                            }
+                        }
+                        j += 1;
+                    }
+                    out.push(Value.list(group)?)?;
+                    k += size;
+                }
+            } else {
+                let per = all.length / size;
+                let extra = all.length % size;
+                var offset: usize = 0;
+                for (s in 0..size) {
+                    let take = per + (if (s < extra) 1 else 0);
+                    var group = Vector<Value>.create();
+                    for (j in 0..take) {
+                        group.push(all[offset + j].clone())?;
+                    }
+                    offset += take;
+                    if (s >= extra && extra > 0) {
+                        match (fill) {
+                            Some(f) => { group.push(f.clone())?; }
+                            null => {}
+                        }
+                    }
+                    if (group.length > 0) {
+                        out.push(Value.list(group)?)?;
+                    }
+                }
+            }
+            return Ok(Some(Value.list(out)?));
+        }
+        if (name == "round") {
+            match (borrow v) {
+                Value.Int(i) => { return Ok(Some(Value.Int(*i))); }
+                _ => {}
+            }
+            let f = v.asFloat() ?? { return Err(invalid("round expects a number")); };
+            var precision: i64 = 0;
+            match (args.get(0, "precision")) {
+                Some(p) => { precision = needInt(p, "round")?; }
+                null => {}
+            }
+            let scale = (10.0).pow(round<f64>(precision));
+            return Ok(Some(Value.Float((f * scale).round() / scale)));
+        }
+        if (name == "abs") {
+            match (borrow v) {
+                Value.Int(i) => {
+                    let a = (if (*i < 0) (0i64).checkedSub(*i) else Some(*i)) ?? { return Err(invalid("overflow")); };
+                    return Ok(Some(Value.Int(a)));
+                }
+                Value.Float(f) => { return Ok(Some(Value.Float(f.abs()))); }
+                _ => { return Err(invalid("abs expects a number")); }
+            }
+        }
+        if (name == "int") {
+            match (borrow v) {
+                Value.Int(i) => { return Ok(Some(Value.Int(*i))); }
+                Value.Bool(b) => { return Ok(Some(Value.Int(if (*b) 1 else 0))); }
+                Value.Float(f) => {
+                    let i = checkedTruncate<i64>(*f) ?? { return Err(invalid("cannot convert float to integer")); };
+                    return Ok(Some(Value.Int(i)));
+                }
+                Value.Str(t) => {
+                    let text = t.view();
+                    match (text.parseInt<i64>()) {
+                        Some(i) => { return Ok(Some(Value.Int(i))); }
+                        null => {}
+                    }
+                    match (text.parseFloat<f64>()) {
+                        Some(f) => {
+                            match (checkedTruncate<i64>(f)) {
+                                Some(i) => { return Ok(Some(Value.Int(i))); }
+                                null => {}
+                            }
+                        }
+                        null => {}
+                    }
+                    return Err(invalid("cannot convert string to integer"));
+                }
+                _ => { return Err(invalid("cannot convert to integer")); }
+            }
+        }
+        if (name == "float") {
+            match (borrow v) {
+                Value.Str(t) => {
+                    let f = t.view().parseFloat<f64>() ?? { return Err(invalid("cannot convert to float")); };
+                    return Ok(Some(Value.Float(f)));
+                }
+                _ => {
+                    let f = v.asFloat() ?? { return Err(invalid("cannot convert to float")); };
+                    return Ok(Some(Value.Float(f)));
+                }
+            }
+        }
+        if (name == "bool") {
+            return Ok(Some(Value.Bool(v.isTrue())));
+        }
+        if (name == "string") {
+            match (borrow v) {
+                Value.Str(t) => { return Ok(Some(v.clone())); }
+                _ => { return Ok(Some(Value.fromString(display(borrow v)?, false)?)); }
+            }
+        }
+        if (name == "default" || name == "d") {
+            let fallback = match (args.get(0, "default_value")) {
+                Some(d) => d.clone(),
+                null => Value.string("")?,
+            };
+            let boolean = boolArg(args, 1, "boolean", false);
+            if (v.isUndefined() || (boolean && !v.isTrue())) {
+                return Ok(Some(fallback));
+            }
+            return Ok(Some(v));
+        }
+        if (name == "attr") {
+            let n = needText(args.at(0) ?? { return Err(fail(ErrorKind.MissingArgument, "")); }, "attr")?;
+            return Ok(Some(rd.attr(borrow v, n)?));
+        }
+        if (name == "indent") {
+            let text = display(borrow v)?;
+            var prefix = String.create();
+            match (args.get(0, "width")) {
+                Some(w) => {
+                    match (w.text()) {
+                        Some(t) => { prefix.append(t)?; }
+                        null => {
+                            let n = needInt(w, "indent")?;
+                            var k: i64 = 0;
+                            while (k < n) {
+                                prefix.append(" ")?;
+                                k += 1;
+                            }
+                        }
+                    }
+                }
+                null => { prefix.append("    ")?; }
+            }
+            let first = boolArg(args, 1, "first", false);
+            let blank = boolArg(args, 2, "blank", false);
+            var s = String.create();
+            var k: usize = 0;
+            for (line in text.view().split("\n")) {
+                if (k > 0) {
+                    s.append("\n")?;
+                }
+                if ((k > 0 || first) && (blank || line.trim().length != 0)) {
+                    s.append(prefix.view())?;
+                }
+                s.append(line)?;
+                k += 1;
+            }
+            return Ok(Some(sameSafety(borrow v, s)?));
+        }
+        if (name == "truncate") {
+            let text = display(borrow v)?;
+            var length: i64 = 255;
+            match (args.get(0, "length")) {
+                Some(l) => { length = needInt(l, "truncate")?; }
+                null => {}
+            }
+            let killwords = boolArg(args, 1, "killwords", false);
+            var end: StringView = "...";
+            match (args.get(2, "end")) {
+                Some(e) => { end = needText(e, "truncate")?; }
+                null => {}
+            }
+            var leeway: i64 = 5;
+            match (args.get(3, "leeway")) {
+                Some(l) => { leeway = needInt(l, "truncate")?; }
+                null => {}
+            }
+            var offsets = Vector<usize>.create();
+            let t = text.view();
+            for (c in t.chars()) {
+                offsets.push(c.offset)?;
+            }
+            let count = truncate<i64>(offsets.length);
+            if (count <= length + leeway) {
+                return Ok(Some(sameSafety(borrow v, text)?));
+            }
+            var endCount: i64 = 0;
+            for (c in end.chars()) {
+                endCount += 1;
+            }
+            let keep = (length - endCount).max(0);
+            var cut = t[..offsets[truncate<usize>(keep)]];
+            if (!killwords) {
+                match (cut.lastIndexOf(" ")) {
+                    Some(at) => { cut = cut[..at]; }
+                    null => {}
+                }
+            }
+            var s = String.from(cut)?;
+            s.append(end)?;
+            return Ok(Some(Value.fromString(s, false)?));
+        }
+        if (name == "format") {
+            let template = needText(borrow v, "format")?;
+            var s = String.create();
+            var next: usize = 0;
+            var i: usize = 0;
+            let b = template.bytes();
+            var from: usize = 0;
+            while (i < b.length) {
+                if (b[i] == '%' && i + 1 < b.length) {
+                    s.append(template[from..i])?;
+                    let c = b[i + 1];
+                    if (c == '%') {
+                        s.append("%")?;
+                    } else {
+                        let a = args.at(next) ?? { return Err(fail(ErrorKind.MissingArgument, "")); };
+                        next += 1;
+                        if (c == 'd' || c == 'i') {
+                            s.appendNumber(needInt(a, "format")?)?;
+                        } else if (c == 's') {
+                            a.writeTo(mut s)?;
+                        } else if (c == 'r') {
+                            a.writeRepr(mut s)?;
+                        } else {
+                            return Err(invalid("unsupported format specifier"));
+                        }
+                    }
+                    i += 2;
+                    from = i;
+                } else {
+                    i += 1;
+                }
+            }
+            s.append(template[from..])?;
+            return Ok(Some(Value.fromString(s, false)?));
+        }
+        if (name == "urlencode") {
+            var s = String.create();
+            match (borrow v) {
+                Value.Map(m) => {
+                    let map = m.get();
+                    for (k in 0..map.length()) {
+                        if (map.valueAt(k).isNone() || map.valueAt(k).isUndefined()) {
+                            continue;
+                        }
+                        if (s.length > 0) {
+                            s.append("&")?;
+                        }
+                        Builtins.percent(display(map.keyAt(k))?.view(), false, mut s)?;
+                        s.append("=")?;
+                        Builtins.percent(display(map.valueAt(k))?.view(), false, mut s)?;
+                    }
+                }
+                _ => {
+                    Builtins.percent(display(borrow v)?.view(), true, mut s)?;
+                }
+            }
+            return Ok(Some(Value.fromString(s, false)?));
+        }
+        if (name == "tojson") {
+            var s = String.create();
+            var indent: usize = 0;
+            match (args.get(0, "indent")) {
+                Some(i) => {
+                    if (!i.isNone()) {
+                        indent = truncate<usize>(needInt(i, "tojson")?.max(0));
+                    }
+                }
+                null => {}
+            }
+            Builtins.json(borrow v, indent, 0, mut s)?;
+            return Ok(Some(Value.fromString(s, true)?));
+        }
+        if (name == "pprint") {
+            var s = String.create();
+            v.writeRepr(mut s)?;
+            return Ok(Some(Value.fromString(s, false)?));
+        }
+        return Ok(null);
+    }
+
+    /// Percent-encodes `text`; with `keepSlash`, `/` stays.
+    fn percent(text: StringView, keepSlash: bool, out: borrow mut String) -> Result<void, AllocError> {
+        for (b in text.bytes()) {
+            let plain = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' ||
+                b == '_' || b == '.' || (keepSlash && b == '/');
+            if (plain) {
+                let _ = out.appendChar(b as u32)?;
+            } else {
+                out.append("%")?;
+                out.appendHex(b as u64, 2, true)?;
+            }
+        }
+        return Ok();
+    }
+
+    /// Writes `v` as JSON, with `<`, `>`, `&` and `'` as `\u` escapes so that it can sit in HTML.
+    fn json(v: borrow Value, indent: usize, level: usize, out: borrow mut String) -> Result<void, Fail> {
+        match (v) {
+            Value.Undefined => { out.append("null")?; }
+            Value.None => { out.append("null")?; }
+            Value.Bool(b) => { out.append(if (*b) "true" else "false")?; }
+            Value.Int(i) => { out.appendNumber(*i)?; }
+            Value.Float(f) => {
+                if (f != f || *f == 1.0 / 0.0 || *f == -1.0 / 0.0) {
+                    out.append("null")?;
+                } else {
+                    Values.writeFloat(*f, out)?;
+                }
+            }
+            Value.Str(t) => { Builtins.jsonString(t.view(), out)?; }
+            Value.List(l) => {
+                let items = l.get();
+                out.append("[")?;
+                for (k in 0..items.length) {
+                    if (k > 0) {
+                        out.append(",")?;
+                    }
+                    Builtins.newline(indent, level + 1, out)?;
+                    Builtins.json(borrow items[k], indent, level + 1, out)?;
+                }
+                if (items.length > 0) {
+                    Builtins.newline(indent, level, out)?;
+                }
+                out.append("]")?;
+            }
+            Value.Map(m) => { Builtins.jsonMap(m.get(), indent, level, out)?; }
+            Value.Namespace(n) => {
+                var guard = n.get().lock();
+                Builtins.jsonMap(guard.data(), indent, level, out)?;
+            }
+            _ => { return Err(fail(ErrorKind.BadSerialization, "")); }
+        }
+        return Ok();
+    }
+
+    fn jsonMap(m: borrow ValueMap, indent: usize, level: usize, out: borrow mut String) -> Result<void, Fail> {
+        out.append("{")?;
+        for (k in 0..m.length()) {
+            if (k > 0) {
+                out.append(",")?;
+            }
+            Builtins.newline(indent, level + 1, out)?;
+            let key = display(m.keyAt(k))?;
+            Builtins.jsonString(key.view(), out)?;
+            out.append(if (indent > 0) ": " else ":")?;
+            Builtins.json(m.valueAt(k), indent, level + 1, out)?;
+        }
+        if (m.length() > 0) {
+            Builtins.newline(indent, level, out)?;
+        }
+        out.append("}")?;
+        return Ok();
+    }
+
+    fn newline(indent: usize, level: usize, out: borrow mut String) -> Result<void, AllocError> {
+        if (indent == 0) {
+            return Ok();
+        }
+        out.append("\n")?;
+        for (k in 0..indent * level) {
+            out.append(" ")?;
+        }
+        return Ok();
+    }
+
+    fn jsonString(text: StringView, out: borrow mut String) -> Result<void, AllocError> {
+        out.append("\"")?;
+        for (c in text.chars()) {
+            let v = c.value;
+            if (v == '"') {
+                out.append("\\\"")?;
+            } else if (v == '\\') {
+                out.append("\\\\")?;
+            } else if (v == '\n') {
+                out.append("\\n")?;
+            } else if (v == '\r') {
+                out.append("\\r")?;
+            } else if (v == '\t') {
+                out.append("\\t")?;
+            } else if (v == 8) {
+                out.append("\\b")?;
+            } else if (v == 12) {
+                out.append("\\f")?;
+            } else if (v < 0x20 || v == '<' || v == '>' || v == '&' || v == '\'') {
+                out.append("\\u")?;
+                out.appendHex(v as u64, 4, false)?;
+            } else {
+                let _ = out.appendChar(v)?;
+            }
+        }
+        out.append("\"")?;
+        return Ok();
+    }
+}
+
+const FILTERS: StringView =
+    "safe escape e upper lower capitalize title trim replace split lines length count wordcount join first last min max sum sort dictsort items reverse unique list map select reject selectattr rejectattr groupby batch slice round abs int float bool string default d attr indent truncate format urlencode tojson pprint";

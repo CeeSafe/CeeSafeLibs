@@ -1,0 +1,494 @@
+// Named zones: `TzZone`, which implements ADR 0390's `TimeZone`, read from the system's tz database (`TZDIR`, then
+// the usual directories) or from the bundled one a program installs (the `tzdata` package), and cached by name.
+
+/// The bundled database, as `TzZones.install` copies it (the `tzdata` package's format, which its README describes).
+static BUNDLED: Mutex<Vector<u8>> = Mutex<Vector<u8>>.constant(Vector<u8>.empty());
+
+/// The zones read so far.
+static CACHE: Mutex<Vector<Arc<Rules>>> = Mutex<Vector<Arc<Rules>>>.constant(Vector<Arc<Rules>>.empty());
+
+static SYSTEM_DIRECTORIES: [StringView; 3] = ["/usr/share/zoneinfo", "/usr/lib/zoneinfo", "/usr/share/lib/zoneinfo"];
+
+/// Whether `name` can name a zone: letters, digits, `_`, `+`, `-`, `.` and `/` between components, no component
+/// `.` or `..`, not absolute, at most 255 bytes.
+fn validName(name: StringView) -> bool {
+    if (name.length == 0 || name.length > 255 || name.startsWith("/") || name.endsWith("/")) {
+        return false;
+    }
+    for (part in name.split("/")) {
+        if (part.length == 0 || part == "." || part == "..") {
+            return false;
+        }
+        for (c in part.bytes()) {
+            if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '+' ||
+                c == '-' || c == '.')) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+/// A file's bytes, or null when it does not exist (or is a directory).
+fn readFile(path: StringView) -> Result<Vector<u8>?, TimeError> {
+    var file = match (File.open(path)) {
+        Ok(f) => f,
+        Err(IoError.OutOfMemory) => { return Err(TimeError.OutOfMemory); }
+        Err(_) => { return Ok(null); }
+    };
+    var bytes = Vector<u8>.create();
+    match (file.readToEnd(mut bytes)) {
+        Ok(_) => {}
+        Err(IoError.OutOfMemory) => { return Err(TimeError.OutOfMemory); }
+        Err(_) => { return Ok(null); }
+    }
+    return Ok(Some(bytes));
+}
+
+/// The directories to look in: `TZDIR` first, then the usual ones.
+fn joined(directory: StringView, name: StringView) -> Result<String, TimeError> {
+    var path = oom(String.from(directory))?;
+    oom(path.append("/"))?;
+    oom(path.append(name))?;
+    return Ok(path);
+}
+
+/// The zone `name`'s TZif bytes from the system's database, or null.
+fn systemFile(name: StringView) -> Result<Vector<u8>?, TimeError> {
+    match (Environment.variable("TZDIR")) {
+        Some(dir) => {
+            if (dir.length > 0) {
+                let path = joined(dir, name)?;
+                let found = readFile(path.view())?;
+                if (found.isSome()) {
+                    return Ok(found);
+                }
+            }
+        }
+        null => {}
+    }
+    for (dir in SYSTEM_DIRECTORIES) {
+        let path = joined(dir, name)?;
+        let found = readFile(path.view())?;
+        if (found.isSome()) {
+            return Ok(found);
+        }
+    }
+    return Ok(null);
+}
+
+fn le32(b: Slice<u8>, i: usize) -> u32 =>
+    b[i] as u32 | (b[i + 1] as u32) << 8 | (b[i + 2] as u32) << 16 | (b[i + 3] as u32) << 24;
+
+/// The bundled database's entry for `name`: where its TZif bytes are. The format is `TZDB`, a version of 8 bytes
+/// (NUL-padded), a count, then per zone its name's length (u32), the name, the TZif's length (u32) and the TZif, the
+/// names sorted bytewise; integers little-endian.
+fn bundledEntry(db: Slice<u8>, name: StringView) -> (usize, usize)? {
+    if (db.length < 16 || db[0] != 'T' || db[1] != 'Z' || db[2] != 'D' || db[3] != 'B') {
+        return null;
+    }
+    let count = le32(db, 12) as usize;
+    var at: usize = 16;
+    for (k in 0..count) {
+        if (db.length - at < 4) {
+            return null;
+        }
+        let n = le32(db, at) as usize;
+        at += 4;
+        if (db.length - at < n + 4) {
+            return null;
+        }
+        let entry = db[at..at + n];
+        at += n;
+        let size = le32(db, at) as usize;
+        at += 4;
+        if (db.length - at < size) {
+            return null;
+        }
+        if (entry == name.bytes()) {
+            return Some((at, size));
+        }
+        at += size;
+    }
+    return null;
+}
+
+/// The names in the bundled database, or none.
+fn bundledNames(db: Slice<u8>, out: borrow mut Vector<String>) -> Result<void, TimeError> {
+    if (db.length < 16 || db[0] != 'T' || db[1] != 'Z' || db[2] != 'D' || db[3] != 'B') {
+        return Ok();
+    }
+    let count = le32(db, 12) as usize;
+    var at: usize = 16;
+    for (k in 0..count) {
+        if (db.length - at < 4) {
+            return Ok();
+        }
+        let n = le32(db, at) as usize;
+        at += 4;
+        if (db.length - at < n + 4) {
+            return Ok();
+        }
+        let entry = StringView.fromUtf8(db[at..at + n]) ?? { return Err(TimeError.BadZoneData); };
+        oom(out.push(oom(String.from(entry))?))?;
+        at += n;
+        let size = le32(db, at) as usize;
+        at += 4 + size;
+    }
+    return Ok();
+}
+
+/// Rules for `name` from the cache, the system's database or the bundled one.
+fn load(name: StringView) -> Result<Arc<Rules>, TimeError> {
+    {
+        var guard = CACHE.lock();
+        let cache = guard.data();
+        for (k in 0..cache.length) {
+            if (cache[k].get().name.view() == name) {
+                return Ok(cache[k].clone());
+            }
+        }
+    }
+    var rules: Rules? = null;
+    match (systemFile(name)?) {
+        Some(bytes) => { rules = Some(readTzif(name, bytes[..])?); }
+        null => {
+            var guard = BUNDLED.lock();
+            let db = guard.data();
+            match (bundledEntry(db[..], name)) {
+                Some((at, size)) => { rules = Some(readTzif(name, db[at..at + size])?); }
+                null => {}
+            }
+        }
+    }
+    if (rules.isNull() && (name == "UTC" || name == "Etc/UTC")) {
+        rules = Some(fixedRules(name, 0, "UTC")?);
+    }
+    let found = rules ?? { return Err(TimeError.UnknownZone); };
+    let shared = oom(Arc<Rules>.create(found))?;
+    var guard = CACHE.lock();
+    oom(guard.data().push(shared.clone()))?;
+    return Ok(shared);
+}
+
+/// A time zone of the tz database (`America/Chicago`), or one read from a POSIX `TZ` string or a TZif file, or a
+/// fixed offset. It implements ADR 0390's `TimeZone`. Its rules are shared, so `clone` is cheap, and it may go to
+/// other threads.
+public struct TzZone {
+    rules: Arc<Rules>;
+
+    /// The zone `name` (`Europe/Paris`, `UTC`): from `TZDIR`, `/usr/share/zoneinfo`, `/usr/lib/zoneinfo` or
+    /// `/usr/share/lib/zoneinfo`, then from the bundled database if one is installed (`TzZones.install`, which the
+    /// `tzdata` package's `TzData.install()` calls). `UTC` and `Etc/UTC` are always found. Read once per process.
+    /// A name that is not found is looked for again without case, among `TzZones.names()`.
+    public fn named(name: StringView) -> Result<TzZone, TimeError> {
+        if (!validName(name)) {
+            return Err(TimeError.BadZoneName);
+        }
+        match (load(name)) {
+            Ok(rules) => { return Ok(TzZone { rules: rules }); }
+            Err(TimeError.UnknownZone) => {}
+            Err(e) => { return Err(e); }
+        }
+        // Names are matched without case, as Jiff matches them: `america/new_york` is `America/New_York`.
+        let names = TzZones.names()?;
+        for (known in names[..]) {
+            if (sameFolded(known.view(), name)) {
+                return Ok(TzZone { rules: load(known.view())? });
+            }
+        }
+        return Err(TimeError.UnknownZone);
+    }
+
+    /// The system's zone: `TZ` (a name, `:name`, an absolute path to a TZif file, or a POSIX rule such as
+    /// `EST5EDT,M3.2.0,M11.1.0`), else `/etc/localtime` (named after its link into a zoneinfo directory), else UTC.
+    public fn system() -> Result<TzZone, TimeError> {
+        match (Environment.variable("TZ")) {
+            Some(raw) => {
+                let tz = if (raw.startsWith(":")) raw[1..] else raw;
+                if (tz.startsWith("/")) {
+                    match (readFile(tz)?) {
+                        Some(bytes) => { return TzZone.fromTzif(tz, bytes[..]); }
+                        null => {}
+                    }
+                } else if (tz.length > 0) {
+                    if (validName(tz)) {
+                        match (TzZone.named(tz)) {
+                            Ok(z) => { return Ok(z); }
+                            Err(TimeError.OutOfMemory) => { return Err(TimeError.OutOfMemory); }
+                            Err(_) => {}
+                        }
+                    }
+                    match (TzZone.posix(tz)) {
+                        Ok(z) => { return Ok(z); }
+                        Err(TimeError.OutOfMemory) => { return Err(TimeError.OutOfMemory); }
+                        Err(_) => {}
+                    }
+                }
+            }
+            null => {}
+        }
+        match (File.readSymbolicLink("/etc/localtime")) {
+            Ok(target) => {
+                match (StringView.fromUtf8(target.bytes())) {
+                    Some(t) => {
+                        match (t.indexOf("zoneinfo/")) {
+                            Some(i) => {
+                                let name = t[i + 9..];
+                                if (validName(name)) {
+                                    match (TzZone.named(name)) {
+                                        Ok(z) => { return Ok(z); }
+                                        Err(TimeError.OutOfMemory) => { return Err(TimeError.OutOfMemory); }
+                                        Err(_) => {}
+                                    }
+                                }
+                            }
+                            null => {}
+                        }
+                    }
+                    null => {}
+                }
+            }
+            Err(_) => {}
+        }
+        match (readFile("/etc/localtime")?) {
+            Some(bytes) => { return TzZone.fromTzif("Local", bytes[..]); }
+            null => {}
+        }
+        return TzZone.named("UTC");
+    }
+
+    /// The zone `name` from the installed bundled database alone, never the system's (not cached): to compare the
+    /// two, or to insist on the bundled data.
+    public fn bundled(name: StringView) -> Result<TzZone, TimeError> {
+        if (!validName(name)) {
+            return Err(TimeError.BadZoneName);
+        }
+        var guard = BUNDLED.lock();
+        let db = guard.data();
+        let (at, size) = bundledEntry(db[..], name) ?? { return Err(TimeError.UnknownZone); };
+        return TzZone.fromTzif(name, db[at..at + size]);
+    }
+
+    /// A zone from TZif bytes, named `name` (not cached).
+    public fn fromTzif(name: StringView, bytes: Slice<u8>) -> Result<TzZone, TimeError> =>
+        Ok(TzZone { rules: oom(Arc<Rules>.create(readTzif(name, bytes)?))? });
+
+    /// A zone from a POSIX `TZ` rule (`CET-1CEST,M3.5.0,M10.5.0/3`), named by it.
+    public fn posix(rule: StringView) -> Result<TzZone, TimeError> =>
+        Ok(TzZone { rules: oom(Arc<Rules>.create(posixRules(rule, rule)?))? });
+
+    /// A zone at a fixed offset east of UTC, less than a day either way, named and abbreviated as `+05:30`; for 0,
+    /// `UTC` (as Jiff).
+    public fn fixed(seconds: i32) -> Result<TzZone, TimeError> {
+        if (seconds <= -86400 || seconds >= 86400) {
+            return Err(TimeError.OutOfRange);
+        }
+        if (seconds == 0) {
+            return TzZone.named("UTC");
+        }
+        var name = String.create();
+        appendOffset(mut name, seconds, true)?;
+        return Ok(TzZone { rules: oom(Arc<Rules>.create(fixedRules(name.view(), seconds, name.view())?))? });
+    }
+
+    /// UTC (panics only when out of memory the first time).
+    public fn utc() -> TzZone => TzZone.named("UTC")!;
+
+    /// Another handle on the same zone.
+    public fn clone(borrow this) -> TzZone => TzZone { rules: this.rules.clone() };
+
+    /// Its name: `America/Chicago`, the `TZ` rule it was made from, or `+05:30`.
+    public fn name(borrow this) -> StringView => this.rules.get().name.view();
+
+    /// Its abbreviation at `at` (`CDT`, or `-03` where the database has no letters).
+    public fn abbreviationAt(borrow this, at: UnixTime) -> StringView => this.rules.get().abbreviationAt(at.seconds);
+
+    /// Whether `at` is in daylight saving time.
+    public fn isDst(borrow this, at: UnixTime) -> bool => this.rules.get().isDstAt(at.seconds);
+
+    /// The instants in `[from, to)` at which the offset or abbreviation changes, oldest first.
+    public fn transitions(borrow this, from: UnixTime, to: UnixTime) -> Result<Vector<UnixTime>, TimeError> {
+        let r = this.rules.get();
+        var out = Vector<UnixTime>.create();
+        for (t in r.transitions[..]) {
+            if (t >= from.seconds && t < to.seconds) {
+                oom(out.push(UnixTime { seconds: t, nanoseconds: 0 }))?;
+            }
+        }
+        match (r.footer.asBorrow()) {
+            Some(rule) => {
+                if (rule.hasDst) {
+                    let after =
+                        if (r.transitions.length > 0) r.transitions[r.transitions.length - 1] else -0x7FFFFFFFFFFFFFFF;
+                    let firstYear = yearOf(if (from.seconds > after) from.seconds else after);
+                    let lastYear = yearOf(to.seconds);
+                    var y = firstYear;
+                    while (y <= lastYear) {
+                        let (start, end) = dstBounds(rule, y);
+                        let a = if (start < end) start else end;
+                        let b = if (start < end) end else start;
+                        for (t in [a, b]) {
+                            if (t > after && t >= from.seconds && t < to.seconds) {
+                                oom(out.push(UnixTime { seconds: t, nanoseconds: 0 }))?;
+                            }
+                        }
+                        y += 1;
+                    }
+                }
+            }
+            null => {}
+        }
+        return Ok(out);
+    }
+}
+
+/// The year (UTC) of an instant, clamped to ADR 0390's range.
+fn yearOf(t: i64) -> i32 {
+    let days = if (t >= 0) t / 86400 else (t - 86399) / 86400;
+    return match (Date.fromDaysSinceEpoch(days)) {
+        Some(d) => d.year(),
+        null => if (days < 0) -9999 else 9999,
+    };
+}
+
+/// Appends `±hh:mm` (and `:ss` when there are seconds), or `Z` for 0 when `zulu` is false.
+fn appendOffset(out: borrow mut String, seconds: i32, plusZero: bool) -> Result<void, TimeError> {
+    let negative = seconds < 0;
+    let a = if (negative) -(seconds as i64) else seconds as i64;
+    oom(out.append(if (negative) "-" else "+"))?;
+    let h = a / 3600;
+    let m = a / 60 % 60;
+    let s = a % 60;
+    if (h < 10) {
+        oom(out.append("0"))?;
+    }
+    oom(out.appendNumber(h))?;
+    oom(out.append(":"))?;
+    if (m < 10) {
+        oom(out.append("0"))?;
+    }
+    oom(out.appendNumber(m))?;
+    if (s != 0) {
+        oom(out.append(":"))?;
+        if (s < 10) {
+            oom(out.append("0"))?;
+        }
+        oom(out.appendNumber(s))?;
+    }
+    return Ok();
+}
+
+impl TimeZone for TzZone {
+    fn offsetAt(borrow this, at: UnixTime) -> i32 => this.rules.get().offsetAt(at.seconds);
+
+    /// As the interface's default (`compatible`), from the offsets a day either side.
+    fn resolve(borrow this, local: DateTime) -> OffsetDateTime? {
+        let at = resolveLocal(this, local, false).ok() ?? { return null; };
+        return at.inZone(this);
+    }
+}
+
+/// The database as a whole.
+public struct TzZones {
+    /// Installs a bundled database (the `tzdata` package's format), used for names the system's database lacks.
+    /// The bytes are copied; a second call replaces the first.
+    public fn install(database: Slice<u8>) -> Result<void, TimeError> {
+        var guard = BUNDLED.lock();
+        let db = guard.data();
+        db.clear();
+        return oom(db.extend(database));
+    }
+
+    /// The version of the installed bundled database (`2026e`), or null.
+    public fn bundledVersion() -> Result<String?, TimeError> {
+        var guard = BUNDLED.lock();
+        let db = guard.data();
+        if (db.length < 16) {
+            return Ok(null);
+        }
+        var end: usize = 4;
+        while (end < 12 && db[end] != 0) {
+            end += 1;
+        }
+        let v = StringView.fromUtf8(db[4..end]) ?? { return Err(TimeError.BadZoneData); };
+        return Ok(Some(oom(String.from(v))?));
+    }
+
+    /// The zone names (for Laravel's `timezone` rule): those of the system's database (from its `tzdata.zi`, else
+    /// by walking the directory), and of the bundled one; sorted, without repeats.
+    public fn names() -> Result<Vector<String>, TimeError> {
+        var out = Vector<String>.create();
+        var found = false;
+        for (dir in SYSTEM_DIRECTORIES) {
+            if (found) {
+                break;
+            }
+            let path = joined(dir, "tzdata.zi")?;
+            match (readFile(path.view())?) {
+                Some(bytes) => {
+                    found = true;
+                    let text = StringView.fromUtf8(bytes[..]) ?? { return Err(TimeError.BadZoneData); };
+                    for (line in text.split("\n")) {
+                        // "Z name …" names a zone, "L target name" a link.
+                        var fields = Vector<StringView>.create();
+                        for (f in line.split(" ")) {
+                            if (f.length > 0) {
+                                oom(fields.push(f))?;
+                            }
+                        }
+                        if (fields.length >= 2 && fields[0] == "Z") {
+                            oom(out.push(oom(String.from(fields[1]))?))?;
+                        } else if (fields.length >= 3 && fields[0] == "L") {
+                            oom(out.push(oom(String.from(fields[2]))?))?;
+                        }
+                    }
+                }
+                null => {}
+            }
+        }
+        {
+            var guard = BUNDLED.lock();
+            bundledNames(guard.data()[..], mut out)?;
+        }
+        sortNames(mut out);
+        return Ok(out);
+    }
+}
+
+/// Whether `a` and `b` are the same but for the case of ASCII letters.
+fn sameFolded(a: StringView, b: StringView) -> bool {
+    if (a.length != b.length) {
+        return false;
+    }
+    let x = a.bytes();
+    let y = b.bytes();
+    for (k in 0..x.length) {
+        let p = if (x[k] >= 0x41 && x[k] <= 0x5A) x[k] + 32 else x[k];
+        let q = if (y[k] >= 0x41 && y[k] <= 0x5A) y[k] + 32 else y[k];
+        if (p != q) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// Sorts bytewise and drops repeats.
+fn sortNames(names: borrow mut Vector<String>) {
+    // Insertion sort: a few hundred names.
+    for (i in 1..names.length) {
+        var j = i;
+        while (j > 0 && names[j - 1].view().compare(names[j].view()) > 0) {
+            names.swap(j - 1, j);
+            j -= 1;
+        }
+    }
+    var k: usize = 1;
+    while (k < names.length) {
+        if (names[k].view() == names[k - 1].view()) {
+            let _ = names.remove(k);
+        } else {
+            k += 1;
+        }
+    }
+}

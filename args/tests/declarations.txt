@@ -1,0 +1,89 @@
+# The commands the table tests declare, read both by tests/args_tests.cee and by tools/oracle (clap 4).
+# `command NAME ABOUT [version=V] [trailing]` starts one; `sub PARENT NAME ABOUT` adds a subcommand under PARENT
+# ("." for the command itself, "remote" for its subcommand remote); `arg` and `opt` declare in the latest one.
+
+command publish "Publish draft posts."
+arg ids many required "help=The posts to publish"
+opt force short=f flag "help=Publish even if not reviewed"
+opt min-votes value=VOTES default=0
+opt status choices=draft,published "help=The status to set"
+
+command serve "Serve the application on the PHP development server"
+opt host default=127.0.0.1 "help=The host address to serve the application on"
+opt port short=p default=8000 "help=The port to serve the application on"
+opt tries value=N "help=The max number of ports to attempt to serve from"
+opt no-reload flag "help=Do not reload the development server on .env file changes"
+opt quiet short=q flag "help=Do not output any message"
+opt verbose short=v count "help=Increase the verbosity of messages: 1 for normal output, 2 for more verbose output and 3 for debug"
+opt no-interaction short=n flag "help=Do not ask any interactive question"
+opt env value=ENV "help=The environment the command should run under"
+
+command migrate "Run the database migrations"
+opt database env=ARGS_DATABASE "help=The database connection to use"
+opt force flag "help=Force the operation to run when in production"
+opt path many "help=The path(s) to the migrations files to be executed"
+opt realpath flag requires=path "help=Indicate any provided migration file paths are pre-resolved absolute paths"
+opt pretend flag conflicts=force "help=Dump the SQL queries that would be run"
+opt seed flag "help=Indicates if the seed task should be re-run"
+opt seeder requires=seed "help=The class name of the root seeder"
+opt step value=N "help=Force the migrations to be run so they can be rolled back individually"
+opt graceful flag hidden "help=Return a successful exit code even if an error occurs"
+
+command make:model "Create a new Eloquent model class"
+arg name required "help=The name of the model"
+opt all short=a flag "help=Generate a migration, seeder, factory, policy, resource controller, and form request classes for the model"
+opt controller short=c flag "help=Create a new controller for the model"
+opt factory short=f flag "help=Create a new factory for the model"
+opt force flag "help=Create the class even if the model already exists"
+opt migration short=m flag alias=migrate "help=Create a new migration file for the model"
+opt pivot short=p flag conflicts=morph-pivot "help=Indicates if the generated model should be a custom intermediate table model"
+opt morph-pivot flag "help=Indicates if the generated model should be a custom polymorphic intermediate table model"
+opt resource short=r flag requires=controller "help=Indicates if the generated controller should be a resource controller"
+opt test choices=pest,phpunit "help=Generate an accompanying test for the model"
+
+command cp "Copy a file"
+arg source required "help=The file to copy"
+arg target "help=Where to copy it"
+arg mode default=644 "help=The new file's mode"
+opt recursive short=R flag
+opt verbose short=v count
+
+command tag "Tag things"
+arg things many
+opt tag short=t many value=TAG "help=A tag; repeat for more"
+opt a short=a flag
+opt b short=b flag
+opt c short=c flag
+opt level short=l value=LEVEL default=1
+opt dry-run short=d flag "alias=simulate" "alias=noop"
+
+command exec "Run a program" trailing
+arg program required
+arg arguments trailing
+
+command git "A version control system" version=2.43.0
+opt verbose short=v count global "help=Be more verbose"
+opt directory short=C value=PATH global
+sub . remote "Manage the set of tracked repositories"
+sub remote add "Add a remote named <name> for the repository at <url>"
+arg name required
+arg url required
+opt fetch short=f flag "help=Run git fetch <name> immediately after the remote information is set up"
+opt track short=t many value=BRANCH
+sub remote remove "Remove the remote named <name>"
+arg name required
+sub . status "Show the working tree status"
+opt short short=s flag "help=Give the output in the short-format"
+opt porcelain choices=v1,v2
+
+command about "Display basic information about your application" version=11.0.0
+opt only "help=The section to display"
+opt json flag "help=Output the information as JSON"
+
+command nothing "A command without arguments"
+
+command wrap "A command whose help is long enough to need wrapping at narrow widths: it goes on and on, describing what it does in great and unnecessary detail"
+arg input required "help=The input file, which is read from start to end and whose every line is considered with care before anything is written"
+opt output-directory-for-generated-files short=o value=DIRECTORY "help=Where generated files go; the directory is created when it does not exist yet, along with its parents"
+opt x flag "help=Short"
+opt mode choices=fast,thorough,paranoid default=thorough "help=How hard to try"

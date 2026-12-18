@@ -1,0 +1,257 @@
+// The URL Standard's setters for protocol, username, password, host, hostname, port and pathname (section 6.1): the
+// basic URL parser's states run with a state override, each written out here. A value the parser refuses leaves the
+// URL as it was (or, where the standard sets one part before refusing the next, with that part set), as in the
+// standard; only a failed allocation is an error.
+
+/// The input with every tab and newline removed, as code points.
+fn setterInput(value: StringView) -> Result<Vector<u32>, AllocError> {
+    var out = Vector<u32>.create();
+    for (ch in value.chars()) {
+        if (ch.value != '\t' && ch.value != '\n' && ch.value != '\r') {
+            out.push(ch.value)?;
+        }
+    }
+    return Ok(out);
+}
+
+/// The port state with an override: digits up to the first other code point; none is a failure.
+fn overridePort(url: borrow mut Url, input: Slice<u32>) -> Result<void, AllocError> {
+    var port: u32 = 0;
+    var digits: usize = 0;
+    for (c in input) {
+        if (!isDigit(c)) {
+            break;
+        }
+        port = port * 10 + (c - '0');
+        digits += 1;
+        if (port > 65535) {
+            return Ok();
+        }
+    }
+    if (digits == 0) {
+        return Ok();
+    }
+    let d = specialPort(url.scheme.view()) ?? -1;
+    url.portNumber = if (truncate<i32>(port) == d) -1 else truncate<i32>(port);
+    return reserialize(url);
+}
+
+impl Url {
+    /// Whether the URL can have a user name, password or port: it has a host, not empty, and is not a file URL.
+    fn takesCredentials(borrow this) -> bool =>
+        this.hostKind != HOST_NONE && this.hostKind != HOST_EMPTY && this.scheme.view() != "file";
+
+    /// Whether the URL has a user name or a password.
+    fn hasCredentials(borrow this) -> bool => this.username.length > 0 || this.password.length > 0;
+
+    /// The `protocol` setter: the scheme before the first `:` of `value`, if it is one and the URL can take it (a
+    /// special scheme only for a special URL and the reverse; `file` only without credentials or port, and not from
+    /// a file URL with an empty host). The scheme's default port is dropped.
+    public fn setProtocol(borrow mut this, value: StringView) -> Result<void, AllocError> {
+        let input = setterInput(value)?;
+        var scheme = String.create();
+        for (k in 0..input.length + 1) {
+            let c = if (k < input.length) input[k] else ':';
+            if (k == 0 && !isAlpha(c)) {
+                return Ok();
+            }
+            if (c == ':') {
+                break;
+            }
+            if (!(isAlpha(c) || isDigit(c) || c == '+' || c == '-' || c == '.')) {
+                return Ok();
+            }
+            let _ = scheme.appendChar(lower(c))?;
+        }
+        let special = isSpecialScheme(scheme.view());
+        if (this.isSpecial() != special) {
+            return Ok();
+        }
+        if (scheme.view() == "file" && (this.hasCredentials() || this.portNumber >= 0)) {
+            return Ok();
+        }
+        if (this.scheme.view() == "file" && this.hostKind == HOST_EMPTY) {
+            return Ok();
+        }
+        this.scheme = scheme;
+        let d = specialPort(this.scheme.view()) ?? -1;
+        if (this.portNumber >= 0 && this.portNumber == d) {
+            this.portNumber = -1;
+        }
+        return reserialize(this);
+    }
+
+    /// The `username` setter: `value` percent-encoded, when the URL can have one.
+    public fn setUsername(borrow mut this, value: StringView) -> Result<void, AllocError> {
+        if (!this.takesCredentials()) {
+            return Ok();
+        }
+        this.username.clear();
+        for (ch in value.chars()) {
+            encodeInto(mut this.username, ch.value, USERINFO_SET)?;
+        }
+        return reserialize(this);
+    }
+
+    /// The `password` setter: `value` percent-encoded, when the URL can have one.
+    public fn setPassword(borrow mut this, value: StringView) -> Result<void, AllocError> {
+        if (!this.takesCredentials()) {
+            return Ok();
+        }
+        this.password.clear();
+        for (ch in value.chars()) {
+            encodeInto(mut this.password, ch.value, USERINFO_SET)?;
+        }
+        return reserialize(this);
+    }
+
+    /// The `host` setter: a host and, after a `:`, a port; not for a URL with an opaque path.
+    public fn setHost(borrow mut this, value: StringView) -> Result<void, AllocError> =>
+        this.overrideHost(value, false);
+
+    /// The `hostname` setter: a host without a port; a value with a port changes nothing.
+    public fn setHostname(borrow mut this, value: StringView) -> Result<void, AllocError> =>
+        this.overrideHost(value, true);
+
+    /// The host state (or, for a file URL, the file host state) with an override.
+    fn overrideHost(borrow mut this, value: StringView, hostnameOnly: bool) -> Result<void, AllocError> {
+        if (this.opaque) {
+            return Ok();
+        }
+        let input = setterInput(value)?;
+        var report = Vector<UrlViolation>.create();
+        let special = this.isSpecial();
+        if (this.scheme.view() == "file") {
+            var end: usize = 0;
+            while (end < input.length) {
+                let c = input[end];
+                if (c == '/' || c == '\\' || c == '?' || c == '#') {
+                    break;
+                }
+                end += 1;
+            }
+            if (end == 0) {
+                this.hostKind = HOST_EMPTY;
+                this.hostText.clear();
+                return reserialize(this);
+            }
+            var host = String.create();
+            let kind = parseHost(input[..end], false, mut host, mut report)? ?? { return Ok(); };
+            if (host.view() == "localhost") {
+                host.clear();
+                this.hostKind = HOST_EMPTY;
+            } else {
+                this.hostKind = kind;
+            }
+            this.hostText = host;
+            return reserialize(this);
+        }
+        var inside = false;
+        var k: usize = 0;
+        while (k <= input.length) {
+            let c = if (k < input.length) input[k] else EOF;
+            if (c == ':' && !inside) {
+                if (k == 0 || hostnameOnly) {
+                    return Ok();
+                }
+                var host = String.create();
+                let kind = parseHost(input[..k], !special, mut host, mut report)? ?? { return Ok(); };
+                this.hostKind = kind;
+                this.hostText = host;
+                reserialize(this)?;
+                return overridePort(this, input[k + 1..]);
+            }
+            if (c == EOF || c == '/' || c == '?' || c == '#' || (special && c == '\\')) {
+                if (k == 0 && (special || this.hasCredentials() || this.portNumber >= 0)) {
+                    return Ok();
+                }
+                var host = String.create();
+                let kind = parseHost(input[..k], !special, mut host, mut report)? ?? { return Ok(); };
+                this.hostKind = if (k == 0) HOST_EMPTY else kind;
+                this.hostText = host;
+                return reserialize(this);
+            }
+            if (c == '[') {
+                inside = true;
+            }
+            if (c == ']') {
+                inside = false;
+            }
+            k += 1;
+        }
+        return Ok();
+    }
+
+    /// The `port` setter: digits up to the first other character (`8080/x` is 8080), the scheme's default dropped;
+    /// empty removes the port. Not for a URL that cannot have one.
+    public fn setPort(borrow mut this, value: StringView) -> Result<void, AllocError> {
+        if (!this.takesCredentials()) {
+            return Ok();
+        }
+        if (value.length == 0) {
+            this.portNumber = -1;
+            return reserialize(this);
+        }
+        let input = setterInput(value)?;
+        return overridePort(this, input[..]);
+    }
+
+    /// The `pathname` setter: the path replaced, its segments resolved as the parser resolves them (`?` and `#`
+    /// are percent-encoded rather than starting a query or fragment); not for a URL with an opaque path.
+    public fn setPathname(borrow mut this, value: StringView) -> Result<void, AllocError> {
+        if (this.opaque) {
+            return Ok();
+        }
+        let input = setterInput(value)?;
+        this.segments.clear();
+        let special = this.isSpecial();
+        var k: usize = 0;
+        // The path start state.
+        if (special) {
+            if (input.length > 0 && (input[0] == '/' || input[0] == '\\')) {
+                k = 1;
+            }
+        } else if (input.length > 0) {
+            if (input[0] == '/') {
+                k = 1;
+            }
+        } else {
+            if (this.hostKind == HOST_NONE) {
+                this.segments.push(String.create())?;
+            }
+            return reserialize(this);
+        }
+        // The path state.
+        var buffer = String.create();
+        while (k <= input.length) {
+            let c = if (k < input.length) input[k] else EOF;
+            let slash = c == '/' || (special && c == '\\');
+            if (c == EOF || slash) {
+                if (isDoubleDot(buffer.view())) {
+                    shorten(this);
+                    if (!slash) {
+                        this.segments.push(String.create())?;
+                    }
+                } else if (isSingleDot(buffer.view()) && !slash) {
+                    this.segments.push(String.create())?;
+                } else if (!isSingleDot(buffer.view())) {
+                    var segment = String.create();
+                    let b = buffer.view().bytes();
+                    if (this.scheme.view() == "file" && this.segments.length == 0 && b.length == 2 &&
+                        isAlpha(b[0] as u32) && (b[1] == ':' || b[1] == '|')) {
+                        let _ = segment.appendChar(b[0] as u32)?;
+                        segment.append(":")?;
+                    } else {
+                        segment.append(buffer.view())?;
+                    }
+                    this.segments.push(segment)?;
+                }
+                buffer.clear();
+            } else {
+                encodeInto(mut buffer, c, PATH_SET)?;
+            }
+            k += 1;
+        }
+        return reserialize(this);
+    }
+}

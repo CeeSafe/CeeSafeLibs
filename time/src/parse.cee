@@ -1,0 +1,572 @@
+// Reading by pattern, as Jiff's `strptime`: ADR 0390's `strftime` directives read back, and `%Q` (a zone's name,
+// or an offset) for zoned times.
+
+static MONTHS: [StringView; 12] = [
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
+];
+
+static WEEKDAYS: [StringView; 7] = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+
+/// What a pattern read: each field, when its directive was there.
+struct Fields {
+    year: i64?;
+    month: i64?;
+    day: i64?;
+    dayOfYear: i64?;
+    hour: i64?;
+    minute: i64?;
+    second: i64?;
+    nanos: i64?;
+    pm: bool?;
+    weekday: u32?;
+    offset: i32?;
+    zone: String?;
+    timestamp: i64?;
+}
+
+fn isSpace(c: u8) -> bool => c == 0x20 || c == 0x09 || c == 0x0A || c == 0x0B || c == 0x0C || c == 0x0D;
+
+fn isDigit(c: u8) -> bool => c >= 0x30 && c <= 0x39;
+
+fn lower(c: u8) -> u8 => if (c >= 0x41 && c <= 0x5A) c + 32 else c;
+
+/// Whether `t` at `at` starts with `word`, letters compared without case.
+fn startsFolded(t: Slice<u8>, at: usize, word: StringView) -> bool {
+    let w = word.bytes();
+    if (at + w.length > t.length) {
+        return false;
+    }
+    for (k in 0..w.length) {
+        if (lower(t[at + k]) != lower(w[k])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+struct Reader<region r> {
+    text: StringView<r>;
+    at: usize;
+    fields: Fields;
+
+    /// A number of at most `width` digits, after any whitespace; at least one digit.
+    fn number(borrow mut this, width: usize) -> Result<i64, TimeError> {
+        let t = this.text.bytes();
+        while (this.at < t.length && isSpace(t[this.at])) {
+            this.at += 1;
+        }
+        var n: i64 = 0;
+        var digits: usize = 0;
+        while (this.at < t.length && digits < width && isDigit(t[this.at])) {
+            if (n > 99999999999999999) {
+                return Err(TimeError.BadText);
+            }
+            n = n * 10 + ((t[this.at] - 0x30) as i64);
+            this.at += 1;
+            digits += 1;
+        }
+        if (digits == 0) {
+            return Err(TimeError.BadText);
+        }
+        return Ok(n);
+    }
+
+    /// An optional `+` or `-`: -1 or 1.
+    fn sign(borrow mut this) -> i64 {
+        let t = this.text.bytes();
+        if (this.at < t.length && t[this.at] == '-' as u8) {
+            this.at += 1;
+            return -1;
+        }
+        if (this.at < t.length && t[this.at] == '+' as u8) {
+            this.at += 1;
+        }
+        return 1;
+    }
+
+    fn ranged(borrow mut this, width: usize, low: i64, high: i64) -> Result<i64, TimeError> {
+        let n = this.number(width)?;
+        if (n < low || n > high) {
+            return Err(TimeError.BadText);
+        }
+        return Ok(n);
+    }
+
+    /// One of `words` (case ignored), its index.
+    fn choice(borrow mut this, words: Slice<StringView>, length: usize) -> Result<usize, TimeError> {
+        let t = this.text.bytes();
+        for (k in 0..words.length) {
+            let w = words[k];
+            let piece = if (length == 0 || w.length < length) w else w[..length];
+            if (startsFolded(t, this.at, piece)) {
+                this.at += piece.length;
+                return Ok(k);
+            }
+        }
+        return Err(TimeError.BadText);
+    }
+
+    /// An offset: `±hhmm` (`colons` 0) or `±hh:mm` (1), seconds allowed.
+    fn offset(borrow mut this, colons: usize) -> Result<void, TimeError> {
+        let t = this.text.bytes();
+        if (this.at >= t.length || (t[this.at] != '+' as u8 && t[this.at] != '-' as u8)) {
+            return Err(TimeError.BadText);
+        }
+        let negative = t[this.at] == '-' as u8;
+        this.at += 1;
+        let h = this.fixed(2)?;
+        if (colons == 1) {
+            this.literal(':' as u8)?;
+        }
+        let m = this.fixed(2)?;
+        var s: i64 = 0;
+        let mark = this.at;
+        var withSeconds = false;
+        if (colons == 1) {
+            if (this.at < t.length && t[this.at] == ':' as u8) {
+                this.at += 1;
+                withSeconds = true;
+            }
+        } else if (this.at + 1 < t.length && isDigit(t[this.at]) && isDigit(t[this.at + 1])) {
+            withSeconds = true;
+        }
+        if (withSeconds) {
+            match (this.fixed(2)) {
+                Ok(v) => { s = v; }
+                Err(_) => { this.at = mark; }
+            }
+        }
+        if (h > 25 || m > 59 || s > 59) {
+            return Err(TimeError.BadText);
+        }
+        let magnitude = truncate<i32>(h * 3600 + m * 60 + s);
+        this.fields.offset = Some(if (negative) -magnitude else magnitude);
+        return Ok();
+    }
+
+    /// Exactly `n` digits.
+    fn fixed(borrow mut this, n: usize) -> Result<i64, TimeError> {
+        let t = this.text.bytes();
+        if (this.at + n > t.length) {
+            return Err(TimeError.BadText);
+        }
+        var v: i64 = 0;
+        for (k in 0..n) {
+            let c = t[this.at + k];
+            if (!isDigit(c)) {
+                return Err(TimeError.BadText);
+            }
+            v = v * 10 + ((c - 0x30) as i64);
+        }
+        this.at += n;
+        return Ok(v);
+    }
+
+    fn literal(borrow mut this, c: u8) -> Result<void, TimeError> {
+        let t = this.text.bytes();
+        if (this.at >= t.length || t[this.at] != c) {
+            return Err(TimeError.BadText);
+        }
+        this.at += 1;
+        return Ok();
+    }
+
+    /// One to nine digits of a fraction of a second.
+    fn fraction(borrow mut this) -> Result<void, TimeError> {
+        let t = this.text.bytes();
+        let start = this.at;
+        var n: i64 = 0;
+        while (this.at < t.length && this.at - start < 9 && isDigit(t[this.at])) {
+            n = n * 10 + ((t[this.at] - 0x30) as i64);
+            this.at += 1;
+        }
+        if (this.at == start) {
+            return Err(TimeError.BadText);
+        }
+        var digits = this.at - start;
+        while (digits < 9) {
+            n *= 10;
+            digits += 1;
+        }
+        this.fields.nanos = Some(n);
+        return Ok();
+    }
+
+    fn skipSpace(borrow mut this) {
+        let t = this.text.bytes();
+        while (this.at < t.length && isSpace(t[this.at])) {
+            this.at += 1;
+        }
+    }
+
+    /// A zone's name: components of letters, digits, `_`, `.`, `+` and `-`, each starting with a letter, `_` or
+    /// `.`, joined by `/`.
+    fn zoneName(borrow mut this) -> Result<void, TimeError> {
+        let t = this.text.bytes();
+        let start = this.at;
+        loop {
+            if (this.at >= t.length) {
+                return Err(TimeError.BadText);
+            }
+            let c = t[this.at];
+            let first = c == '_' as u8 || c == '.' as u8 || (lower(c) >= 0x61 && lower(c) <= 0x7A);
+            if (!first) {
+                return Err(TimeError.BadText);
+            }
+            this.at += 1;
+            while (this.at < t.length) {
+                let d = t[this.at];
+                let ok = d == '_' as u8 || d == '.' as u8 || d == '+' as u8 || d == '-' as u8 || isDigit(d) ||
+                    (lower(d) >= 0x61 && lower(d) <= 0x7A);
+                if (!ok) {
+                    break;
+                }
+                this.at += 1;
+            }
+            if (this.at < t.length && t[this.at] == '/' as u8) {
+                this.at += 1;
+                continue;
+            }
+            break;
+        }
+        this.fields.zone = Some(oom(String.from(this.text[start..this.at]))?);
+        return Ok();
+    }
+
+    /// Reads `pattern`; the text must be used up.
+    fn run(borrow mut this, pattern: StringView) -> Result<void, TimeError> {
+        let p = pattern.bytes();
+        let t = this.text.bytes();
+        var i: usize = 0;
+        while (i < p.length) {
+            let c = p[i];
+            if (c != '%' as u8) {
+                if (isSpace(c)) {
+                    this.skipSpace();
+                } else {
+                    this.literal(c)?;
+                }
+                i += 1;
+                continue;
+            }
+            i += 1;
+            if (i >= p.length) {
+                return Err(TimeError.BadPattern);
+            }
+            // Flags and a width, which only change the most digits a number may have.
+            var flag: u8 = 0;
+            if (p[i] == '-' as u8 || p[i] == '_' as u8 || p[i] == '0' as u8 || p[i] == '^' as u8 ||
+                p[i] == '#' as u8) {
+                flag = p[i];
+                i += 1;
+            }
+            var width: usize = 0;
+            while (i < p.length && isDigit(p[i])) {
+                width = width * 10 + ((p[i] - 0x30) as usize);
+                if (width > 99) {
+                    return Err(TimeError.BadPattern);
+                }
+                i += 1;
+            }
+            var colons: usize = 0;
+            while (i < p.length && p[i] == ':' as u8) {
+                colons += 1;
+                i += 1;
+            }
+            if (i >= p.length) {
+                return Err(TimeError.BadPattern);
+            }
+            let d = p[i];
+            i += 1;
+            if (d == '.' as u8) {
+                // `%.f`: a `.` and a fraction, or nothing.
+                while (i < p.length && isDigit(p[i])) {
+                    i += 1;
+                }
+                if (i >= p.length || p[i] != 'f' as u8) {
+                    return Err(TimeError.BadPattern);
+                }
+                i += 1;
+                if (this.at < t.length && t[this.at] == '.' as u8) {
+                    this.at += 1;
+                    this.fraction()?;
+                }
+                continue;
+            }
+            if (d == 'Z' as u8) {
+                // An abbreviation names no zone (CST is three of them).
+                return Err(TimeError.BadPattern);
+            }
+            if (this.at >= t.length && d != 'n' as u8 && d != 't' as u8) {
+                return Err(TimeError.BadText);
+            }
+            let padded = flag != '-' as u8 && flag != '_' as u8;
+            let w2: usize = if (padded && width > 2) width else 2;
+            let w3: usize = if (padded && width > 3) width else 3;
+            let w4: usize = if (padded && width > 4) width else 4;
+            match (d) {
+                0x25 => { this.literal('%' as u8)?; } // %
+                0x59 => {                             // Y
+                    let s = this.sign();
+                    this.fields.year = Some(s * this.ranged(w4, 0, 9999)?);
+                }
+                0x79 => { // y
+                    let y = this.ranged(w2, 0, 99)?;
+                    this.fields.year = Some(if (y <= 68) y + 2000 else y + 1900);
+                }
+                0x6D => { this.fields.month = Some(this.ranged(w2, 1, 12)?); }       // m
+                0x64 | 0x65 => { this.fields.day = Some(this.ranged(w2, 1, 31)?); }  // d e
+                0x6A => { this.fields.dayOfYear = Some(this.ranged(w3, 1, 366)?); }  // j
+                0x48 | 0x6B => { this.fields.hour = Some(this.ranged(w2, 0, 23)?); } // H k
+                0x49 | 0x6C => { this.fields.hour = Some(this.ranged(w2, 1, 12)?); } // I l
+                0x4D => { this.fields.minute = Some(this.ranged(w2, 0, 59)?); }      // M
+                0x53 => {                                                            // S
+                    let s = this.ranged(w2, 0, 60)?;
+                    this.fields.second = Some(if (s == 60) 59 else s);
+                }
+                0x66 => { this.fraction()?; } // f
+                0x70 | 0x50 => {              // p P
+                    if (startsFolded(t, this.at, "am")) {
+                        this.fields.pm = Some(false);
+                    } else if (startsFolded(t, this.at, "pm")) {
+                        this.fields.pm = Some(true);
+                    } else {
+                        return Err(TimeError.BadText);
+                    }
+                    this.at += 2;
+                }
+                0x61 => { this.fields.weekday = Some(truncate<u32>(this.choice(WEEKDAYS[..], 3)?)); }        // a
+                0x41 => { this.fields.weekday = Some(truncate<u32>(this.choice(WEEKDAYS[..], 0)?)); }        // A
+                0x62 | 0x68 => { this.fields.month = Some(truncate<i64>(this.choice(MONTHS[..], 3)? + 1)); } // b h
+                0x42 => { this.fields.month = Some(truncate<i64>(this.choice(MONTHS[..], 0)? + 1)); }        // B
+                0x75 => {                                                                                    // u
+                    let n = this.ranged(1, 1, 7)?;
+                    this.fields.weekday = Some(truncate<u32>(n % 7));
+                }
+                0x77 => { this.fields.weekday = Some(truncate<u32>(this.ranged(1, 0, 6)?)); } // w
+                0x46 => { this.run("%Y-%m-%d")?; }                                            // F
+                0x54 => { this.run("%H:%M:%S")?; }                                            // T
+                0x52 => { this.run("%H:%M")?; }                                               // R
+                0x44 => { this.run("%m/%d/%y")?; }                                            // D
+                0x6E | 0x74 => { this.skipSpace(); }                                          // n t
+                0x7A => {                                                                     // z
+                    if (colons > 1) {
+                        return Err(TimeError.BadPattern);
+                    }
+                    this.offset(colons)?;
+                }
+                0x51 => { // Q
+                    if (colons > 1) {
+                        return Err(TimeError.BadPattern);
+                    }
+                    if (t[this.at] == '+' as u8 || t[this.at] == '-' as u8) {
+                        this.offset(colons)?;
+                    } else {
+                        this.zoneName()?;
+                    }
+                }
+                0x73 => { // s
+                    let s = this.sign();
+                    let n = this.number(19)?;
+                    this.fields.timestamp = Some(s * n);
+                }
+                _ => { return Err(TimeError.BadPattern); }
+            }
+        }
+        return Ok();
+    }
+}
+
+fn read(pattern: StringView, text: StringView) -> Result<Fields, TimeError> {
+    var r = Reader {
+        text: text,
+        at: 0,
+        fields: Fields {
+            year: null,
+            month: null,
+            day: null,
+            dayOfYear: null,
+            hour: null,
+            minute: null,
+            second: null,
+            nanos: null,
+            pm: null,
+            weekday: null,
+            offset: null,
+            zone: null,
+            timestamp: null,
+        },
+    };
+    r.run(pattern)?;
+    if (r.at != text.length) {
+        return Err(TimeError.BadText);
+    }
+    return Ok(r.fields);
+}
+
+fn toDate(f: borrow Fields) -> Result<Date, TimeError> {
+    let year = f.year ?? { return Err(TimeError.BadText); };
+    var date = Date.of(0, 1, 1)!;
+    match (f.month, f.day) {
+        (Some(m), Some(d)) => {
+            date = Date.of(truncate<i32>(year), truncate<u32>(m), truncate<u32>(d)) ?? {
+                return Err(TimeError.BadText);
+            };
+        }
+        _ => {
+            let doy = f.dayOfYear ?? { return Err(TimeError.BadText); };
+            let first = Date.of(truncate<i32>(year), 1, 1) ?? { return Err(TimeError.BadText); };
+            let limit: i64 = if (Date.isLeapYear(truncate<i32>(year))) 366 else 365;
+            if (doy > limit) {
+                return Err(TimeError.BadText);
+            }
+            date = first.checkedPlusDays(doy - 1) ?? { return Err(TimeError.BadText); };
+        }
+    }
+    match (f.weekday) {
+        Some(w) => {
+            if (date.weekday().daysFromSunday() != w) {
+                return Err(TimeError.BadText);
+            }
+        }
+        null => {}
+    }
+    return Ok(date);
+}
+
+fn toTime(f: borrow Fields) -> Result<TimeOfDay, TimeError> {
+    let raw = f.hour ?? {
+        if (f.minute.isSome() || f.second.isSome() || f.nanos.isSome()) {
+            return Err(TimeError.BadText);
+        }
+        return Ok(TimeOfDay.midnight());
+    };
+    let hour = match (f.pm) {
+        Some(true) => raw % 12 + 12,
+        Some(false) => raw % 12,
+        null => raw,
+    };
+    let minute = f.minute ?? {
+        if (f.second.isSome() || f.nanos.isSome()) {
+            return Err(TimeError.BadText);
+        }
+        0
+    };
+    let second = f.second ?? {
+        if (f.nanos.isSome()) {
+            return Err(TimeError.BadText);
+        }
+        0
+    };
+    let nanos = f.nanos ?? 0;
+    let time = TimeOfDay.ofNanosecond(
+        truncate<u32>(hour),
+        truncate<u32>(minute),
+        truncate<u32>(second),
+        truncate<u32>(nanos),
+    ) ??
+        { return Err(TimeError.BadText); };
+    return Ok(time);
+}
+
+/// Reading text by a pattern of ADR 0390's `strftime` directives, as Jiff's `strptime`: the whole text must match;
+/// a number may have leading whitespace and up to its directive's width in digits (`%Y` 4 with a sign, `%j` 3, `%s`
+/// 19, `%u` and `%w` 1, the rest 2), at least one; names (`%a %A %b %B %p`) match without case; a space in the
+/// pattern matches any amount of whitespace; `%S` of 60 reads as 59; `%y` of 68 or less is 20xx, else 19xx. `%Q`
+/// reads a zone's name, or an offset when it starts with a sign; `%.f` an optional `.` and fraction; `%Z` is refused (`BadPattern`), since an
+/// abbreviation does not name one zone.
+public struct Parse {
+    /// A date (`%Y`, `%m`, `%d`, or `%j`; a weekday given must agree).
+    public fn date(pattern: StringView, text: StringView) -> Result<Date, TimeError> {
+        let f = read(pattern, text)?;
+        return toDate(borrow f);
+    }
+
+    /// A time of day (midnight when no hour is read).
+    public fn time(pattern: StringView, text: StringView) -> Result<TimeOfDay, TimeError> {
+        let f = read(pattern, text)?;
+        return toTime(borrow f);
+    }
+
+    /// A civil date and time.
+    public fn dateTime(pattern: StringView, text: StringView) -> Result<DateTime, TimeError> {
+        let f = read(pattern, text)?;
+        return Ok(DateTime.of(toDate(borrow f)?, toTime(borrow f)?));
+    }
+
+    /// A date and time at an offset (`%z`, `%:z` or `%Q` with an offset), or an instant (`%s`) at the offset read
+    /// or UTC.
+    public fn offsetDateTime(pattern: StringView, text: StringView) -> Result<OffsetDateTime, TimeError> {
+        let f = read(pattern, text)?;
+        match (f.timestamp) {
+            Some(s) => {
+                let x = OffsetDateTime.fromUnix(s, 0, f.offset ?? 0) ?? { return Err(TimeError.OutOfRange); };
+                return Ok(x);
+            }
+            null => {}
+        }
+        let offset = f.offset ?? { return Err(TimeError.BadText); };
+        let local = DateTime.of(toDate(borrow f)?, toTime(borrow f)?);
+        let x = OffsetDateTime.of(local, offset) ?? { return Err(TimeError.OutOfRange); };
+        return Ok(x);
+    }
+
+    /// A zoned time: in the zone `%Q` names (the civil time resolved `compatible`, or, with an offset too, at that
+    /// offset if the zone has it then, else `BadText`), or at a fixed offset, or `%s` in UTC.
+    public fn zoned(pattern: StringView, text: StringView) -> Result<Zoned, TimeError> {
+        let f = read(pattern, text)?;
+        let zone = match (f.zone.asBorrow()) {
+            Some(name) => TzZone.named(name.view())?,
+            null => match (f.offset) {
+                Some(o) => TzZone.fixed(o)?,
+                null => {
+                    if (f.timestamp.isNull()) {
+                        return Err(TimeError.BadText);
+                    }
+                    TzZone.named("UTC")?
+                }
+            },
+        };
+        match (f.timestamp) {
+            Some(s) => {
+                let z = Zoned.of(UnixTime { seconds: s, nanoseconds: 0 }, zone)?;
+                match (f.offset) {
+                    Some(o) => {
+                        if (o != z.offsetSeconds()) {
+                            return Err(TimeError.BadText);
+                        }
+                    }
+                    null => {}
+                }
+                return Ok(z);
+            }
+            null => {}
+        }
+        let local = DateTime.of(toDate(borrow f)?, toTime(borrow f)?);
+        match (f.offset) {
+            Some(o) => {
+                let at = UnixTime {
+                    seconds: local.secondsSinceEpochAsUtc() - (o as i64),
+                    nanoseconds: local.time.nanosecond(),
+                };
+                if (zone.offsetAt(at) != o) {
+                    return Err(TimeError.BadText);
+                }
+                return Zoned.of(at, zone);
+            }
+            null => {}
+        }
+        return Zoned.fromDateTime(local, zone);
+    }
+}

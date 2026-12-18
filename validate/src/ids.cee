@@ -1,0 +1,176 @@
+// UUIDs (RFC 9562) and ULIDs, read as the Rust crates `uuid` 1.29.3 and `ulid` 1.2.1 read them, and made new.
+
+const CROCKFORD: StringView = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+
+fn hexDigitValue(b: u8) -> u8? {
+    if (b >= '0' && b <= '9') {
+        return Some(b - '0');
+    }
+    if (b >= 'a' && b <= 'f') {
+        return Some(b - 'a' + 10);
+    }
+    if (b >= 'A' && b <= 'F') {
+        return Some(b - 'A' + 10);
+    }
+    return null;
+}
+
+/// A UUID.
+public struct Uuid {
+    public bytes: [u8; 16];
+
+    /// The forms `uuid`'s `try_parse` reads: hyphenated (`550e8400-e29b-41d4-a716-446655440000`), simple (32 hex
+    /// digits), braced (`{…}`) and URN (`urn:uuid:…`); hex digits in either case.
+    public fn parse(text: StringView) -> Uuid? {
+        var body = text;
+        if (text.length == 38 && text.startsWith("{") && text.endsWith("}")) {
+            body = text[1..37];
+        } else if (text.length == 45 && text.startsWith("urn:uuid:")) {
+            body = text[9..];
+        }
+        let b = body.bytes();
+        var bytes = [0u8; 16];
+        var nibbles: usize = 0;
+        if (b.length == 32) {
+            for (c in b) {
+                let v = hexDigitValue(c) ?? { return null; };
+                bytes[nibbles / 2] = bytes[nibbles / 2] << 4 | v;
+                nibbles += 1;
+            }
+            return Some(Uuid { bytes: bytes });
+        }
+        if (b.length != 36) {
+            return null;
+        }
+        for (i in 0..36) {
+            if (i == 8 || i == 13 || i == 18 || i == 23) {
+                if (b[i] != '-') {
+                    return null;
+                }
+                continue;
+            }
+            let v = hexDigitValue(b[i]) ?? { return null; };
+            bytes[nibbles / 2] = bytes[nibbles / 2] << 4 | v;
+            nibbles += 1;
+        }
+        return Some(Uuid { bytes: bytes });
+    }
+
+    /// Laravel for Rust's `uuid` rule: the hyphenated form, and for a `version` 1 to 8 that version with RFC 9562's
+    /// variant; version 0 is the nil UUID.
+    public fn isValid(text: StringView, version: u8?) -> bool {
+        if (text.length != 36) {
+            return false;
+        }
+        let u = Uuid.parse(text) ?? { return false; };
+        return match (version) {
+            null => true,
+            Some(0) => u.isNil(),
+            Some(v) => v >= 1 && v <= 8 && u.isRfcVariant() && u.version() == v,
+        };
+    }
+
+    /// The version, the high four bits of the seventh byte.
+    public fn version(borrow this) -> u8 => this.bytes[6] >> 4;
+
+    /// Whether the variant is RFC 9562's (`10` in the top bits of the ninth byte).
+    public fn isRfcVariant(borrow this) -> bool => this.bytes[8] & 0xC0 == 0x80;
+
+    public fn isNil(borrow this) -> bool {
+        for (b in this.bytes[..]) {
+            if (b != 0) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /// A random UUID, version 4, from lib/std's `Random`.
+    public fn v4() -> Result<Uuid, IoError> {
+        var bytes = [0u8; 16];
+        Random.fill(mut bytes[..])?;
+        bytes[6] = bytes[6] & 0x0F | 0x40;
+        bytes[8] = bytes[8] & 0x3F | 0x80;
+        return Ok(Uuid { bytes: bytes });
+    }
+
+    /// A version 7 UUID: the milliseconds since 1970 in the first 48 bits, then random bits.
+    public fn v7(millis: u64) -> Result<Uuid, IoError> {
+        var bytes = [0u8; 16];
+        Random.fill(mut bytes[..])?;
+        for (k in 0..6) {
+            bytes[k] = truncate<u8>(millis >> truncate<u32>(8 * (5 - k)));
+        }
+        bytes[6] = bytes[6] & 0x0F | 0x70;
+        bytes[8] = bytes[8] & 0x3F | 0x80;
+        return Ok(Uuid { bytes: bytes });
+    }
+
+    /// The hyphenated form in lower case.
+    public fn toString(borrow this) -> Result<String, AllocError> {
+        var s = String.create();
+        for (k in 0..16) {
+            if (k == 4 || k == 6 || k == 8 || k == 10) {
+                s.append("-")?;
+            }
+            s.appendHex(this.bytes[k] as u64, 2, false)?;
+        }
+        return Ok(s);
+    }
+}
+
+/// A ULID: a 48-bit time in milliseconds and 80 random bits, written in 26 characters of Crockford's base 32.
+public struct Ulid {
+    public high: u64;
+    public low: u64;
+
+    /// 26 characters of Crockford's alphabet in either case (no I, L, O or U), the first at most `7` so that the
+    /// value fits 128 bits (Laravel for Rust's `ulid` rule).
+    public fn parse(text: StringView) -> Ulid? {
+        let b = text.bytes();
+        if (b.length != 26 || b[0] < '0' || b[0] > '7') {
+            return null;
+        }
+        var high: u64 = 0;
+        var low: u64 = 0;
+        for (c in b) {
+            let upper = if (c >= 'a' && c <= 'z') c - 32 else c;
+            let v = CROCKFORD.indexOfByte(upper) ?? { return null; };
+            high = high << 5 | low >> 59;
+            low = low << 5 | v as u64;
+        }
+        return Some(Ulid { high: high, low: low });
+    }
+
+    public fn isValid(text: StringView) -> bool => Ulid.parse(text).isSome();
+
+    /// The time part, in milliseconds since 1970.
+    public fn millis(borrow this) -> u64 => this.high >> 16;
+
+    /// A new ULID for `millis`, its 80 other bits random.
+    public fn create(millis: u64) -> Result<Ulid, IoError> {
+        var bytes = [0u8; 10];
+        Random.fill(mut bytes[..])?;
+        let high = (millis & 0xFFFF_FFFF_FFFF) << 16 | (bytes[0] as u64) << 8 | bytes[1] as u64;
+        var low: u64 = 0;
+        for (k in 2..10) {
+            low = low << 8 | bytes[k] as u64;
+        }
+        return Ok(Ulid { high: high, low: low });
+    }
+
+    /// The 26 characters, in upper case.
+    public fn toString(borrow this) -> Result<String, AllocError> {
+        var s = String.create();
+        let alphabet = CROCKFORD.bytes();
+        for (k in 0..26) {
+            let shift = truncate<u32>(5 * (25 - k));
+            let v =
+                if (shift >= 64) this.high >> (shift - 64)
+                    else if (shift > 59) (this.low >> shift | this.high << (64 - shift))
+                    else this.low >> shift;
+            let _ = s.appendChar(alphabet[truncate<usize>(v & 31)] as u32)?;
+        }
+        return Ok(s);
+    }
+}

@@ -1,0 +1,8 @@
+[package]
+name = "time"
+version = "0.1.0"
+kind = "library"
+tests = ["tests"]
+ceesafec = ">=0.95.108" # ADR 0390: lib/core's civil types and lib/std's TimeZone
+
+[dependencies]

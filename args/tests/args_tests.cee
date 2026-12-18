@@ -1,0 +1,412 @@
+// The table in cases.txt, which tools/oracle computed with clap 4.6.10 and shlex 2.0.1 from cases.in and the
+// commands in declarations.txt; and the parts of the API the table does not reach.
+
+/// A declaration from declarations.txt: its `command` or `sub` line, its `arg` and `opt` lines, its subcommands.
+struct Decl {
+    header: Vector<String>;
+    args: Vector<Vector<String>>;
+    subs: Vector<Decl>;
+}
+
+fn words(line: StringView) -> Vector<String> => Shell.split(line)! ?? Vector<String>.create();
+
+fn attr<region r>(tokens: borrow(r) Vector<String>, key: StringView) -> StringView<r>? {
+    for (k in 2..tokens.length) {
+        let t = tokens[k].view();
+        if (t.startsWith(key) && t.length > key.length && t[key.length] == '=') {
+            return Some(t[key.length + 1..]);
+        }
+    }
+    return null;
+}
+
+fn has(tokens: borrow Vector<String>, key: StringView) -> bool {
+    for (k in 2..tokens.length) {
+        if (tokens[k].view() == key) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn addSubAt(d: borrow mut Decl, path: Slice<String>, sub: Decl) {
+    if (path.length == 0) {
+        d.subs.push(sub)!;
+        return;
+    }
+    for (k in 0..d.subs.length) {
+        if (d.subs[k].header[1].view() == path[0].view()) {
+            addSubAt(mut d.subs[k], path[1..], sub);
+            return;
+        }
+    }
+}
+
+fn addArgAt(d: borrow mut Decl, path: Slice<String>, tokens: Vector<String>) {
+    if (path.length == 0) {
+        d.args.push(tokens)!;
+        return;
+    }
+    for (k in 0..d.subs.length) {
+        if (d.subs[k].header[1].view() == path[0].view()) {
+            addArgAt(mut d.subs[k], path[1..], tokens);
+            return;
+        }
+    }
+}
+
+fn loadDecls() -> Vector<Decl> {
+    var decls = Vector<Decl>.create();
+    var path = Vector<String>.create();
+    for (raw in embedText("declarations.txt").split("\n")) {
+        let line = raw.trim();
+        if (line.length == 0 || line.startsWith("#")) {
+            continue;
+        }
+        let tokens = words(line);
+        let kind = String.from(tokens[0].view())!;
+        if (kind.view() == "command") {
+            decls.push(Decl { header: tokens, args: Vector<Vector<String>>.create(), subs: Vector<Decl>.create() })!;
+            path.clear();
+        } else if (kind.view() == "sub") {
+            var parent = Vector<String>.create();
+            for (part in tokens[1].view().split("/")) {
+                if (part != ".") {
+                    parent.push(String.from(part)!)!;
+                }
+            }
+            // The sub's header is `sub NAME ABOUT …` without the parent path.
+            var header = Vector<String>.create();
+            for (k in 0..tokens.length) {
+                if (k != 1) {
+                    header.push(String.from(tokens[k].view())!)!;
+                }
+            }
+            path.clear();
+            for (k in 0..parent.length) {
+                path.push(String.from(parent[k].view())!)!;
+            }
+            path.push(String.from(header[1].view())!)!;
+            let sub = Decl { header: header, args: Vector<Vector<String>>.create(), subs: Vector<Decl>.create() };
+            addSubAt(mut decls[decls.length - 1], parent[..], sub);
+        } else {
+            addArgAt(mut decls[decls.length - 1], path[..], tokens);
+        }
+    }
+    return decls;
+}
+
+fn buildArg(tokens: borrow Vector<String>) -> Arg {
+    let option = tokens[0].view() == "opt";
+    var a = Arg.named(tokens[1].view());
+    match (attr(tokens, "long")) {
+        Some(l) => { a = a.long(l); }
+        null => {}
+    }
+    match (attr(tokens, "short")) {
+        Some(s) => { a = a.short(s[0]); }
+        null => {}
+    }
+    if (has(tokens, "flag")) {
+        a = a.flag();
+    }
+    if (has(tokens, "count")) {
+        a = a.count();
+    }
+    if (has(tokens, "many")) {
+        a = a.many();
+    }
+    if (has(tokens, "trailing")) {
+        a = a.trailing();
+    }
+    for (k in 2..tokens.length) {
+        let t = tokens[k].view();
+        if (t.startsWith("alias=")) {
+            a = a.alias(t[6..]);
+        } else if (t.startsWith("requires=")) {
+            a = a.requires(t[9..]);
+        } else if (t.startsWith("conflicts=")) {
+            a = a.conflictsWith(t[10..]);
+        }
+    }
+    if (has(tokens, "required")) {
+        a = a.required();
+    }
+    match (attr(tokens, "default")) {
+        Some(v) => { a = a.defaultValue(v); }
+        null => {}
+    }
+    match (attr(tokens, "value")) {
+        Some(v) => { a = a.valueName(v); }
+        null => {}
+    }
+    match (attr(tokens, "choices")) {
+        Some(v) => {
+            var list = Vector<StringView>.create();
+            for (c in v.split(",")) {
+                list.push(c)!;
+            }
+            a = a.choices(list[..]);
+        }
+        null => {}
+    }
+    match (attr(tokens, "env")) {
+        Some(v) => { a = a.env(v); }
+        null => {}
+    }
+    if (has(tokens, "hidden")) {
+        a = a.hidden();
+    }
+    if (has(tokens, "global")) {
+        a = a.global();
+    }
+    match (attr(tokens, "help")) {
+        Some(v) => { a = a.help(v); }
+        null => {}
+    }
+    let _ = option;
+    return a;
+}
+
+fn build(d: borrow Decl) -> Command {
+    var c = Command.create(d.header[1].view(), d.header[2].view())!;
+    match (attr(borrow d.header, "version")) {
+        Some(v) => { c.version(v)!; }
+        null => {}
+    }
+    for (k in 0..d.args.length) {
+        let a = buildArg(borrow d.args[k]);
+        if (d.args[k][0].view() == "opt") {
+            c.option(a)!;
+        } else {
+            c.argument(a)!;
+        }
+    }
+    for (k in 0..d.subs.length) {
+        c.subcommand(build(borrow d.subs[k]))!;
+    }
+    return c;
+}
+
+/// clap's name for the kind of `e`, as the oracle prints it.
+fn clapKind(e: borrow ArgError) -> StringView => match (e.errorKind()) {
+    ArgErrorKind.Unknown => if (e.describe().startsWith("error: unrecognized subcommand")) "InvalidSubcommand" else "UnknownArgument",
+    ArgErrorKind.MissingValue => "InvalidValue",
+    ArgErrorKind.NotAChoice => "InvalidValue",
+    ArgErrorKind.MissingRequired => "MissingRequiredArgument",
+    ArgErrorKind.Conflict => "ArgumentConflict",
+    ArgErrorKind.UnexpectedValue => "TooManyValues",
+    ArgErrorKind.Help => "DisplayHelp",
+    ArgErrorKind.Version => "DisplayVersion",
+    ArgErrorKind.Invalid => "ValueValidation",
+    ArgErrorKind.Alloc => "Alloc",
+};
+
+/// What the oracle prints for one case line.
+fn runCase(decls: borrow Vector<Decl>, line: StringView, out: borrow mut String) {
+    let bar = line.indexOf(" |") ?? { return; };
+    let head = line[..bar];
+    var rest = line[bar + 2..];
+    if (rest.startsWith(" ")) {
+        rest = rest[1..];
+    }
+    if (head == "shlex") {
+        match (Shell.split(rest)!) {
+            Some(list) => {
+                for (k in 0..list.length) {
+                    out.append("[")!;
+                    out.append(list[k].view())!;
+                    out.append("]\n")!;
+                }
+            }
+            null => { out.append("error\n")!; }
+        }
+        return;
+    }
+    let space = head.indexOf(" ")!;
+    let name = head[..space];
+    let width = head[space + 1..].parseInt<usize>()!;
+    for (k in 0..decls.length) {
+        if (decls[k].header[1].view() != name) {
+            continue;
+        }
+        var c = build(borrow decls[k]);
+        c.setWidth(width);
+        c.environment("ARGS_DATABASE", "pgsql")!;
+        let list = Shell.split(rest)!!;
+        var argv = Vector<StringView>.create();
+        for (j in 0..list.length) {
+            argv.push(list[j].view())!;
+        }
+        match (c.parse(argv[..])) {
+            Ok(m) => {
+                out.append("ok\n")!;
+                m.describe(out, "")!;
+            }
+            Err(e) => {
+                out.append("error ")!;
+                out.append(clapKind(borrow e))!;
+                out.append("\n")!;
+                out.append(e.describe())!;
+                if (!e.describe().endsWith("\n")) {
+                    out.append("\n")!;
+                }
+            }
+        }
+        return;
+    }
+}
+
+@test
+fn table() -> Result<void, TestFailure> {
+    let decls = loadDecls();
+    let expected = embedText("cases.txt");
+    var count: u64 = 0;
+    var failures: u64 = 0;
+    var rest = expected;
+    while (rest.startsWith("### ")) {
+        let lineEnd = rest.indexOf("\n")!;
+        let line = rest[4..lineEnd];
+        let next = rest[lineEnd + 1..].indexOf("\n### ");
+        let blockEnd = if (rest[lineEnd + 1..].startsWith("### ")) lineEnd + 1 else match (next) {
+            Some(n) => lineEnd + 1 + n + 1,
+            null => rest.length,
+        };
+        let want = rest[lineEnd + 1..blockEnd];
+        rest = rest[blockEnd..];
+        count += 1;
+        var got = String.create();
+        runCase(borrow decls, line, mut got);
+        if (got.view() != want) {
+            failures += 1;
+            if (failures <= 12) {
+                let shown = got.view();
+                Console.writeLine($"### {line}\n--- got\n{shown}--- want\n{want}");
+            }
+        }
+    }
+    Check.isTrue(count > 350, "the table has its cases")?;
+    return Check.equalU64(0, failures);
+}
+
+@test
+fn typedValues() -> Result<void, TestFailure> {
+    var c = Command.create("serve", "Serve")!;
+    c.option(Arg.named("port").short('p').defaultValue("8000"))!;
+    c.option(Arg.named("ratio"))!;
+    c.option(Arg.named("small"))!;
+    c.option(Arg.named("verbose").short('v').count())!;
+    let m = c.parse(["-p", "9000", "--ratio", "0.5", "-vv", "--small", "300"][..])!;
+    Check.equalI64(9000, m.parse<i64>("port")!!)?;
+    Check.isTrue(m.parse<f64>("ratio")!! == 0.5, "ratio is 0.5")?;
+    Check.equalU64(2, m.count("verbose") as u64)?;
+    Check.isTrue(m.isPresent("port"), "port was given")?;
+    Check.isTrue(m.parse<i64>("missing")!.isNull(), "an argument nobody declared has no value")?;
+    let e = m.parse<u8>("small").err()!;
+    Check.isTrue(e.errorKind() == ArgErrorKind.Invalid, "300 is no u8")?;
+    Check.equalText(
+        "error: invalid value '300' for '--small <small>': number too large to fit in target type\n\nFor more information, try '--help'.\n",
+        e.describe(),
+    )?;
+    let d = c.parse([][..])!;
+    Check.isTrue(!d.isPresent("port"), "a default is not given")?;
+    Check.equalU64(8000, d.parse<u64>("port")!! as u64)?;
+    let n = c.parse(["--ratio", "x"][..])!;
+    Check.equalText(
+        "error: invalid value 'x' for '--ratio <ratio>': invalid float literal\n\nFor more information, try '--help'.\n",
+        n.parse<f64>("ratio").err()!.describe(),
+    )?;
+    let neg = c.parse(["-p", "-1"][..])!;
+    Check.equalText(
+        "error: invalid value '-1' for '--port <port>': invalid digit found in string\n\nFor more information, try '--help'.\n",
+        neg.parse<u32>("port").err()!.describe(),
+    )?;
+    return Check.equalI64(-1, neg.parse<i32>("port")!! as i64);
+}
+
+@test
+fn subcommandsAndValues() -> Result<void, TestFailure> {
+    var git = Command.create("git", "A version control system")!;
+    git.option(Arg.named("verbose").short('v').count().global())!;
+    var remote = Command.create("remote", "Manage remotes")!;
+    var add = Command.create("add", "Add a remote")!;
+    add.argument(Arg.named("name").required())!;
+    add.option(Arg.named("track").short('t').many())!;
+    remote.subcommand(add)!;
+    git.subcommand(remote)!;
+    let m = git.parse(["remote", "-v", "add", "origin", "-t", "main", "-t", "dev"][..])!;
+    Check.equalText("remote", m.subcommandName()!)?;
+    let r = m.subcommand();
+    let a = r.subcommand();
+    Check.equalText("add", r.subcommandName()!)?;
+    Check.equalText("origin", a.value("name")!)?;
+    let tracks = a.values("track")!;
+    Check.equalU64(2, tracks.length as u64)?;
+    Check.equalText("dev", tracks[1])?;
+    Check.equalU64(1, m.count("verbose") as u64)?;
+    return Check.equalU64(1, a.count("verbose") as u64);
+}
+
+@test
+fn includeSharesArguments() -> Result<void, TestFailure> {
+    var group = Command.create("", "")!;
+    group.option(Arg.named("database").help("The database connection to use"))!;
+    group.option(Arg.named("force").flag())!;
+    var c = Command.create("migrate", "Run the database migrations")!;
+    c.include(borrow group)!;
+    c.option(Arg.named("step").flag())!;
+    let m = c.parse(["--force", "--database", "x"][..])!;
+    Check.isTrue(m.flag("force"), "force is shared")?;
+    Check.equalText("x", m.value("database")!)?;
+    let help = c.help()!;
+    return Check.isTrue(help.view().contains("--database <database>  The database connection to use"), "help lists it");
+}
+
+@test
+fn helpAndVersionAreKinds() -> Result<void, TestFailure> {
+    var c = Command.create("about", "Display basic information")!;
+    c.version("11.0.0")!;
+    let h = c.parse(["--help"][..]).err()!;
+    Check.isTrue(h.isDisplay(), "help is shown, not an error")?;
+    Check.equalText(c.help()!.view(), h.describe())?;
+    let v = c.parse(["-V"][..]).err()!;
+    Check.isTrue(v.errorKind() == ArgErrorKind.Version, "-V asks for the version")?;
+    Check.equalText("about 11.0.0\n", v.describe())?;
+    let u = c.parse(["--x"][..]).err()!;
+    return Check.isTrue(!u.isDisplay(), "an unknown option is an error");
+}
+
+@test
+fn readsTheEnvironmentGiven() -> Result<void, TestFailure> {
+    var c = Command.create("migrate", "Run")!;
+    c.option(Arg.named("database").env("ARGS_TEST_DB").defaultValue("sqlite"))!;
+    let plain = c.parse([][..])!;
+    Check.equalText("sqlite", plain.value("database")!)?;
+    c.environment("ARGS_TEST_DB", "mysql")!;
+    let m = c.parse([][..])!;
+    Check.equalText("mysql", m.value("database")!)?;
+    Check.isTrue(m.isPresent("database"), "a value from the environment counts as given")?;
+    let given = c.parse(["--database", "pgsql"][..])!;
+    return Check.equalText("pgsql", given.value("database")!);
+}
+
+@test
+fn splitsLikeAShell() -> Result<void, TestFailure> {
+    let w = Shell.split("make:model 'Blog Post' -m \"--table=a b\" \\#x # comment")!!;
+    Check.equalU64(5, w.length as u64)?;
+    Check.equalText("Blog Post", w[1].view())?;
+    Check.equalText("--table=a b", w[3].view())?;
+    Check.equalText("#x", w[4].view())?;
+    return Check.isTrue(Shell.split("'open")!.isNull(), "an open quote is an error");
+}
+
+@test
+fn readsUtf8Options() -> Result<void, TestFailure> {
+    var c = Command.create("é", "Ünïcode")!;
+    c.argument(Arg.named("wörter").many())!;
+    c.option(Arg.named("naïve").flag())!;
+    let m = c.parse(["ä", "--naïve", "ö"][..])!;
+    Check.isTrue(m.flag("naïve"), "a flag with a non-ASCII name")?;
+    let e = c.parse(["-ü"][..]).err()!;
+    return Check.isTrue(e.describe().startsWith("error: unexpected argument '-ü' found"), "the whole character is named");
+}

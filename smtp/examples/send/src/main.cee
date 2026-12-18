@@ -1,0 +1,133 @@
+// Sends one sample message, written by `mime`, through `smtp`, and writes the bytes it sent to a file: the program
+// tools/oracle/check.py runs against a real SMTP server (aiosmtpd) to compare what the server received.
+// Usage: send <url> <ca.pem or -> <written-message-file> <recipient>...
+import mime.MailDate;
+import mime.MailMessage;
+import mime.Mailbox;
+import smtp.SmtpClient;
+import smtp.SmtpError;
+import smtp.SmtpOptions;
+import tls.TlsConfig;
+
+fn readFile(path: StringView) -> Vector<u8>? {
+    var file = File.open(path).ok() ?? { return null; };
+    var out = Vector<u8>.create();
+    var buffer = [0u8; 4096];
+    loop {
+        let n = file.read(mut buffer[..]).ok() ?? { return null; };
+        if (n == 0) {
+            return Some(out);
+        }
+        if (out.extend(buffer[0..n]).isErr()) {
+            return null;
+        }
+    }
+}
+
+async fn say(text: StringView) {
+    match (await AsyncConsole.write(text)) {
+        Ok() => {}
+        Err(_) => {}
+    }
+}
+
+async fn sayError(e: borrow SmtpError) {
+    var line = String.create();
+    match (e.describe(mut line)) {
+        Ok() => {}
+        Err(_) => {}
+    }
+    await say("error: ");
+    await say(line.view());
+    await say("\n");
+}
+
+async fn deliver(options: borrow SmtpOptions, m: borrow MailMessage, bytes: Slice<u8>) -> Result<void, SmtpError> {
+    var client = await SmtpClient.connect(options)?;
+    if (client.isSecure()) {
+        await say("tls\n");
+    }
+    let envelope = match (m.envelope()) {
+        Ok(e) => e,
+        Err(_) => { return Ok(); }
+    };
+    // Twice, so that the second goes after RSET on the same connection.
+    for (round in 0..2) {
+        let report = await client.send(envelope, bytes)?;
+        for (i in 0..report.acceptedCount()) {
+            await say("accepted ");
+            await say(report.acceptedRecipient(i));
+            await say("\n");
+        }
+        for (i in 0..report.refusedCount()) {
+            let r = report.refusal(i);
+            await say("refused ");
+            await say(r.recipient());
+            await say(" ");
+            var code = String.create();
+            match (code.appendNumber(r.reason().replyCode())) {
+                Ok() => {}
+                Err(_) => {}
+            }
+            await say(code.view());
+            await say("\n");
+        }
+    }
+    await client.quit()?;
+    return Ok();
+}
+
+fn main() -> i32 {
+    let url = Process.argument(1) ?? "";
+    let ca = Process.argument(2) ?? "";
+    let outPath = Process.argument(3) ?? "";
+    if (outPath.length == 0 || Process.argument(4).isNull()) {
+        Console.writeErrorLine("usage: send <url> <ca.pem or -> <written-message-file> <recipient>...");
+        return 2;
+    }
+    var options = match (SmtpOptions.parse(url)) {
+        Ok(o) => o,
+        Err(_) => {
+            Console.writeErrorLine("bad URL");
+            return 2;
+        }
+    };
+    if (ca != "-") {
+        let pem = readFile(ca) ?? {
+            Console.writeErrorLine("cannot read the CA file");
+            return 2;
+        };
+        var config = TlsConfig.clientWithoutRoots()!;
+        config.trustPem(pem.view())!;
+        options.setTls(config);
+    }
+    options.setTimeouts(5000, 5000, 5000);
+
+    var m = MailMessage.create();
+    m.from(Mailbox.named("Acme Shop", "shop@acme.test")!)!;
+    var k: usize = 4;
+    loop {
+        let to = Process.argument(k) ?? { break; };
+        m.to(Mailbox.address(to)!)!;
+        k += 1;
+    }
+    m.bcc(Mailbox.address("audit@acme.test")!)!;
+    m.subject("Your order has shipped — № 42")!;
+    m.text("Grüße!\n.\n..a line that starts with dots\nTotal: 10 €\n")!;
+    m.html("<p>Grüße!</p>\n<p>Total: <b>10 €</b></p>\n")!;
+    m.attach("Rechnung für März.txt", "text/plain", "one\ntwo\n".bytes())!;
+    m.seed(99);
+    let bytes = m.write(MailDate.at(1797500000, 60))!;
+    var out = File.create(outPath)!;
+    out.write(bytes.view())!;
+
+    match (Async.run(deliver(options, m, bytes.view()))) {
+        Ok() => { return 0; }
+        Err(e) => {
+            var line = String.create();
+            e.describe(mut line)!;
+            Console.writeErrorLine(line.view());
+            return 1;
+        }
+    }
+}

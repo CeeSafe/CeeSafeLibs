@@ -1,0 +1,395 @@
+// The pool against a model driver that counts what it is asked to do, with failures and a clock the tests move.
+
+struct Counters {
+    opened: AtomicU32;
+    closed: AtomicU32;
+    checked: AtomicU32;
+    /// Fail the next N connects, the next N checks.
+    failConnects: AtomicU32;
+    failChecks: AtomicU32;
+    /// Leases held at once, and the most ever.
+    inUse: AtomicU32;
+    mostInUse: AtomicU32;
+}
+
+enum ModelError {
+    Refused,
+}
+
+struct Conn {
+    id: u32;
+    broken: bool;
+    counters: Arc<Counters>;
+
+    drop {
+        let _ = this.counters.get().closed.fetchAdd(1);
+    }
+}
+
+struct Model {
+    counters: Arc<Counters>;
+}
+
+fn takeOne(a: borrow AtomicU32) -> bool {
+    loop {
+        let n = a.load();
+        if (n == 0) {
+            return false;
+        }
+        if (a.compareExchange(n, n - 1).isOk()) {
+            return true;
+        }
+    }
+}
+
+impl PoolManager<Conn, ModelError> for Model {
+    async fn connect(borrow this) -> Result<Conn, ModelError> {
+        let c = this.counters.get();
+        if (takeOne(borrow c.failConnects)) {
+            return Err(ModelError.Refused);
+        }
+        let id = c.opened.fetchAdd(1) + 1;
+        return Ok(Conn { id: id, broken: false, counters: this.counters.clone() });
+    }
+
+    async fn check(borrow this, connection: borrow mut Conn) -> bool {
+        let c = this.counters.get();
+        let _ = c.checked.fetchAdd(1);
+        return !takeOne(borrow c.failChecks);
+    }
+
+    fn reusable(borrow this, connection: borrow Conn) -> bool => !connection.broken;
+}
+
+static NOW: AtomicU64 = AtomicU64.constant(0);
+
+fn fakeNow() -> u64 => NOW.load();
+
+fn counters() -> Arc<Counters> => Arc.create(
+    Counters {
+        opened: AtomicU32.create(0),
+        closed: AtomicU32.create(0),
+        checked: AtomicU32.create(0),
+        failConnects: AtomicU32.create(0),
+        failChecks: AtomicU32.create(0),
+        inUse: AtomicU32.create(0),
+        mostInUse: AtomicU32.create(0),
+    },
+)!;
+
+fn options() -> PoolOptions => PoolOptions.defaults().withClock(fakeNow).withAcquireTimeoutMs(200);
+
+fn poolOf(counts: borrow Arc<Counters>, o: PoolOptions) -> ConnectionPool<Conn, ModelError, Model> {
+    NOW.store(0);
+    return ConnectionPool.create(Model { counters: counts.clone() }, o)!;
+}
+
+fn fail(message: StringView) -> Result<void, TestFailure> => Check.isTrue(false, message);
+
+async fn lazyAndReused() -> Result<void, TestFailure> {
+    let counts = counters();
+    let pool = poolOf(borrow counts, options());
+    Check.equalU64(0, counts.get().opened.load() as u64)?;
+    {
+        Check.isTrue((await pool.get()).isOk(), "first get")?;
+    }
+    match (await pool.get()) {
+        Ok(lease) => {
+            var l = lease;
+            Check.equalU64(1, l.connection().id as u64)?;
+            Check.equalU64(1, pool.status().open as u64)?;
+            Check.equalU64(0, pool.status().idle as u64)?;
+        }
+        Err(_) => { return fail("second get"); }
+    }
+    Check.equalU64(1, counts.get().opened.load() as u64)?;
+    Check.equalU64(1, pool.status().idle as u64)?;
+    Check.equalU64(0, counts.get().closed.load() as u64)?;
+    return Ok();
+}
+
+@test
+fn opensNothingUntilAskedAndReuses() -> Result<void, TestFailure> => Async.run(lazyAndReused());
+
+async fn timesOut() -> Result<void, TestFailure> {
+    let counts = counters();
+    let pool = poolOf(borrow counts, options().withMaxSize(2).withAcquireTimeoutMs(30));
+    let a = await pool.get();
+    let b = await pool.get();
+    Check.isTrue(a.isOk() && b.isOk(), "two leases")?;
+    match (await pool.get()) {
+        Err(PoolError.Timeout) => {}
+        _ => { return fail("a third waits and times out"); }
+    }
+    Check.equalU64(2, counts.get().opened.load() as u64)?;
+    Check.equalU64(0, pool.status().waiting as u64)?;
+    return Ok();
+}
+
+@test
+fn waitsNoLongerThanTheTimeout() -> Result<void, TestFailure> => Async.run(timesOut());
+
+async fn handsOver() -> Result<void, TestFailure> {
+    let counts = counters();
+    let pool = poolOf(borrow counts, options().withMaxSize(1).withAcquireTimeoutMs(5000));
+    var got = false;
+    let held = await pool.get();
+    Check.isTrue(held.isOk(), "first")?;
+    var slot = Vector<Result<Lease<Conn, ModelError, Model>, PoolError<ModelError>>>.create();
+    slot.push(held)!;
+    let r = await Async.scope(AsyncError.Cancelled, (s) => {
+        s.spawn(async () => {
+            match (await pool.get()) {
+                Ok(_) => { got = true; }
+                Err(_) => {}
+            }
+            return Ok();
+        });
+        s.spawn(async () => {
+            let _ = await Timer.sleep(10);
+            let _ = slot.pop();
+            return Ok();
+        });
+    });
+    Check.isTrue(r.isOk(), "scope")?;
+    Check.isTrue(got, "the waiter got the returned connection")?;
+    Check.equalU64(1, counts.get().opened.load() as u64)?;
+    return Ok();
+}
+
+@test
+fn aReturnedConnectionGoesToTheTaskInLine() -> Result<void, TestFailure> => Async.run(handsOver());
+
+async fn worker(pool: borrow ConnectionPool<Conn, ModelError, Model>, counts: borrow Counters) -> Result<void, AsyncError> {
+    match (await pool.get()) {
+        Ok(lease) => {
+            let n = counts.inUse.fetchAdd(1) + 1;
+            loop {
+                let most = counts.mostInUse.load();
+                if (n <= most || counts.mostInUse.compareExchange(most, n).isOk()) {
+                    break;
+                }
+            }
+            let _ = await Timer.sleep(1);
+            let _ = counts.inUse.fetchSub(1);
+            var l = lease;
+            let _ = l.connection();
+        }
+        Err(_) => { let _ = counts.failChecks.fetchAdd(1000); }
+    }
+    return Ok();
+}
+
+async fn many() -> Result<void, TestFailure> {
+    let counts = counters();
+    let pool = poolOf(borrow counts, options().withMaxSize(3).withAcquireTimeoutMs(10000));
+    let c = counts.get();
+    let r = await Async.scope(AsyncError.Cancelled, (s) => {
+        for (i in 0..60u32) {
+            s.spawn(async () => await worker(borrow pool, c));
+        }
+    });
+    Check.isTrue(r.isOk(), "scope")?;
+    Check.equalU64(0, c.failChecks.load() as u64)?;
+    Check.isTrue(c.mostInUse.load() <= 3, "never more than maxSize lent")?;
+    Check.isTrue(c.opened.load() <= 3, "never more than maxSize opened")?;
+    Check.equalU64(0, pool.status().waiting as u64)?;
+    return Ok();
+}
+
+@test
+fn manyTasksShareMaxSizeConnections() -> Result<void, TestFailure> => Async.run(many());
+
+async fn connectFails() -> Result<void, TestFailure> {
+    let counts = counters();
+    let pool = poolOf(borrow counts, options().withMaxSize(1));
+    counts.get().failConnects.store(1);
+    match (await pool.get()) {
+        Err(PoolError.Connect(ModelError.Refused)) => {}
+        _ => { return fail("the driver's error"); }
+    }
+    Check.equalU64(0, pool.status().open as u64)?;
+    Check.isTrue((await pool.get()).isOk(), "the place was freed")?;
+    return Ok();
+}
+
+@test
+fn aFailedConnectFreesItsPlace() -> Result<void, TestFailure> => Async.run(connectFails());
+
+async fn checks() -> Result<void, TestFailure> {
+    let counts = counters();
+    let pool = poolOf(borrow counts, options().withCheckAfterMs(100));
+    let c = counts.get();
+    {
+        let _ = await pool.get();
+    }
+    NOW.store(50);
+    {
+        let _ = await pool.get();
+    }
+    Check.equalU64(0, c.checked.load() as u64)?;
+    NOW.store(200);
+    c.failChecks.store(1);
+    match (await pool.get()) {
+        Ok(lease) => {
+            var l = lease;
+            Check.equalU64(2, l.connection().id as u64)?;
+        }
+        Err(_) => { return fail("a new connection after a failed check"); }
+    }
+    Check.equalU64(1, c.checked.load() as u64)?;
+    Check.equalU64(1, c.closed.load() as u64)?;
+    return Ok();
+}
+
+@test
+fn checksAConnectionIdleTooLong() -> Result<void, TestFailure> => Async.run(checks());
+
+async fn expires() -> Result<void, TestFailure> {
+    let counts = counters();
+    let pool = poolOf(borrow counts, options().withIdleTimeoutMs(Some(1000u64)).withMaxLifetimeMs(Some(5000u64)));
+    let c = counts.get();
+    {
+        let _ = await pool.get();
+    }
+    NOW.store(1500);
+    {
+        let _ = await pool.get();
+    }
+    Check.equalU64(2, c.opened.load() as u64)?;
+    Check.equalU64(1, c.closed.load() as u64)?;
+    {
+        let held = await pool.get();
+        NOW.store(7000);
+        Check.isTrue(held.isOk(), "lent")?;
+    }
+    Check.equalU64(2, c.closed.load() as u64)?;
+    Check.equalU64(0, pool.status().idle as u64)?;
+    Check.equalU64(0, pool.status().open as u64)?;
+    return Ok();
+}
+
+@test
+fn idleAndOldConnectionsAreClosed() -> Result<void, TestFailure> => Async.run(expires());
+
+async fn keepsMinIdle() -> Result<void, TestFailure> {
+    let counts = counters();
+    let pool = poolOf(
+        borrow counts,
+        options().withMaxSize(1).withMinIdle(1).withIdleTimeoutMs(Some(10u64)).withMaxLifetimeMs(null),
+    );
+    {
+        let _ = await pool.get();
+    }
+    NOW.store(1000000);
+    {
+        let _ = await pool.get();
+    }
+    Check.equalU64(1, counts.get().opened.load() as u64)?;
+    return Ok();
+}
+
+@test
+fn minIdleConnectionsStay() -> Result<void, TestFailure> => Async.run(keepsMinIdle());
+
+async fn brokenDiscardDetach() -> Result<void, TestFailure> {
+    let counts = counters();
+    let pool = poolOf(borrow counts, options());
+    let c = counts.get();
+    match (await pool.get()) {
+        Ok(lease) => {
+            var l = lease;
+            let conn = l.connection();
+            conn.broken = true;
+        }
+        Err(_) => { return fail("get"); }
+    }
+    Check.equalU64(1, c.closed.load() as u64)?;
+    match (await pool.get()) {
+        Ok(lease) => { lease.discard(); }
+        Err(_) => { return fail("get"); }
+    }
+    Check.equalU64(2, c.closed.load() as u64)?;
+    match (await pool.get()) {
+        Ok(lease) => {
+            let kept = lease.detach();
+            Check.equalU64(0, pool.status().open as u64)?;
+            Check.equalU64(3, kept.id as u64)?;
+        }
+        Err(_) => { return fail("get"); }
+    }
+    Check.equalU64(0, pool.status().idle as u64)?;
+    return Ok();
+}
+
+@test
+fn brokenDiscardedAndDetachedConnectionsLeave() -> Result<void, TestFailure> => Async.run(brokenDiscardDetach());
+
+async fn closes() -> Result<void, TestFailure> {
+    let counts = counters();
+    let pool = poolOf(borrow counts, options());
+    let c = counts.get();
+    {
+        let _ = await pool.get();
+    }
+    let held = await pool.get();
+    let other = await pool.get();
+    Check.isTrue(held.isOk() && other.isOk(), "lent")?;
+    {
+        let _ = other;
+    }
+    Check.equalU64(1, pool.status().idle as u64)?;
+    pool.close();
+    Check.equalU64(1, c.closed.load() as u64)?;
+    match (await pool.get()) {
+        Err(PoolError.Closed) => {}
+        _ => { return fail("closed"); }
+    }
+    {
+        let _ = held;
+    }
+    Check.equalU64(2, c.closed.load() as u64)?;
+    Check.equalU64(0, pool.status().open as u64)?;
+    return Ok();
+}
+
+@test
+fn closingDropsIdleAndRefuses() -> Result<void, TestFailure> => Async.run(closes());
+
+async fn lineAfterATimeout() -> Result<void, TestFailure> {
+    let counts = counters();
+    let pool = poolOf(borrow counts, options().withMaxSize(1).withAcquireTimeoutMs(20));
+    let held = await pool.get();
+    Check.isTrue(held.isOk(), "held")?;
+    match (await pool.get()) {
+        Err(PoolError.Timeout) => {}
+        _ => { return fail("timeout"); }
+    }
+    {
+        let _ = held;
+    }
+    Check.isTrue((await pool.get()).isOk(), "the next one is served")?;
+    return Ok();
+}
+
+@test
+fn theLineWorksAfterATimeout() -> Result<void, TestFailure> => Async.run(lineAfterATimeout());
+
+async fn manyOnThreads() -> Result<void, TestFailure> {
+    let counts = counters();
+    let pool = poolOf(borrow counts, options().withMaxSize(4).withAcquireTimeoutMs(20000));
+    let c = counts.get();
+    let r = await Async.scope(AsyncError.Cancelled, (s) => {
+        for (i in 0..200u32) {
+            s.spawnSend(async () => await worker(borrow pool, c));
+        }
+    });
+    Check.isTrue(r.isOk(), "scope")?;
+    Check.equalU64(0, c.failChecks.load() as u64)?;
+    Check.isTrue(c.mostInUse.load() <= 4, "never more than maxSize lent")?;
+    Check.isTrue(c.opened.load() <= 4, "never more than maxSize opened")?;
+    return Ok();
+}
+
+@test
+fn tasksOnSeveralThreadsShareThePool() -> Result<void, TestFailure> => Async.runWorkers(4, manyOnThreads());

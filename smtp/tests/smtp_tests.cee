@@ -1,0 +1,808 @@
+// The client against a scripted fake server in the same process, over 127.0.0.1: every exchange of a session is
+// written down as the server's script, and the test compares what the server read and what the client reported.
+// They run natively only (TLS calls C). The certificates are tls's test fixtures (tls/tests/fixtures/generate.sh).
+//
+// A script is one step a line:
+//   `S: text`   the server writes `text` and CRLF; `|` in it starts another line of the same write
+//   `C: line`   the server reads a line and checks it is `line`, or starts with it when `line` ends with `*`
+//   `D`         the server reads the data up to the line `.`
+//   `TLS`       the server starts TLS (after its `220` to STARTTLS)
+//   `CLOSE`     the server drops the connection
+//   `HANG`      the server waits for a line that does not come (until the client gives up)
+// The server's log is every line it read, data lines between `<data>` and `</data>`.
+
+import mime.Envelope;
+import mime.MailMessage;
+import mime.Mailbox;
+import mime.MailDate;
+import tls.TlsConfig;
+import tls.TlsStream;
+
+// ── Fixtures ────────────────────────────────────────────────────────────────────────────────────────────────
+
+fn fixture(name: StringView) -> Vector<u8> {
+    var path = String.create();
+    path.append("tests/fixtures/")!;
+    path.append(name)!;
+    var file = File.open(path.view())!;
+    var out = Vector<u8>.create();
+    var buffer = [0u8; 4096];
+    loop {
+        let n = file.read(mut buffer[..])!;
+        if (n == 0) {
+            break;
+        }
+        out.extend(buffer[0..n])!;
+    }
+    return out;
+}
+
+fn serverTls() -> TlsConfig {
+    let chain = fixture("localhost.pem");
+    let key = fixture("localhost.key");
+    return TlsConfig.server(chain.view(), key.view())!;
+}
+
+fn clientTls() -> TlsConfig {
+    var config = TlsConfig.clientWithoutRoots()!;
+    let ca = fixture("ca.pem");
+    config.trustPem(ca.view())!;
+    return config;
+}
+
+// ── The fake server ─────────────────────────────────────────────────────────────────────────────────────────
+
+async fn startServerTls(wire: borrow mut Wire, config: borrow TlsConfig) -> Result<void, SmtpError> {
+    wire.start = 0;
+    wire.end = 0;
+    let old = replace(mut wire.transport, Transport.Gone);
+    match (old) {
+        Transport.Plain(tcp) => {
+            match (await TlsStream.accept(tcp, config)) {
+                Ok(s) => {
+                    wire.transport = Transport.Secure(s);
+                    return Ok();
+                }
+                Err(e) => { return Err(SmtpError.of(SmtpErrorKind.Tls(e))); }
+            }
+        }
+        _ => { return Err(SmtpError.of(SmtpErrorKind.Protocol)); }
+    }
+}
+
+async fn play(
+    wire: borrow mut Wire,
+    script: StringView,
+    config: borrow TlsConfig,
+    log: borrow mut String,
+) -> Result<void, SmtpError> {
+    var line = Vector<u8>.create();
+    for (step in script.split("\n")) {
+        let s = step.trim();
+        if (s.length == 0) {
+            continue;
+        }
+        if (s.startsWith("S: ")) {
+            var out = String.create();
+            for (part in s[3..].split("|")) {
+                out.append(part)!;
+                out.append("\r\n")!;
+            }
+            await wire.write(out.view().bytes())?;
+        } else if (s.startsWith("C:")) {
+            await wire.readLine(mut line)?;
+            let got = StringView.fromUtf8(line.view()) ?? "<not UTF-8>";
+            log.append(got)!;
+            log.append("\n")!;
+            let want = if (s.length > 3) s[3..] else s[2..];
+            let matches = if (want.endsWith("*")) got.startsWith(want[..want.length - 1]) else got == want;
+            if (!matches) {
+                log.append("!! expected ")!;
+                log.append(want)!;
+                log.append("\n")!;
+                return Err(SmtpError.of(SmtpErrorKind.Protocol));
+            }
+        } else if (s == "D") {
+            log.append("<data>\n")!;
+            loop {
+                await wire.readLine(mut line)?;
+                let got = StringView.fromUtf8(line.view()) ?? "<not UTF-8>";
+                if (got == ".") {
+                    break;
+                }
+                // A server takes the stuffed dot away again (RFC 5321 §4.5.2).
+                log.append(if (got.startsWith(".")) got[1..] else got)!;
+                log.append("\n")!;
+            }
+            log.append("</data>\n")!;
+        } else if (s == "TLS") {
+            await startServerTls(wire, config)?;
+        } else if (s == "CLOSE") {
+            return Ok();
+        } else if (s == "HANG") {
+            loop {
+                match (await wire.readLine(mut line)) {
+                    Ok() => {}
+                    Err(_) => { return Ok(); }
+                }
+            }
+        } else {
+            log.append("!! bad step ")!;
+            log.append(s)!;
+            log.append("\n")!;
+            return Ok();
+        }
+    }
+    // The client's last words, if any, are read so that it is not cut off mid-write.
+    match (await wire.readLine(mut line)) {
+        Ok() => {
+            log.append("!! unexpected ")!;
+            log.append(StringView.fromUtf8(line.view()) ?? "")!;
+            log.append("\n")!;
+        }
+        Err(_) => {}
+    }
+    return Ok();
+}
+
+async fn serve(
+    listener: borrow AsyncTcpListener,
+    script: StringView,
+    config: borrow TlsConfig,
+    log: borrow mut String,
+) -> Result<void, SmtpError> {
+    // Within a time limit, so that a client that fails before it connects (as under --sweep alloc) ends the test.
+    let accepted: Result<AsyncTcpStream, AsyncError> = await Async.timeout(
+        5000,
+        AsyncError.TimedOut,
+        async () => await listener.accept(),
+    );
+    let tcp = match (accepted) {
+        Ok(t) => t,
+        Err(e) => { return Err(SmtpError.of(SmtpErrorKind.Io(e))); }
+    };
+    var wire = Wire.create(Transport.Plain(tcp))?;
+    match (await play(mut wire, script, config, log)) {
+        Ok() => {}
+        Err(e) => {
+            log.append("!! server: ")!;
+            e.describe(mut log)!;
+            log.append("\n")!;
+        }
+    }
+    await wire.close();
+    return Ok();
+}
+
+// ── The client side ─────────────────────────────────────────────────────────────────────────────────────────
+
+fn describeError(e: borrow SmtpError, out: borrow mut String) {
+    out.append("error: ")!;
+    e.describe(out)!;
+    out.append(if (e.isPermanent()) " (permanent)" else " (temporary)")!;
+}
+
+/// Connects, sends the message `sends` times, quits; writes what happened into `out`.
+async fn talk(
+    options: borrow SmtpOptions,
+    envelope: borrow Envelope,
+    message: Slice<u8>,
+    sends: usize,
+    out: borrow mut String,
+) -> Result<void, SmtpError> {
+    var client = match (await SmtpClient.connect(options)) {
+        Ok(c) => c,
+        Err(e) => {
+            describeError(borrow e, out);
+            return Ok();
+        }
+    };
+    if (client.isSecure()) {
+        out.append("tls ")!;
+    }
+    for (k in 0..sends) {
+        match (await client.send(envelope, message)) {
+            Ok(report) => {
+                out.append("sent to")!;
+                for (i in 0..report.acceptedCount()) {
+                    out.append(" ")!;
+                    out.append(report.acceptedRecipient(i))!;
+                }
+                for (i in 0..report.refusedCount()) {
+                    let r = report.refusal(i);
+                    out.append("; refused ")!;
+                    out.append(r.recipient())!;
+                    out.append(" ")!;
+                    out.appendNumber(r.reason().replyCode())!;
+                    out.append(" ")!;
+                    out.append(r.reason().enhancedStatus())!;
+                    out.append(" ")!;
+                    out.append(r.reason().replyText())!;
+                }
+                out.append("; ")!;
+                out.append(report.serverReply())!;
+                out.append("\n")!;
+            }
+            Err(e) => {
+                describeError(borrow e, out);
+                out.append("\n")!;
+            }
+        }
+    }
+    match (await client.quit()) {
+        Ok() => { out.append("quit")!; }
+        Err(e) => { describeError(borrow e, out); }
+    }
+    return Ok();
+}
+
+async fn scenario(
+    url: StringView,
+    script: StringView,
+    envelope: borrow Envelope,
+    message: Slice<u8>,
+    sends: usize,
+    server: borrow TlsConfig,
+    client: borrow TlsConfig,
+    log: borrow mut String,
+    out: borrow mut String,
+) -> Result<void, SmtpError> {
+    let listener = AsyncTcpListener.bind("127.0.0.1", 0)!;
+    let port = listener.port()!;
+    var full = String.create();
+    let at = url.indexOf("PORT") ?? 0;
+    full.clear();
+    full.append(url[..at])!;
+    full.appendNumber(port)!;
+    full.append(url[at + 4..])!;
+    var options = SmtpOptions.parse(full.view())!;
+    options.setTls(client.clone());
+    options.setTimeouts(2000, 2000, 2000);
+    await Async.scope(SmtpError.of(SmtpErrorKind.OutOfMemory), (s) => {
+        s.spawn(async () => await serve(listener, script, server, log));
+        s.spawn(async () => await talk(options, envelope, message, sends, out));
+    })?;
+    return Ok();
+}
+
+struct Outcome {
+    log: String;
+    result: String;
+}
+
+fn twoRecipients() -> Envelope {
+    var e = Envelope.create("app@example.com")!;
+    e.addRecipient("ana@example.org")!;
+    e.addRecipient("bob@example.org")!;
+    return e;
+}
+
+fn run(url: StringView, script: StringView, sends: usize) -> Outcome {
+    let envelope = twoRecipients();
+    let message = "Subject: hi\r\n\r\nline one\r\n.dot first\r\nlast";
+    return runWith(url, script, borrow envelope, message.bytes(), sends);
+}
+
+fn runWith(url: StringView, script: StringView, envelope: borrow Envelope, message: Slice<u8>, sends: usize) -> Outcome {
+    return runTrusting(url, script, envelope, message, sends, clientTls());
+}
+
+fn runTrusting(
+    url: StringView,
+    script: StringView,
+    envelope: borrow Envelope,
+    message: Slice<u8>,
+    sends: usize,
+    client: TlsConfig,
+) -> Outcome {
+    var log = String.create();
+    var result = String.create();
+    let server = serverTls();
+    match (Async.run(scenario(url, script, envelope, message, sends, server, client, mut log, mut result))) {
+        Ok() => {}
+        Err(e) => {
+            result.append(" / scenario: ")!;
+            e.describe(mut result)!;
+        }
+    }
+    return Outcome { log: log, result: result };
+}
+
+fn expect(o: borrow Outcome, log: StringView, result: StringView) -> Result<void, TestFailure> {
+    if (o.log.view() != log || o.result.view() != result) {
+        Console.writeLine("---- server read:");
+        Console.write(o.log.view());
+        Console.writeLine("---- client said:");
+        Console.writeLine(o.result.view());
+    }
+    Check.equalText(log, o.log.view())?;
+    return Check.equalText(result, o.result.view());
+}
+
+const PLAIN: StringView = "smtp://127.0.0.1:PORT?tls=none";
+
+// ── Sessions ────────────────────────────────────────────────────────────────────────────────────────────────
+
+@test
+fn pipelinesAndReportsRefusedRecipients() -> Result<void, TestFailure> {
+    let o = run(PLAIN, """
+        S: 220-mail.test ESMTP|220 welcome
+        C: EHLO localhost
+        S: 250-mail.test|250-PIPELINING|250-SIZE 100000|250-8BITMIME|250 ENHANCEDSTATUSCODES
+        C: MAIL FROM:<app@example.com> SIZE=47
+        C: RCPT TO:<ana@example.org>
+        C: RCPT TO:<bob@example.org>
+        S: 250 2.1.0 ok|250 2.1.5 ok|550-5.1.1 no such user|550 5.1.1 really
+        C: DATA
+        S: 354 go ahead
+        D
+        S: 250 2.0.0 queued as ABC123
+        C: QUIT
+        S: 221 2.0.0 bye
+        """, 1);
+    return expect(borrow o, """
+        EHLO localhost
+        MAIL FROM:<app@example.com> SIZE=47
+        RCPT TO:<ana@example.org>
+        RCPT TO:<bob@example.org>
+        DATA
+        <data>
+        Subject: hi
+
+        line one
+        .dot first
+        last
+        </data>
+        QUIT
+
+        """, "sent to ana@example.org; refused bob@example.org 550 5.1.1 no such user\nreally; queued as ABC123\nquit");
+}
+
+@test
+fn sendsOneCommandAtATimeWithoutPipelining() -> Result<void, TestFailure> {
+    let o = run(PLAIN, """
+        S: 220 mail.test
+        C: EHLO localhost
+        S: 250 mail.test
+        C: MAIL FROM:<app@example.com>
+        S: 250 ok
+        C: RCPT TO:<ana@example.org>
+        S: 251 will forward
+        C: RCPT TO:<bob@example.org>
+        S: 250 ok
+        C: DATA
+        S: 354 go
+        D
+        S: 250 done
+        C: QUIT
+        S: 221 bye
+        """, 1);
+    let log = """
+        EHLO localhost
+        MAIL FROM:<app@example.com>
+        RCPT TO:<ana@example.org>
+        RCPT TO:<bob@example.org>
+        DATA
+        <data>
+        Subject: hi
+
+        line one
+        .dot first
+        last
+        </data>
+        QUIT
+
+        """;
+    return expect(borrow o, log, "sent to ana@example.org bob@example.org; done\nquit");
+}
+
+@test
+fn fallsBackToHelo() -> Result<void, TestFailure> {
+    let o = run(PLAIN, """
+        S: 220 old.test
+        C: EHLO localhost
+        S: 502 what
+        C: HELO localhost
+        S: 250 old.test
+        C: QUIT
+        S: 221 bye
+        """, 0);
+    return expect(borrow o, "EHLO localhost\nHELO localhost\nQUIT\n", "quit");
+}
+
+@test
+fn resetsBetweenMessages() -> Result<void, TestFailure> {
+    let o = run(PLAIN, """
+        S: 220 mail.test
+        C: EHLO localhost
+        S: 250-mail.test|250 PIPELINING
+        C: MAIL FROM:<app@example.com>
+        C: RCPT TO:<ana@example.org>
+        C: RCPT TO:<bob@example.org>
+        S: 250 ok|250 ok|250 ok
+        C: DATA
+        S: 354 go
+        D
+        S: 250 first
+        C: RSET
+        S: 250 reset
+        C: MAIL FROM:<app@example.com>
+        C: RCPT TO:<ana@example.org>
+        C: RCPT TO:<bob@example.org>
+        S: 250 ok|250 ok|250 ok
+        C: DATA
+        S: 354 go
+        D
+        S: 250 second
+        C: QUIT
+        S: 221 bye
+        """, 2);
+    let sent = "sent to ana@example.org bob@example.org; ";
+    var want = String.create();
+    want.append(sent)!;
+    want.append("first\n")!;
+    want.append(sent)!;
+    want.append("second\nquit")!;
+    Check.isTrue(o.log.view().contains("RSET\n"), "RSET before the second message")?;
+    return Check.equalText(want.view(), o.result.view());
+}
+
+@test
+fn failsWhenEveryRecipientIsRefused() -> Result<void, TestFailure> {
+    let o = run(PLAIN, """
+        S: 220 mail.test
+        C: EHLO localhost
+        S: 250-mail.test|250 PIPELINING
+        C: MAIL FROM:*
+        C: RCPT TO:<ana@example.org>
+        C: RCPT TO:<bob@example.org>
+        S: 250 ok|450 4.2.0 mailbox busy|550 5.1.1 unknown
+        C: QUIT
+        S: 221 bye
+        """, 1);
+    return expect(borrow o, "EHLO localhost\nMAIL FROM:<app@example.com>\nRCPT TO:<ana@example.org>\nRCPT TO:<bob@example.org>\nQUIT\n",
+        "error: every recipient refused: 450 4.2.0 mailbox busy (temporary)\nquit");
+}
+
+@test
+fn reportsARefusedSenderAsTemporaryOrPermanent() -> Result<void, TestFailure> {
+    let o = run(PLAIN, """
+        S: 220 mail.test
+        C: EHLO localhost
+        S: 250 mail.test
+        C: MAIL FROM:*
+        S: 451 4.7.1 greylisted, try later
+        C: QUIT
+        S: 221 bye
+        """, 1);
+    Check.equalText("error: refused: 451 4.7.1 greylisted, try later (temporary)\nquit", o.result.view())?;
+    let p = run(PLAIN, """
+        S: 220 mail.test
+        C: EHLO localhost
+        S: 250 mail.test
+        C: MAIL FROM:*
+        S: 553 5.7.1 sender not allowed
+        C: QUIT
+        S: 221 bye
+        """, 1);
+    return Check.equalText("error: refused: 553 5.7.1 sender not allowed (permanent)\nquit", p.result.view());
+}
+
+@test
+fn refusesAMessageOverTheServersSize() -> Result<void, TestFailure> {
+    let o = run(PLAIN, """
+        S: 220 mail.test
+        C: EHLO localhost
+        S: 250-mail.test|250 SIZE 20
+        C: QUIT
+        S: 221 bye
+        """, 1);
+    return expect(borrow o, "EHLO localhost\nQUIT\n",
+        "error: message larger than the server's SIZE: 552 (permanent)\nquit");
+}
+
+@test
+fn refusedDataIsAnError() -> Result<void, TestFailure> {
+    let o = run(PLAIN, """
+        S: 220 mail.test
+        C: EHLO localhost
+        S: 250 mail.test
+        C: MAIL FROM:*
+        S: 250 ok
+        C: RCPT TO:*
+        S: 250 ok
+        C: RCPT TO:*
+        S: 250 ok
+        C: DATA
+        S: 354 go
+        D
+        S: 554 5.6.0 content refused
+        C: QUIT
+        S: 221 bye
+        """, 1);
+    return Check.equalText("error: refused: 554 5.6.0 content refused (permanent)\nquit", o.result.view());
+}
+
+// ── TLS and AUTH ────────────────────────────────────────────────────────────────────────────────────────────
+
+@test
+fn upgradesWithStartTlsAndAuthenticatesWithPlain() -> Result<void, TestFailure> {
+    let o = run("smtp://user%40example.com:p%40ss@127.0.0.1:PORT", """
+        S: 220 mail.test
+        C: EHLO localhost
+        S: 250-mail.test|250-STARTTLS|250 AUTH LOGIN
+        C: STARTTLS
+        S: 220 2.0.0 ready
+        TLS
+        C: EHLO localhost
+        S: 250-mail.test|250 AUTH LOGIN PLAIN
+        C: AUTH PLAIN AHVzZXJAZXhhbXBsZS5jb20AcEBzcw==
+        S: 235 2.7.0 ok
+        C: QUIT
+        S: 221 bye
+        """, 0);
+    return expect(borrow o, "EHLO localhost\nSTARTTLS\nEHLO localhost\nAUTH PLAIN AHVzZXJAZXhhbXBsZS5jb20AcEBzcw==\nQUIT\n",
+        "tls quit");
+}
+
+@test
+fn implicitTls() -> Result<void, TestFailure> {
+    let o = run("smtps://127.0.0.1:PORT", """
+        TLS
+        S: 220 mail.test
+        C: EHLO localhost
+        S: 250 mail.test
+        C: QUIT
+        S: 221 bye
+        """, 0);
+    return expect(borrow o, "EHLO localhost\nQUIT\n", "tls quit");
+}
+
+@test
+fn authenticatesWithLogin() -> Result<void, TestFailure> {
+    let o = run("smtp://ana:secret@127.0.0.1:PORT?tls=none&insecure-auth=true&helo=client.test", """
+        S: 220 mail.test
+        C: EHLO client.test
+        S: 250-mail.test|250-AUTH=LOGIN|250 SIZE
+        C: AUTH LOGIN
+        S: 334 VXNlcm5hbWU6
+        C: YW5h
+        S: 334 UGFzc3dvcmQ6
+        C: c2VjcmV0
+        S: 235 ok
+        C: QUIT
+        S: 221 bye
+        """, 0);
+    return expect(borrow o, "EHLO client.test\nAUTH LOGIN\nYW5h\nc2VjcmV0\nQUIT\n", "quit");
+}
+
+@test
+fn xoauth2FailureEndsWithTheServersReply() -> Result<void, TestFailure> {
+    let o = run("smtp://ana%40example.com:tok@127.0.0.1:PORT?tls=none&insecure-auth=1&auth=xoauth2", """
+        S: 220 mail.test
+        C: EHLO localhost
+        S: 250-mail.test|250 AUTH XOAUTH2
+        C: AUTH XOAUTH2 dXNlcj1hbmFAZXhhbXBsZS5jb20BYXV0aD1CZWFyZXIgdG9rAQE=
+        S: 334 eyJzdGF0dXMiOiI0MDEifQ==
+        C:
+        S: 535 5.7.8 bad token
+        CLOSE
+        """, 0);
+    return Check.equalText("error: refused: 535 5.7.8 bad token (permanent)", o.result.view());
+}
+
+@test
+fn neverSendsAPasswordInTheClear() -> Result<void, TestFailure> {
+    let o = run("smtp://ana:secret@127.0.0.1:PORT?tls=none", """
+        S: 220 mail.test
+        C: EHLO localhost
+        S: 250-mail.test|250 AUTH PLAIN
+        """, 0);
+    Check.isTrue(!o.log.view().contains("AUTH"), "no AUTH sent")?;
+    return Check.equalText("error: no usable AUTH mechanism (permanent)", o.result.view());
+}
+
+@test
+fn requiredStartTlsThatIsNotOffered() -> Result<void, TestFailure> {
+    let o = run("smtp://127.0.0.1:PORT", """
+        S: 220 mail.test
+        C: EHLO localhost
+        S: 250 mail.test
+        """, 0);
+    Check.equalText("error: the server does not offer STARTTLS (permanent)", o.result.view())?;
+    let p = run("smtp://127.0.0.1:PORT?tls=opportunistic", """
+        S: 220 mail.test
+        C: EHLO localhost
+        S: 250 mail.test
+        C: QUIT
+        S: 221 bye
+        """, 0);
+    return Check.equalText("quit", p.result.view());
+}
+
+@test
+fn refusesBytesInjectedAfterStartTls() -> Result<void, TestFailure> {
+    let o = run("smtp://127.0.0.1:PORT", """
+        S: 220 mail.test
+        C: EHLO localhost
+        S: 250-mail.test|250 STARTTLS
+        C: STARTTLS
+        S: 220 ready|250 injected
+        """, 0);
+    return Check.equalText("error: malformed reply (temporary)", o.result.view());
+}
+
+@test
+fn refusesAnUntrustedCertificate() -> Result<void, TestFailure> {
+    let envelope = twoRecipients();
+    let o = runTrusting("smtps://127.0.0.1:PORT", "TLS\n", borrow envelope, "x".bytes(), 0,
+        TlsConfig.clientWithoutRoots()!);
+    Check.isTrue(o.result.view().startsWith("error: TLS failed"), "an untrusted chain fails")?;
+    let p = runTrusting("smtp://127.0.0.1:PORT", """
+        S: 220 mail.test
+        C: EHLO localhost
+        S: 250-mail.test|250 STARTTLS
+        C: STARTTLS
+        S: 220 ready
+        TLS
+        """, borrow envelope, "x".bytes(), 0, TlsConfig.clientWithoutRoots()!);
+    Check.isTrue(p.result.view().startsWith("error: TLS failed"), "and so does STARTTLS")?;
+    let q = run("smtps://127.0.0.1:PORT", "S: 220 not TLS at all\n", 0);
+    return Check.isTrue(q.result.view().startsWith("error: TLS failed"), "TLS fails against a plain server");
+}
+
+// ── Broken servers ──────────────────────────────────────────────────────────────────────────────────────────
+
+@test
+fn aDroppedConnectionIsTemporary() -> Result<void, TestFailure> {
+    let o = run(PLAIN, """
+        S: 220 mail.test
+        C: EHLO localhost
+        S: 250 mail.test
+        C: MAIL FROM:*
+        S: 250 ok
+        C: RCPT TO:*
+        S: 250 ok
+        C: RCPT TO:*
+        S: 250 ok
+        C: DATA
+        S: 354 go
+        CLOSE
+        """, 1);
+    Check.isTrue(o.result.view().startsWith("error: connection"), "a connection error")?;
+    return Check.isTrue(o.result.view().contains("(temporary)\n"), "temporary");
+}
+
+@test
+fn aSilentServerTimesOut() -> Result<void, TestFailure> {
+    let o = run(PLAIN, """
+        S: 220 mail.test
+        HANG
+        """, 0);
+    return Check.equalText("error: timed out (temporary)", o.result.view());
+}
+
+@test
+fn malformedRepliesAreProtocolErrors() -> Result<void, TestFailure> {
+    let o = run(PLAIN, "S: 2x0 hello\n", 0);
+    Check.equalText("error: malformed reply (temporary)", o.result.view())?;
+    let p = run(PLAIN, "S: 220-a|221 b\n", 0);
+    Check.equalText("error: malformed reply (temporary)", p.result.view())?;
+    var long = String.create();
+    long.append("S: 220 ")!;
+    for (k in 0..2100) {
+        long.append("x")!;
+    }
+    long.append("\n")!;
+    let q = run(PLAIN, long.view(), 0);
+    Check.equalText("error: malformed reply (temporary)", q.result.view())?;
+    var many = String.create();
+    many.append("S: ")!;
+    for (k in 0..120) {
+        many.append("220-line|")!;
+    }
+    many.append("220 end\n")!;
+    let r = run(PLAIN, many.view(), 0);
+    return Check.equalText("error: malformed reply (temporary)", r.result.view());
+}
+
+@test
+fn aGreetingThatRefuses() -> Result<void, TestFailure> {
+    let o = run(PLAIN, "S: 554 5.3.2 no service\nCLOSE\n", 0);
+    return Check.equalText("error: refused: 554 5.3.2 no service (permanent)", o.result.view());
+}
+
+// ── A message from mime ─────────────────────────────────────────────────────────────────────────────────────
+
+@test
+fn sendsAMimeMessageToEveryRecipientWithBcc() -> Result<void, TestFailure> {
+    var m = MailMessage.create();
+    m.from(Mailbox.named("Acme", "hello@acme.test")!)!;
+    m.to(Mailbox.address("ana@example.org")!)!;
+    m.bcc(Mailbox.address("audit@acme.test")!)!;
+    m.subject("Grüße")!;
+    m.text(".\nTotal: 10 €\n")!;
+    m.seed(7);
+    let bytes = m.write(MailDate.at(1797500000, 0))!;
+    let envelope = m.envelope()!;
+    let o = runWith(PLAIN, """
+        S: 220 mail.test
+        C: EHLO localhost
+        S: 250-mail.test|250 PIPELINING
+        C: MAIL FROM:<hello@acme.test>
+        C: RCPT TO:<ana@example.org>
+        C: RCPT TO:<audit@acme.test>
+        S: 250 ok|250 ok|250 ok
+        C: DATA
+        S: 354 go
+        D
+        S: 250 ok
+        C: QUIT
+        S: 221 bye
+        """, borrow envelope, bytes.view(), 1);
+    Check.equalText("sent to ana@example.org audit@acme.test; ok\nquit", o.result.view())?;
+    // The server received the message as written, line for line, and no Bcc header.
+    let text = StringView.fromUtf8(bytes.view())!;
+    var want = String.create();
+    for (line in text.split("\r\n")) {
+        want.append(line)!;
+        want.append("\n")!;
+    }
+    let log = o.log.view();
+    let start = log.indexOf("<data>\n")! + 7;
+    let end = log.indexOf("</data>")!;
+    // `write` ends with CRLF, which the split above turns into one more empty line.
+    Check.equalText(want.view()[..want.length - 1], log[start..end])?;
+    return Check.isTrue(!log.contains("Bcc"), "no Bcc header");
+}
+
+// ── Pieces ──────────────────────────────────────────────────────────────────────────────────────────────────
+
+fn stuffed(text: StringView) -> String {
+    var out = Vector<u8>.create();
+    let _ = stuff(text.bytes(), mut out)!;
+    return String.from(StringView.fromUtf8(out.view())!)!;
+}
+
+@test
+fn dotStuffsAndEndsLinesWithCrlf() -> Result<void, TestFailure> {
+    Check.equalText("a\r\n..b\r\n\r\n...\r\nc\r\n.\r\n", stuffed("a\n.b\r\n\r..\nc").view())?;
+    Check.equalText("\r\n.\r\n", stuffed("").view())?;
+    Check.equalText("x\r\n.\r\n", stuffed("x\r\n").view())?;
+    var out = Vector<u8>.create();
+    Check.isTrue(stuff("é".bytes(), mut out)!, "8-bit seen")?;
+    return Ok();
+}
+
+@test
+fn readsUrls() -> Result<void, TestFailure> {
+    let a = SmtpOptions.parse("smtp://mail.example.com")!;
+    Check.equalText("mail.example.com", a.hostName())?;
+    Check.isTrue(a.portNumber() == 587, "587")?;
+    Check.isTrue(match (a.securityMode()) { SmtpSecurity.StartTls => true, _ => false }, "starttls")?;
+    let b = SmtpOptions.parse("smtps://u%3Ax:p%2Fw@[::1]:2465/?auth=login&timeout=5")!;
+    Check.equalText("::1", b.hostName())?;
+    Check.isTrue(b.portNumber() == 2465, "port")?;
+    Check.equalText("u:x", b.user())?;
+    Check.equalText("p/w", b.password.view())?;
+    Check.isTrue(b.commandMs == 5000, "timeout")?;
+    Check.isTrue(match (b.securityMode()) { SmtpSecurity.Implicit => true, _ => false }, "implicit")?;
+    let bad = [
+        "http://x", "smtp://", "smtp://x:0", "smtp://x:70000", "smtp://x?tls=maybe", "smtps://x?tls=none",
+        "smtp://x?what=1", "smtp://x?helo=a%20b", "smtp://u%zz@x", "smtp://x%0d%0a@y", "smtp://a/b",
+    ];
+    for (u in bad) {
+        match (SmtpOptions.parse(u)) {
+            Ok(_) => { return Check.fail(u); }
+            Err(e) => { Check.isTrue(match (e.errorKind()) { SmtpErrorKind.InvalidOptions => true, _ => false }, u)?; }
+        }
+    }
+    return Ok();
+}
+
+@test
+fn refusesEnvelopeAddressesThatWouldBreakACommand() -> Result<void, TestFailure> {
+    Check.isTrue(checkEnvelopeAddress("a@b>\r\nRCPT TO:<c@d").isErr(), "a line break")?;
+    Check.isTrue(checkEnvelopeAddress("a b@c").isErr(), "a space")?;
+    return Check.isTrue(checkEnvelopeAddress("a.b+c@d.example").isOk(), "an ordinary address");
+}

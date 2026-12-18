@@ -1,0 +1,668 @@
+// Laravel for Rust 0.3.0's `Faker` (laravel-rust-database's `model/faker.rs`) over `fake` 5.1.0's English data,
+// drawing from `Compat` in the order those do, so that a seed gives the same values.
+
+const EMAIL_DOMAINS: [StringView; 3] = ["example.com", "example.org", "example.net"];
+const IPV4_NETWORKS: [StringView; 3] = ["192.0.2", "198.51.100", "203.0.113"];
+const ALPHANUMERICS: StringView = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+const CROCKFORD: StringView = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+const ZIP_LETTERS: StringView = "ABCDEFGHJKLMNPQRSTVWXYZ";
+
+/// Draws before a `unique` value gets a number, and before `unique().alphanumeric` gives up.
+const DRAWS: usize = 10;
+const ALPHANUMERIC_DRAWS: usize = 1000;
+
+/// Why a `unique` value could not be given.
+public enum FakeError {
+    /// Every value of the range, or nearly every string of the length, was given already.
+    Exhausted,
+    OutOfMemory,
+}
+
+fn oom<T>(r: Result<T, AllocError>) -> Result<T, FakeError> => match (r) {
+    Ok(v) => Ok(v),
+    Err(_) => Err(FakeError.OutOfMemory),
+};
+
+/// A generator of fake data for factories, seeders and tests: names, e-mail addresses, lorem text, numbers,
+/// times, places, companies, network addresses and identifiers. `Faker.seeded(n)` gives the values Laravel for
+/// Rust's `Faker` gives after `Faker::seed(n)`.
+public struct Faker {
+    rng: Compat;
+    given: HashMap<String, bool>;
+
+    /// A generator seeded with `seed` (rand's `StdRng::seed_from_u64`).
+    public fn seeded(seed: u64) -> Faker => Faker { rng: Compat.seeded(seed), given: HashMap<String, bool>.create() };
+
+    /// A generator seeded from the system's random source (seed 0 where it has none, as Laravel for Rust).
+    public fn fromEntropy() -> Faker {
+        var bytes: [u8; 8] = [0; 8];
+        var seed: u64 = 0;
+        if (Random.fill(mut bytes[..]).isOk()) {
+            for (k in 0..8) {
+                seed |= (bytes[k] as u64) << (8 * truncate<u32>(k));
+            }
+        }
+        return Faker.seeded(seed);
+    }
+
+    /// The seed `#[laravel::test]` and a factory give a faker from a name: FNV-1a, 64 bits.
+    public fn seedOf(name: StringView) -> u64 {
+        var hash: u64 = 0xcbf29ce484222325;
+        for (b in name.bytes()) {
+            hash ^= b as u64;
+            hash = hash.wrappingMul(0x100000001b3);
+        }
+        return hash;
+    }
+
+    /// Starts again from `seed`; the values `unique` gave are kept.
+    public fn reseed(borrow mut this, seed: u64) {
+        this.rng = Compat.seeded(seed);
+    }
+
+    /// The generator, for draws of one's own.
+    public fn generator(borrow mut this) -> borrow mut Compat => borrow mut this.rng;
+
+    fn choose<region r>(borrow mut this, items: Slice<StringView<r>>) -> StringView<r> =>
+        items[this.rng.below(items.length)];
+
+    // ---- Names ----
+
+    /// `First Last`.
+    public fn name(borrow mut this) -> Result<String, AllocError> {
+        var s = String.from(this.choose(NAME_FIRST_NAME[..]))?;
+        s.append(" ")?;
+        s.append(this.choose(NAME_LAST_NAME[..]))?;
+        return Ok(s);
+    }
+
+    public fn firstName(borrow mut this) -> Result<String, AllocError> => String.from(this.choose(NAME_FIRST_NAME[..]));
+
+    public fn lastName(borrow mut this) -> Result<String, AllocError> => String.from(this.choose(NAME_LAST_NAME[..]));
+
+    /// `fake`'s `Username`: a first name, alone, with a word, or with a number.
+    public fn userName(borrow mut this) -> Result<String, AllocError> {
+        let pattern = truncate<u8>(this.rng.nextU32());
+        var s = String.create();
+        if (pattern == 0) {
+            appendLower(mut s, this.choose(NAME_FIRST_NAME[..]))?;
+        } else if (pattern <= 2) {
+            s.append(this.choose(LOREM_WORD[..]))?;
+            s.append(".")?;
+            appendLower(mut s, this.choose(NAME_FIRST_NAME[..]))?;
+        } else if (pattern <= 4) {
+            appendLower(mut s, this.choose(NAME_FIRST_NAME[..]))?;
+            s.appendNumber(truncate<u8>(this.rng.nextU32()))?;
+        } else {
+            appendLower(mut s, this.choose(NAME_FIRST_NAME[..]))?;
+            s.append("_")?;
+            s.append(this.choose(LOREM_WORD[..]))?;
+        }
+        return Ok(s);
+    }
+
+    /// `first.last@example.com`, `.org` or `.net`: the names' letters and digits, in lower case.
+    public fn email(borrow mut this) -> Result<String, AllocError> {
+        var s = String.create();
+        emailPart(mut s, this.choose(NAME_FIRST_NAME[..]))?;
+        s.append(".")?;
+        emailPart(mut s, this.choose(NAME_LAST_NAME[..]))?;
+        s.append("@")?;
+        s.append(this.choose(EMAIL_DOMAINS[..]))?;
+        return Ok(s);
+    }
+
+    // ---- Text ----
+
+    /// A lorem word.
+    public fn word(borrow mut this) -> Result<String, AllocError> => String.from(this.choose(LOREM_WORD[..]));
+
+    /// `count` words, separated by spaces.
+    public fn words(borrow mut this, count: usize) -> Result<String, AllocError> {
+        var s = String.create();
+        for (k in 0..count) {
+            if (k > 0) {
+                s.append(" ")?;
+            }
+            s.append(this.choose(LOREM_WORD[..]))?;
+        }
+        return Ok(s);
+    }
+
+    /// Three words joined by hyphens.
+    public fn slug(borrow mut this) -> Result<String, AllocError> {
+        var s = String.create();
+        for (k in 0..3) {
+            if (k > 0) {
+                s.append("-")?;
+            }
+            s.append(this.choose(LOREM_WORD[..]))?;
+        }
+        return Ok(s);
+    }
+
+    fn sentenceOf(borrow mut this, low: u32, high: u32, out: borrow mut String) -> Result<void, AllocError> {
+        let count = this.rng.rangeU32(low, high - 1);
+        for (k in 0..count) {
+            if (k > 0) {
+                out.append(" ")?;
+            }
+            out.append(this.choose(LOREM_WORD[..]))?;
+        }
+        out.append(".")?;
+        return Ok();
+    }
+
+    /// 4 to 10 words and a full stop.
+    public fn sentence(borrow mut this) -> Result<String, AllocError> {
+        var s = String.create();
+        this.sentenceOf(4, 11, mut s)?;
+        return Ok(s);
+    }
+
+    /// 3 to 6 sentences of 4 to 9 words, one a line.
+    public fn paragraph(borrow mut this) -> Result<String, AllocError> {
+        var s = String.create();
+        let count = this.rng.rangeU32(3, 6);
+        for (k in 0..count) {
+            if (k > 0) {
+                s.append("\n")?;
+            }
+            this.sentenceOf(4, 10, mut s)?;
+        }
+        return Ok(s);
+    }
+
+    /// `count` paragraphs separated by a blank line.
+    public fn paragraphs(borrow mut this, count: usize) -> Result<String, AllocError> {
+        var s = String.create();
+        for (k in 0..count) {
+            if (k > 0) {
+                s.append("\n\n")?;
+            }
+            s.append(this.paragraph()?.view())?;
+        }
+        return Ok(s);
+    }
+
+    // ---- Numbers ----
+
+    /// An integer from `low` to `high`, both included (`number(low..=high)`); `low` must not be above `high`.
+    public fn integer(borrow mut this, low: i64, high: i64) -> i64 => this.rng.rangeI64Wide(low, high);
+
+    /// A decimal from `low` to `high` with `scale` digits after the point (at most 18), as text: `24.10`.
+    public fn decimal(borrow mut this, low: i64, high: i64, scale: u32) -> Result<String, AllocError> {
+        var factor: u64 = 1;
+        for (k in 0..scale) {
+            factor *= 10;
+            let _ = k;
+        }
+        let v = this.rng.rangeWide(scaled(low, factor), scaled(high, factor));
+        var s = String.create();
+        var magnitude = v;
+        if (v.isNegative()) {
+            s.append("-")?;
+            magnitude = v.neg();
+        }
+        let (whole, fraction) = magnitude.divRem(factor);
+        appendWide(mut s, whole)?;
+        if (scale > 0) {
+            s.append(".")?;
+            var digits = String.create();
+            digits.appendNumber(fraction)?;
+            var pad = digits.length;
+            while (pad < scale as usize) {
+                s.append("0")?;
+                pad += 1;
+            }
+            s.append(digits.view())?;
+        }
+        return Ok(s);
+    }
+
+    /// A float from `low` to `high`.
+    public fn float(borrow mut this, low: f64, high: f64) -> f64 => this.rng.rangeF64(low, high);
+
+    /// True `percent` times in 100 (100 or more: always).
+    public fn boolean(borrow mut this, percent: u8) -> bool =>
+        this.rng.ratio(if (percent > 100) 100 else percent as u32, 100);
+
+    /// One of `items`, which must not be empty.
+    public fn pick<region r>(borrow mut this, items: Slice<StringView<r>>) -> StringView<r> => this.choose(items);
+
+    /// An index below `count` (not 0), as `pick` draws it: for picking from a list of another type.
+    public fn pickIndex(borrow mut this, count: usize) -> usize => this.rng.below(count);
+
+    // ---- Times ----
+
+    /// A time in whole seconds from `start` to `end` (seconds since 1970, both included).
+    public fn between(borrow mut this, start: i64, end: i64) -> UnixTime =>
+        UnixTime { seconds: this.rng.rangeI64(start, end), nanoseconds: 0 };
+
+    /// A time in the last `seconds` seconds.
+    public fn past(borrow mut this, seconds: i64) -> UnixTime {
+        let now = Clock.now().seconds;
+        return this.between(now - seconds, now);
+    }
+
+    /// A time in the next `seconds` seconds.
+    public fn future(borrow mut this, seconds: i64) -> UnixTime {
+        let now = Clock.now().seconds;
+        return this.between(now, now + seconds);
+    }
+
+    /// A day from `start` to `end`, both included, as days since 1970-01-01 (`date_between`).
+    public fn dateBetween(borrow mut this, start: i64, end: i64) -> i64 {
+        let days = truncate<u32>(end - start);
+        return start + (this.rng.rangeU32(0, days) as i64);
+    }
+
+    /// A day in the last `days` days, today included.
+    public fn pastDate(borrow mut this, days: i64) -> i64 {
+        let today = floorDiv(Clock.now().seconds, 86400);
+        return this.dateBetween(today - days, today);
+    }
+
+    /// A day in the next `days` days, today included.
+    public fn futureDate(borrow mut this, days: i64) -> i64 {
+        let today = floorDiv(Clock.now().seconds, 86400);
+        return this.dateBetween(today, today + days);
+    }
+
+    // ---- Places and companies ----
+
+    /// `Name and Name Suffix` or `Name Suffix`.
+    public fn company(borrow mut this) -> Result<String, AllocError> {
+        let template = this.choose(COMPANY_NAME_TPLS[..]);
+        let first = this.choose(NAME_LAST_NAME[..]);
+        let second = this.choose(NAME_LAST_NAME[..]);
+        let suffix = this.choose(COMPANY_SUFFIX[..]);
+        var s = String.from(first)?;
+        if (template.contains("{Name_2}")) {
+            s.append(" and ")?;
+            s.append(second)?;
+        }
+        s.append(" ")?;
+        s.append(suffix)?;
+        return Ok(s);
+    }
+
+    /// `fake`'s `CityName`: a prefix, a full name and a suffix one time in five, else a first or last name and a
+    /// suffix.
+    public fn city(borrow mut this) -> Result<String, AllocError> {
+        let kind = truncate<u8>(this.rng.rangeU32(0, 4));
+        var s = String.create();
+        if (kind == 0) {
+            s.append(this.choose(ADDRESS_CITY_PREFIX[..]))?;
+            s.append(" ")?;
+            s.append(this.name()?.view())?;
+        } else if (kind == 1) {
+            s.append(this.choose(NAME_FIRST_NAME[..]))?;
+        } else {
+            s.append(this.choose(NAME_LAST_NAME[..]))?;
+        }
+        s.append(this.choose(ADDRESS_CITY_SUFFIX[..]))?;
+        return Ok(s);
+    }
+
+    /// A US state.
+    public fn state(borrow mut this) -> Result<String, AllocError> => String.from(this.choose(ADDRESS_STATE[..]));
+
+    /// `12345` or `12345-6789`.
+    public fn postalCode(borrow mut this) -> Result<String, AllocError> {
+        let format = this.choose(ADDRESS_POSTCODE_FORMATS[..]);
+        var s = String.create();
+        for (b in format.bytes()) {
+            if (b == '#') {
+                s.appendNumber(this.rng.rangeU32(0, 9))?;
+            } else if (b == '$') {
+                let i = this.rng.below(ZIP_LETTERS.length);
+                s.append(ZIP_LETTERS[i..i + 1])?;
+            } else {
+                let _ = s.appendChar(b as u32)?;
+            }
+        }
+        return Ok(s);
+    }
+
+    public fn country(borrow mut this) -> Result<String, AllocError> => String.from(this.choose(ADDRESS_COUNTRY[..]));
+
+    /// Two letters (ISO 3166-1).
+    public fn countryCode(borrow mut this) -> Result<String, AllocError> =>
+        String.from(this.choose(ADDRESS_COUNTRY_CODE[..]));
+
+    /// A building number and a street: `5164 Mayer Cliffs`.
+    public fn streetAddress(borrow mut this) -> Result<String, AllocError> {
+        let format = this.choose(ADDRESS_BUILDING_NUMBER_FORMATS[..]);
+        var s = String.create();
+        for (b in format.bytes()) {
+            if (b == '#') {
+                s.appendNumber(this.rng.rangeU32(0, 9))?;
+            } else if (b == '^') {
+                s.appendNumber(this.rng.rangeU32(1, 9))?;
+            } else {
+                let _ = s.appendChar(b as u32)?;
+            }
+        }
+        s.append(" ")?;
+        let first = this.rng.nextBool();
+        s.append(if (first) this.choose(NAME_FIRST_NAME[..]) else this.choose(NAME_LAST_NAME[..]))?;
+        s.append(" ")?;
+        s.append(this.choose(ADDRESS_STREET_SUFFIX[..]))?;
+        return Ok(s);
+    }
+
+    /// `(201) 555-0123`: a fictional 555 number.
+    public fn phoneNumber(borrow mut this) -> Result<String, AllocError> {
+        let area = this.integer(201, 980);
+        let line = this.integer(100, 199);
+        var s = String.from("(")?;
+        s.appendNumber(area)?;
+        s.append(") 555-0")?;
+        s.appendNumber(line)?;
+        return Ok(s);
+    }
+
+    // ---- Network and identifiers ----
+
+    /// `https://word.example.com`.
+    public fn url(borrow mut this) -> Result<String, AllocError> {
+        var s = String.from("https://")?;
+        s.append(this.choose(LOREM_WORD[..]))?;
+        s.append(".")?;
+        s.append(this.choose(EMAIL_DOMAINS[..]))?;
+        return Ok(s);
+    }
+
+    /// An address in the documentation networks (RFC 5737).
+    public fn ipv4(borrow mut this) -> Result<String, AllocError> {
+        var s = String.from(this.choose(IPV4_NETWORKS[..]))?;
+        s.append(".")?;
+        s.appendNumber(this.integer(1, 254))?;
+        return Ok(s);
+    }
+
+    /// An address in the documentation prefix `2001:db8::/32` (RFC 3849).
+    public fn ipv6(borrow mut this) -> Result<String, AllocError> {
+        var s = String.from("2001:db8")?;
+        for (k in 0..6) {
+            s.append(":")?;
+            s.appendHex(truncate<u16>(this.rng.nextU32()) as u64, 1, false)?;
+            let _ = k;
+        }
+        return Ok(s);
+    }
+
+    /// A version 4 UUID's 16 bytes.
+    public fn uuidBytes(borrow mut this) -> [u8; 16] {
+        var b: [u8; 16] = [0; 16];
+        this.rng.fillBytes(mut b[..]);
+        b[6] = (b[6] & 0x0f) | 0x40;
+        b[8] = (b[8] & 0x3f) | 0x80;
+        return b;
+    }
+
+    /// A version 4 UUID, lower case with hyphens.
+    public fn uuid(borrow mut this) -> Result<String, AllocError> {
+        let b = this.uuidBytes();
+        var s = String.create();
+        for (k in 0..16) {
+            if (k == 4 || k == 6 || k == 8 || k == 10) {
+                s.append("-")?;
+            }
+            s.appendHex(b[k] as u64, 2, false)?;
+        }
+        return Ok(s);
+    }
+
+    /// A ULID at `millis` (milliseconds since 1970) with 80 random bits, in Crockford's base 32.
+    public fn ulidAt(borrow mut this, millis: u64) -> Result<String, AllocError> {
+        let high = this.rng.nextU64();
+        let low = this.rng.nextU32() & 0xffff;
+        // 128 bits: 48 of time, then the 64 drawn first, then 16.
+        let w0 = millis << 16 | (high >> 48);
+        let w1 = (high << 16) | (low as u64);
+        var s = String.create();
+        for (i in 0..26) {
+            let shift = 125 - 5 * (i as i64);
+            var v: u64 = 0;
+            if (shift >= 64) {
+                v = w0 >> truncate<u32>(shift - 64);
+            } else if (shift > 59) {
+                v = (w0 << truncate<u32>(64 - shift)) | (w1 >> truncate<u32>(shift));
+            } else {
+                v = w1 >> truncate<u32>(shift);
+            }
+            let d = truncate<usize>(v & 31);
+            s.append(CROCKFORD[d..d + 1])?;
+        }
+        return Ok(s);
+    }
+
+    /// A ULID for now.
+    public fn ulid(borrow mut this) -> Result<String, AllocError> {
+        let ms = Clock.unixMillis();
+        return this.ulidAt(if (ms < 0) 0 else truncate<u64>(ms));
+    }
+
+    /// `length` letters and digits.
+    public fn alphanumeric(borrow mut this, length: usize) -> Result<String, AllocError> {
+        var s = String.create();
+        for (k in 0..length) {
+            let i = this.rng.below(ALPHANUMERICS.length);
+            s.append(ALPHANUMERICS[i..i + 1])?;
+            let _ = k;
+        }
+        return Ok(s);
+    }
+
+    // ---- unique ----
+
+    /// Records `value` as given by `method`: false if it was given before.
+    fn claim(borrow mut this, method: StringView, value: StringView) -> Result<bool, AllocError> {
+        var key = String.from(method)?;
+        key.append("\t")?;
+        key.append(value)?;
+        if (this.given.contains(borrow key)) {
+            return Ok(false);
+        }
+        let _ = this.given.put(key, true)?;
+        return Ok(true);
+    }
+
+    /// Forgets the values `unique` gave.
+    public fn forgetUnique(borrow mut this) {
+        this.given.clear();
+    }
+
+    /// Values this generator has not given before: a value drawn again up to ten times, then numbered.
+    public fn unique(borrow mut this) -> Unique => Unique { faker: this };
+}
+
+/// `Faker.unique()`: the methods whose values may repeat, each giving a value it has not given before.
+public struct Unique<region r> {
+    faker: borrow mut(r) Faker;
+
+    fn text(borrow mut this, method: u8) -> Result<String, FakeError> {
+        let name = METHODS[method as usize];
+        for (k in 0..DRAWS) {
+            let v = oom(this.draw(method))?;
+            if (oom(this.faker.claim(name, v.view()))?) {
+                return Ok(v);
+            }
+            let _ = k;
+        }
+        let v = oom(this.draw(method))?;
+        var n: u64 = 2;
+        loop {
+            let varied = oom(vary(method, v.view(), n))?;
+            if (oom(this.faker.claim(name, varied.view()))?) {
+                return Ok(varied);
+            }
+            n += 1;
+        }
+    }
+
+    fn draw(borrow mut this, method: u8) -> Result<String, AllocError> => match (method) {
+        0 => this.faker.name(),
+        1 => this.faker.firstName(),
+        2 => this.faker.lastName(),
+        3 => this.faker.userName(),
+        4 => this.faker.email(),
+        5 => this.faker.word(),
+        6 => this.faker.slug(),
+        7 => this.faker.company(),
+        8 => this.faker.phoneNumber(),
+        _ => this.faker.url(),
+    };
+
+    public fn name(borrow mut this) -> Result<String, FakeError> => this.text(0);
+    public fn firstName(borrow mut this) -> Result<String, FakeError> => this.text(1);
+    public fn lastName(borrow mut this) -> Result<String, FakeError> => this.text(2);
+    public fn userName(borrow mut this) -> Result<String, FakeError> => this.text(3);
+    public fn email(borrow mut this) -> Result<String, FakeError> => this.text(4);
+    public fn word(borrow mut this) -> Result<String, FakeError> => this.text(5);
+    public fn slug(borrow mut this) -> Result<String, FakeError> => this.text(6);
+    public fn company(borrow mut this) -> Result<String, FakeError> => this.text(7);
+    public fn phoneNumber(borrow mut this) -> Result<String, FakeError> => this.text(8);
+    public fn url(borrow mut this) -> Result<String, FakeError> => this.text(9);
+
+    /// An integer from `low` to `high` not given before: ten draws, then the lowest left; `Exhausted` when none is.
+    public fn integer(borrow mut this, low: i64, high: i64) -> Result<i64, FakeError> {
+        for (k in 0..DRAWS) {
+            let n = this.faker.integer(low, high);
+            var text = String.create();
+            oom(text.appendNumber(n))?;
+            if (oom(this.faker.claim("number", text.view()))?) {
+                return Ok(n);
+            }
+            let _ = k;
+        }
+        var n = low;
+        loop {
+            var text = String.create();
+            oom(text.appendNumber(n))?;
+            if (oom(this.faker.claim("number", text.view()))?) {
+                return Ok(n);
+            }
+            if (n == high) {
+                return Err(FakeError.Exhausted);
+            }
+            n += 1;
+        }
+    }
+
+    /// `length` letters and digits not given before; `Exhausted` after 1,000 draws (a number would change the
+    /// length).
+    public fn alphanumeric(borrow mut this, length: usize) -> Result<String, FakeError> {
+        for (k in 0..ALPHANUMERIC_DRAWS) {
+            let t = oom(this.faker.alphanumeric(length))?;
+            if (oom(this.faker.claim("alphanumeric", t.view()))?) {
+                return Ok(t);
+            }
+            let _ = k;
+        }
+        return Err(FakeError.Exhausted);
+    }
+}
+
+const METHODS: [StringView; 10] = [
+    "name", "first_name", "last_name", "user_name", "email", "word", "slug", "company", "phone_number", "url",
+];
+
+/// Laravel for Rust's numbering of a value given before.
+fn vary(method: u8, value: StringView, n: u64) -> Result<String, AllocError> {
+    var s = String.create();
+    match (method) {
+        3 => {
+            s.append(value)?;
+            s.appendNumber(n)?;
+        }
+        4 => {
+            match (value.indexOf("@")) {
+                Some(at) => {
+                    s.append(value[..at])?;
+                    s.append(".")?;
+                    s.appendNumber(n)?;
+                    s.append(value[at..])?;
+                }
+                null => {
+                    s.append(value)?;
+                    s.append(".")?;
+                    s.appendNumber(n)?;
+                }
+            }
+        }
+        5 => {
+            s.append(value)?;
+            s.appendNumber(n)?;
+        }
+        6 => {
+            s.append(value)?;
+            s.append("-")?;
+            s.appendNumber(n)?;
+        }
+        8 => {
+            s.append(value)?;
+            s.append(" x")?;
+            s.appendNumber(n)?;
+        }
+        9 => {
+            s.append(value)?;
+            s.append("/")?;
+            s.appendNumber(n)?;
+        }
+        _ => {
+            s.append(value)?;
+            s.append(" ")?;
+            s.appendNumber(n)?;
+        }
+    }
+    return Ok(s);
+}
+
+fn appendLower(out: borrow mut String, text: StringView) -> Result<void, AllocError> {
+    for (c in text.chars()) {
+        let v = c.value;
+        let _ = out.appendChar(if (v >= 'A' && v <= 'Z') v + 32 else v)?;
+    }
+    return Ok();
+}
+
+fn emailPart(out: borrow mut String, text: StringView) -> Result<void, AllocError> {
+    for (b in text.bytes()) {
+        if (b >= 'A' && b <= 'Z') {
+            let _ = out.appendChar((b + 32) as u32)?;
+        } else if ((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')) {
+            let _ = out.appendChar(b as u32)?;
+        }
+    }
+    return Ok();
+}
+
+fn scaled(v: i64, factor: u64) -> Wide {
+    let magnitude = if (v >= 0) truncate<u64>(v) else (0 as u64).wrappingSub(truncate<u64>(v));
+    let (hi, lo) = mulWide(magnitude, factor);
+    let w = Wide { hi: hi, lo: lo };
+    return if (v < 0) w.neg() else w;
+}
+
+fn appendWide(out: borrow mut String, v: Wide) -> Result<void, AllocError> {
+    if (v.hi == 0) {
+        return out.appendNumber(v.lo);
+    }
+    let (q, r) = v.divRem(10000000000000000000);
+    appendWide(out, q)?;
+    var digits = String.create();
+    digits.appendNumber(r)?;
+    for (k in digits.length..19) {
+        out.append("0")?;
+        let _ = k;
+    }
+    return out.append(digits.view());
+}
+
+fn floorDiv(a: i64, b: i64) -> i64 {
+    let q = a / b;
+    return if (a % b < 0) q - 1 else q;
+}

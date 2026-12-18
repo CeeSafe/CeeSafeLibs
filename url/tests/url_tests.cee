@@ -1,0 +1,310 @@
+// The Web Platform Tests' URL cases, which tools/wpt.py turns into out/urltests.txt and out/setters.txt (not
+// committed: ADR 0409), and examples.
+
+/// A test whose generated data is absent is SKIPPED, not passed: `ceesafec test` has no skipped outcome for it, so
+/// the notice goes to both streams (`--show-output` shows it) and the test passes, unless
+/// CEESAFELIBS_REQUIRE_ORACLE is set, as tools/oracle_data.sh sets it, where it fails.
+fn skipped(test: StringView, file: StringView, how: StringView) -> Result<void, TestFailure> {
+    let notice = String.format($"SKIPPED {test}: out/{file} is missing; run {how} (see the README)")!;
+    Console.writeLine(notice.view());
+    Console.writeErrorLine(notice.view());
+    if (Environment.variable("CEESAFELIBS_REQUIRE_ORACLE").isSome()) {
+        return Check.fail(notice.view());
+    }
+    return Ok();
+}
+
+fn readAll(path: StringView) -> String? {
+    var file = match (File.open(path)) {
+        Ok(f) => f,
+        Err(_) => { return null; }
+    };
+    var bytes = Vector<u8>.create();
+    var buffer = [0u8; 65536];
+    loop {
+        let n = file.read(mut buffer[..])!;
+        if (n == 0) {
+            break;
+        }
+        for (b in buffer[..n]) {
+            bytes.push(b)!;
+        }
+    }
+    return Some(String.from(StringView.fromUtf8(bytes[..])!)!);
+}
+
+fn testFile(name: StringView) -> String? {
+    var path = String.from("out/")!;
+    path.append(name)!;
+    let found = readAll(path.view());
+    if (found.isSome()) {
+        return found;
+    }
+    var up = String.from("../out/")!;
+    up.append(name)!;
+    return readAll(up.view());
+}
+
+fn nibble(b: u8) -> u8 => if (b <= '9') b - '0' else b - 'a' + 10;
+
+fn unhex(text: StringView) -> String {
+    if (text == "-") {
+        return String.create();
+    }
+    var bytes = Vector<u8>.create();
+    let b = text.bytes();
+    var i: usize = 0;
+    while (i + 1 < b.length) {
+        bytes.push(nibble(b[i]) * 16 + nibble(b[i + 1]))!;
+        i += 2;
+    }
+    return String.from(StringView.fromUtf8(bytes[..])!)!;
+}
+
+/// The WPT getter `name` of `url`.
+fn getter(url: borrow Url, name: StringView) -> String {
+    var s = String.create();
+    if (name == "href") {
+        s.append(url.href())!;
+    } else if (name == "protocol") {
+        s.append(url.protocol())!;
+        s.append(":")!;
+    } else if (name == "username") {
+        s.append(url.userName())!;
+    } else if (name == "password") {
+        s.append(url.passwordText())!;
+    } else if (name == "host" || name == "hostname") {
+        s.append(url.host())!;
+        if (name == "host") {
+            match (url.port()) {
+                Some(p) => {
+                    s.append(":")!;
+                    s.appendNumber(p)!;
+                }
+                null => {}
+            }
+        }
+    } else if (name == "port") {
+        match (url.port()) {
+            Some(p) => { s.appendNumber(p)!; }
+            null => {}
+        }
+    } else if (name == "pathname") {
+        s = url.path()!;
+    } else if (name == "search") {
+        let q = url.query() ?? "";
+        if (q.length > 0) {
+            s.append("?")!;
+            s.append(q)!;
+        }
+    } else if (name == "hash") {
+        let f = url.fragment() ?? "";
+        if (f.length > 0) {
+            s.append("#")!;
+            s.append(f)!;
+        }
+    }
+    return s;
+}
+
+static FIELDS: [StringView; 10] = [
+    "href", "protocol", "username", "password", "host", "hostname", "port", "pathname", "search", "hash",
+];
+
+fn result(input: StringView, base: StringView, hasBase: bool) -> Result<Url, UrlError> {
+    if (!hasBase) {
+        return Url.parse(input);
+    }
+    let b = match (Url.parse(base)) {
+        Ok(u) => u,
+        Err(e) => { return Err(e); }
+    };
+    return b.join(input);
+}
+
+@test
+fn wptParsing() -> Result<void, TestFailure> {
+    let text = testFile("urltests.txt") ?? {
+        return skipped("wptParsing", "urltests.txt", "tools/wpt.py or tools/oracle_data.sh");
+    };
+    var count: u64 = 0;
+    var failures: u64 = 0;
+    for (line in text.view().split("\n")) {
+        if (line.length == 0) {
+            continue;
+        }
+        var columns = Vector<StringView>.create();
+        for (c in line.split("\t")) {
+            columns.push(c)!;
+        }
+        let input = unhex(columns[0]);
+        let hasBase = columns[1] != "none";
+        let base = if (hasBase) unhex(columns[1]) else String.create();
+        let got = result(input.view(), base.view(), hasBase);
+        count += 1;
+        var wrong = String.create();
+        if (columns[2] == "failure") {
+            if (got.isOk()) {
+                wrong.append("should fail")!;
+            }
+        } else {
+            match (got) {
+                Ok(url) => {
+                    for (k in 0..10) {
+                        let want = unhex(columns[2 + k]);
+                        let have = getter(borrow url, FIELDS[k]);
+                        if (have.view() != want.view()) {
+                            let f = FIELDS[k];
+                            let w = want.view();
+                            let h = have.view();
+                            wrong.format($" {f}: want <{w}> got <{h}>")!;
+                        }
+                    }
+                }
+                Err(_) => { wrong.append("failed")!; }
+            }
+        }
+        if (wrong.length > 0) {
+            failures += 1;
+            if (failures <= 40) {
+                let i = input.view();
+                let b = base.view();
+                let w = wrong.view();
+                Console.writeLine($"<{i}> against <{b}>:{w}");
+            }
+        }
+    }
+    Console.writeLine($"{count} WPT parser cases, {failures} differences");
+    Check.isTrue(count > 800, "the file has its cases")?;
+    return Check.equalU64(0, failures);
+}
+
+/// The setters' cases: every setter of the standard.
+@test
+fn wptSetters() -> Result<void, TestFailure> {
+    let text = testFile("setters.txt") ?? {
+        return skipped("wptSetters", "setters.txt", "tools/wpt.py or tools/oracle_data.sh");
+    };
+    var count: u64 = 0;
+    var failures: u64 = 0;
+    for (line in text.view().split("\n")) {
+        var columns = Vector<StringView>.create();
+        for (c in line.split("\t")) {
+            columns.push(c)!;
+        }
+        if (columns.length < 3) {
+            continue;
+        }
+        var url = Url.parse(unhex(columns[1]).view())!;
+        let value = unhex(columns[2]);
+        let v = value.view();
+        let setter = columns[0];
+        if (setter == "href") {
+            match (Url.parse(v)) {
+                Ok(u) => { url = u; }
+                Err(_) => {}
+            }
+        } else if (setter == "protocol") {
+            url.setProtocol(v)!;
+        } else if (setter == "username") {
+            url.setUsername(v)!;
+        } else if (setter == "password") {
+            url.setPassword(v)!;
+        } else if (setter == "host") {
+            url.setHost(v)!;
+        } else if (setter == "hostname") {
+            url.setHostname(v)!;
+        } else if (setter == "port") {
+            url.setPort(v)!;
+        } else if (setter == "pathname") {
+            url.setPathname(v)!;
+        } else if (setter == "search") {
+            url.setQuery(v)!;
+        } else if (setter == "hash") {
+            url.setFragment(v)!;
+        } else {
+            return Check.fail("a setter the test does not know");
+        }
+        count += 1;
+        for (k in 3..columns.length) {
+            let eq = columns[k].indexOf("=")!;
+            let name = columns[k][..eq];
+            let want = unhex(columns[k][eq + 1..]);
+            let have = getter(borrow url, name);
+            if (have.view() != want.view()) {
+                failures += 1;
+                let w = want.view();
+                let h = have.view();
+                let before = unhex(columns[1]);
+                let b = before.view();
+                Console.writeLine($"{setter} <{v}> on {b}\n  {name}: want <{w}> got <{h}>");
+            }
+        }
+    }
+    Console.writeLine($"{count} WPT setter cases, {failures} differences");
+    return Check.equalU64(0, failures);
+}
+
+@test
+fn examples() -> Result<void, TestFailure> {
+    let u = Url.parse("https://user@例え.jp:8443/a/../b?q=1#top")!;
+    Check.equalText("https://user@xn--r8jz45g.jp:8443/b?q=1#top", u.href())?;
+    Check.equalText("xn--r8jz45g.jp", u.host())?;
+    Check.equalU64(8443, (u.port() ?? 0) as u64)?;
+    Check.equalText("/b", u.path()!.view())?;
+    Check.equalText("q=1", u.query() ?? "")?;
+    let joined = u.join("c?d")!;
+    Check.equalText("https://user@xn--r8jz45g.jp:8443/c?d", joined.href())?;
+    Check.equalText("http://192.168.0.1/", Url.parse("http://0xc0.0250.1")!.href())?;
+    Check.equalText("http://[2001:db8::1]/", Url.parse("http://[2001:0db8:0:0:0:0:0:1]")!.href())?;
+    Check.isTrue(Url.parse("http://ex ample.com").isErr(), "a space in a host")?;
+    Check.isTrue(Url.parse("http://a:99999").isErr(), "a port over 65535")?;
+    Check.isTrue(Url.parse("/relative").isErr(), "no scheme")?;
+    var report = Vector<UrlViolation>.create();
+    let _ = Url.parseReporting("https://a:b@example.com/", mut report)!;
+    Check.equalU64(1, report.length as u64)?;
+    Check.isTrue(report[0] == UrlViolation.EmbeddedCredentials, "credentials reported")?;
+    report.clear();
+    let _ = Url.parseReporting("https:\\\\example.com/ x", mut report)!;
+    Check.isTrue(report.length >= 2, "a backslash and a space reported")?;
+    let params = UrlSearchParams.parse("?a=1&b=x+y%21&a=2&c")!;
+    Check.equalU64(4, params.length() as u64)?;
+    Check.equalText("x y!", params.get("b") ?? "")?;
+    Check.equalText("1", params.get("a") ?? "")?;
+    Check.equalText("a=1&b=x+y%21&a=2&c=", params.serialize()!.view())?;
+    var built = UrlSearchParams.create();
+    built.append("q", "ä & ~")!;
+    return Check.equalText("q=%C3%A4+%26+%7E", built.serialize()!.view());
+}
+
+@test
+fn settersExamples() -> Result<void, TestFailure> {
+    var u = Url.parse("https://example.com:8443/a/b?q#f")!;
+    u.setProtocol("http")!;
+    Check.equalText("http://example.com:8443/a/b?q#f", u.href())?;
+    u.setProtocol("mailto")!;
+    Check.equalText("http", u.protocol())?;
+    u.setUsername("ana maria")!;
+    u.setPassword("p@ss")!;
+    Check.equalText("http://ana%20maria:p%40ss@example.com:8443/a/b?q#f", u.href())?;
+    u.setHost("bücher.example:81")!;
+    Check.equalText("xn--bcher-kva.example", u.host())?;
+    Check.equalU64(81, u.port()! as u64)?;
+    u.setHostname("example.org:9")!;
+    Check.equalText("xn--bcher-kva.example", u.host())?;
+    u.setHostname("[::1]")!;
+    Check.equalText("[::1]", u.host())?;
+    u.setPort("80")!;
+    Check.isTrue(u.port().isNull(), "the default port is dropped")?;
+    u.setPort("8080/x")!;
+    Check.equalU64(8080, u.port()! as u64)?;
+    u.setPort("")!;
+    Check.isTrue(u.port().isNull(), "an empty port removes it")?;
+    u.setPathname("/x/./y/../z?#")!;
+    Check.equalText("/x/z%3F%23", u.path()!.view())?;
+    var f = Url.parse("file:///C:/a")!;
+    f.setHost("localhost")!;
+    Check.equalText("file:///C:/a", f.href())?;
+    f.setPort("1")!;
+    return Check.equalText("file:///C:/a", f.href());
+}

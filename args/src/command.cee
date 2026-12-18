@@ -1,0 +1,698 @@
+/// A command: its name, a line about it, its arguments and options, and its subcommands. `parse` reads a command
+/// line as clap 4 does, and `help` writes clap's help.
+public struct Command {
+    name: String;
+    about: String;
+    versionText: String;
+    hasVersion: bool;
+    args: Vector<Arg>;
+    subs: Vector<Command>;
+    trailingVar: bool;
+    width: usize;
+    envPairs: Vector<String>;
+    ownEnv: bool;
+
+    public fn create(name: StringView, about: StringView) -> Result<Command, ArgError> => Ok(Command {
+        name: alloc(String.from(name))?,
+        about: alloc(String.from(about))?,
+        versionText: String.create(),
+        hasVersion: false,
+        args: Vector<Arg>.create(),
+        subs: Vector<Command>.create(),
+        trailingVar: false,
+        width: 100,
+        envPairs: Vector<String>.create(),
+        ownEnv: false,
+    });
+
+    /// A positional argument, after those declared before it.
+    public fn argument(borrow mut this, arg: Arg) -> Result<void, ArgError> {
+        if (arg.failed) {
+            return Err(ArgError.alloc());
+        }
+        var a = arg;
+        a.positional = true;
+        var count: usize = 0;
+        for (k in 0..this.args.length) {
+            if (this.args[k].positional) {
+                count += 1;
+            }
+        }
+        a.index = count + 1;
+        a.order = this.args.length;
+        if (a.hyphenValues) {
+            this.trailingVar = true;
+        }
+        return alloc(this.args.push(a));
+    }
+
+    /// An option: `--id` unless `long` names it otherwise.
+    public fn option(borrow mut this, arg: Arg) -> Result<void, ArgError> {
+        if (arg.failed) {
+            return Err(ArgError.alloc());
+        }
+        var a = arg;
+        a.positional = false;
+        if (!a.hasLong) {
+            a.longName = alloc(String.from(a.id.view()))?;
+            a.hasLong = true;
+        }
+        // clap numbers options in the order they are declared; positional arguments go by index.
+        var options: usize = 0;
+        for (k in 0..this.args.length) {
+            if (!this.args[k].positional) {
+                options += 1;
+            }
+        }
+        a.order = options;
+        return alloc(this.args.push(a));
+    }
+
+    /// The arguments of `group` declared in this command too, as clap's `flatten` shares them.
+    public fn include(borrow mut this, group: borrow Command) -> Result<void, ArgError> {
+        for (k in 0..group.args.length) {
+            let a = alloc(group.args[k].clone())?;
+            if (a.positional) {
+                this.argument(a)?;
+            } else {
+                this.option(a)?;
+            }
+        }
+        return Ok();
+    }
+
+    /// A subcommand (`git remote add`); its own arguments follow its name.
+    public fn subcommand(borrow mut this, sub: Command) -> Result<void, ArgError> => alloc(this.subs.push(sub));
+
+    /// The version `-V` and `--version` show.
+    public fn version(borrow mut this, text: StringView) -> Result<void, ArgError> {
+        this.versionText.clear();
+        alloc(this.versionText.append(text))?;
+        this.hasVersion = true;
+        return Ok();
+    }
+
+    /// The width help and errors are wrapped at (clap's `term_width`); 100 unless set.
+    public fn setWidth(borrow mut this, width: usize) {
+        this.width = width;
+    }
+
+    /// Makes `env` fallbacks read `name` as `value`, and no other variable from the process's environment: for
+    /// tests and for programs that hold their own environment.
+    public fn environment(borrow mut this, name: StringView, value: StringView) -> Result<void, ArgError> {
+        this.ownEnv = true;
+        alloc(this.envPairs.push(alloc(String.from(name))?))?;
+        return alloc(this.envPairs.push(alloc(String.from(value))?));
+    }
+
+    public fn commandName(borrow this) -> StringView => this.name.view();
+
+    /// clap's help for this command, ending with a line break.
+    public fn help(borrow this) -> Result<String, ArgError> {
+        let ctx = alloc(contextOf(this))?;
+        let none = Vector<Arg>.create();
+        let level = alloc(buildLevel(this, borrow none, this.name.view()))?;
+        return alloc(renderHelp(this, borrow level, borrow ctx));
+    }
+
+    /// Reads `arguments` (the words after the program's name) as clap 4 does. `-h`/`--help` and `-V`/`--version`
+    /// are errors of kind `Help` and `Version` whose `describe` is the text to print.
+    public fn parse(borrow this, arguments: Slice<StringView>) -> Result<Matches, ArgError> {
+        let ctx = alloc(contextOf(this))?;
+        let none = Vector<Arg>.create();
+        let level = alloc(buildLevel(this, borrow none, this.name.view()))?;
+        var run = alloc(Run.create(level, this.name.view()))?;
+        run.parseFrom(this, borrow ctx, arguments, 0)?;
+        var globals = Vector<String>.create();
+        alloc(run.globalIds(mut globals))?;
+        var values = Vector<Matched>.create();
+        alloc(run.fillGlobals(borrow globals, mut values))?;
+        return alloc(run.toMatches());
+    }
+
+    fn findSub(borrow this, name: StringView) -> usize? {
+        for (k in 0..this.subs.length) {
+            if (this.subs[k].name.view() == name) {
+                return Some(k);
+            }
+        }
+        return null;
+    }
+}
+
+/// Settings of the root command every level uses.
+struct Context {
+    width: usize;
+    env: Vector<String>;
+    ownEnv: bool;
+
+    fn variable(borrow this, name: StringView) -> StringView? {
+        if (!this.ownEnv) {
+            return Environment.variable(name);
+        }
+        var k: usize = 0;
+        while (k + 1 < this.env.length) {
+            if (this.env[k].view() == name) {
+                return Some(this.env[k + 1].view());
+            }
+            k += 2;
+        }
+        return null;
+    }
+}
+
+/// A command as parsed: its arguments with the global ones of its parents and `help` (and `version`), and its
+/// name in usage lines (`git remote add`).
+struct Level {
+    args: Vector<Arg>;
+    bin: String;
+
+    fn byLong(borrow this, name: StringView) -> usize? {
+        for (k in 0..this.args.length) {
+            let a = borrow this.args[k];
+            if (a.hasLong && a.longName.view() == name) {
+                return Some(k);
+            }
+            for (j in 0..a.aliasList.length) {
+                if (a.aliasList[j].view() == name) {
+                    return Some(k);
+                }
+            }
+        }
+        return null;
+    }
+
+    fn byShort(borrow this, c: u32) -> usize? {
+        for (k in 0..this.args.length) {
+            if (this.args[k].shortChar != 0 && (this.args[k].shortChar as u32) == c) {
+                return Some(k);
+            }
+        }
+        return null;
+    }
+
+    fn byIndex(borrow this, index: usize) -> usize? {
+        for (k in 0..this.args.length) {
+            if (this.args[k].positional && this.args[k].index == index) {
+                return Some(k);
+            }
+        }
+        return null;
+    }
+
+    fn byId(borrow this, id: StringView) -> usize? {
+        for (k in 0..this.args.length) {
+            if (this.args[k].id.view() == id) {
+                return Some(k);
+            }
+        }
+        return null;
+    }
+
+    fn hasPositionals(borrow this) -> bool {
+        for (k in 0..this.args.length) {
+            if (this.args[k].positional) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    fn positionalCount(borrow this) -> usize {
+        var n: usize = 0;
+        for (k in 0..this.args.length) {
+            if (this.args[k].positional) {
+                n += 1;
+            }
+        }
+        return n;
+    }
+
+    /// The required arguments, in declaration order (clap's `required_graph`).
+    fn requiredIds(borrow this) -> Result<Vector<String>, AllocError> {
+        var out = Vector<String>.create();
+        for (k in 0..this.args.length) {
+            if (this.args[k].isRequired) {
+                out.push(String.from(this.args[k].id.view())?)?;
+            }
+        }
+        return Ok(out);
+    }
+
+    /// The arguments `id` requires, and those they require (clap's `unroll_arg_requires`).
+    fn unrollRequires(borrow this, id: StringView, out: borrow mut Vector<String>) -> Result<void, AllocError> {
+        var processed = Vector<String>.create();
+        var stack = Vector<String>.create();
+        stack.push(String.from(id)?)?;
+        while (stack.length > 0) {
+            let a = stack.pop()!;
+            if (contains(borrow processed, a.view())) {
+                continue;
+            }
+            match (this.byId(a.view())) {
+                Some(k) => {
+                    let arg = borrow this.args[k];
+                    for (j in 0..arg.requiresList.length) {
+                        let r = arg.requiresList[j].view();
+                        match (this.byId(r)) {
+                            Some(q) => {
+                                if (this.args[q].requiresList.length > 0) {
+                                    stack.push(String.from(r)?)?;
+                                }
+                            }
+                            null => {}
+                        }
+                        out.push(String.from(r)?)?;
+                    }
+                }
+                null => {}
+            }
+            processed.push(a)?;
+        }
+        return Ok();
+    }
+}
+
+fn contains(list: borrow Vector<String>, text: StringView) -> bool {
+    for (k in 0..list.length) {
+        if (list[k].view() == text) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn contextOf(cmd: borrow Command) -> Result<Context, AllocError> =>
+    Ok(Context { width: cmd.width, env: cloneList(borrow cmd.envPairs)?, ownEnv: cmd.ownEnv });
+
+fn helpArg() -> Arg => Arg.named("help").short('h').long("help").help("Print help");
+
+fn buildLevel(cmd: borrow Command, globals: borrow Vector<Arg>, bin: StringView) -> Result<Level, AllocError> {
+    var args = Vector<Arg>.create();
+    for (k in 0..cmd.args.length) {
+        args.push(cmd.args[k].clone()?)?;
+    }
+    for (k in 0..globals.length) {
+        var present = false;
+        for (j in 0..args.length) {
+            if (args[j].id.view() == globals[k].id.view()) {
+                present = true;
+            }
+        }
+        if (!present) {
+            args.push(globals[k].clone()?)?;
+        }
+    }
+    var help = helpArg();
+    help.action = ArgAction.Help;
+    if (help.failed) {
+        return Err(AllocError.OutOfMemory);
+    }
+    args.push(help)?;
+    if (cmd.hasVersion) {
+        var v = Arg.named("version").short('V').long("version").help("Print version");
+        v.action = ArgAction.Version;
+        if (v.failed) {
+            return Err(AllocError.OutOfMemory);
+        }
+        args.push(v)?;
+    }
+    return Ok(Level { args: args, bin: String.from(bin)? });
+}
+
+/// The global arguments a subcommand of `level` receives.
+fn globalsOf(level: borrow Level) -> Result<Vector<Arg>, AllocError> {
+    var out = Vector<Arg>.create();
+    for (k in 0..level.args.length) {
+        if (level.args[k].isGlobal) {
+            out.push(level.args[k].clone()?)?;
+        }
+    }
+    return Ok(out);
+}
+
+// ---- Usage ----
+
+fn insertUnique(list: borrow mut Vector<String>, text: String) -> Result<void, AllocError> {
+    if (!contains(list, text.view())) {
+        list.push(text)?;
+    }
+    return Ok();
+}
+
+/// clap's `write_args`: the required arguments (and those `incls` names), options first, then every positional.
+fn writeUsageArgs(
+    level: borrow Level,
+    required: borrow Vector<String>,
+    incls: borrow Vector<String>,
+    forceOptional: bool,
+    out: borrow mut String,
+) -> Result<void, AllocError> {
+    var unrolled = Vector<String>.create();
+    for (k in 0..required.length) {
+        level.unrollRequires(required[k].view(), mut unrolled)?;
+        unrolled.push(String.from(required[k].view())?)?;
+    }
+    for (k in 0..incls.length) {
+        unrolled.push(String.from(incls[k].view())?)?;
+    }
+    var opts = Vector<String>.create();
+    var slots = Vector<String?>.create();
+    for (k in 0..unrolled.length) {
+        let i = level.byId(unrolled[k].view()) ?? { continue; };
+        let a = borrow level.args[i];
+        var s = String.create();
+        a.writeDisplay(Some(!forceOptional), mut s)?;
+        if (a.positional) {
+            while (slots.length < a.index + 1) {
+                slots.push(null)?;
+            }
+            slots[a.index] = Some(s);
+        } else {
+            insertUnique(mut opts, s)?;
+        }
+    }
+    for (k in 0..level.args.length) {
+        let a = borrow level.args[k];
+        if (!a.positional || a.isHidden) {
+            continue;
+        }
+        while (slots.length < a.index + 1) {
+            slots.push(null)?;
+        }
+        if (slots[a.index].isNull()) {
+            var s = String.create();
+            a.writeDisplay(Some(false), mut s)?;
+            slots[a.index] = Some(s);
+        }
+    }
+    if (!forceOptional) {
+        for (k in 0..opts.length) {
+            out.append(opts[k].view())?;
+            out.append(" ")?;
+        }
+    }
+    for (k in 0..slots.length) {
+        match (borrow slots[k]) {
+            Some(s) => {
+                out.append(s.view())?;
+                out.append(" ")?;
+            }
+            null => {}
+        }
+    }
+    return Ok();
+}
+
+fn needsOptionsTag(level: borrow Level) -> bool {
+    for (k in 0..level.args.length) {
+        let a = borrow level.args[k];
+        if (a.positional || a.isHidden || a.isRequired) {
+            continue;
+        }
+        match (a.action) {
+            ArgAction.Help => { continue; }
+            ArgAction.Version => { continue; }
+            _ => { return true; }
+        }
+    }
+    return false;
+}
+
+/// clap's usage line without `Usage: `: the help's when `used` is empty, else the "smart" one of errors.
+fn writeUsage(
+    cmd: borrow Command,
+    level: borrow Level,
+    required: borrow Vector<String>,
+    used: borrow Vector<String>,
+    out: borrow mut String,
+) -> Result<void, AllocError> {
+    let start = out.length;
+    out.append(level.bin.view())?;
+    out.append(" ")?;
+    if (used.length == 0) {
+        if (needsOptionsTag(level)) {
+            out.append("[OPTIONS] ")?;
+        }
+        writeUsageArgs(level, required, used, false, out)?;
+        if (cmd.subs.length > 0) {
+            out.append("[COMMAND]")?;
+        }
+    } else {
+        writeUsageArgs(level, required, used, false, out)?;
+    }
+    let kept = trimEndView(out.view()[start..]);
+    var trimmed = String.from(out.view()[..start])?;
+    trimmed.append(kept)?;
+    out.clear();
+    out.append(trimmed.view())?;
+    return Ok();
+}
+
+// ---- Help ----
+
+fn specValues(a: borrow Arg, ctx: borrow Context, out: borrow mut String) -> Result<void, AllocError> {
+    var parts = Vector<String>.create();
+    if (a.envName.length > 0) {
+        var s = String.from("[env: ")?;
+        s.append(a.envName.view())?;
+        s.append("=")?;
+        s.append(ctx.variable(a.envName.view()) ?? "")?;
+        s.append("]")?;
+        parts.push(s)?;
+    }
+    if (a.takesValue() && a.hasDefault) {
+        var s = String.from("[default: ")?;
+        s.append(a.defaultText.view())?;
+        s.append("]")?;
+        parts.push(s)?;
+    }
+    if (a.aliasList.length > 0) {
+        var s = String.from(if (a.aliasList.length == 1) "[alias: " else "[aliases: ")?;
+        for (k in 0..a.aliasList.length) {
+            if (k > 0) {
+                s.append(", ")?;
+            }
+            s.append("--")?;
+            s.append(a.aliasList[k].view())?;
+        }
+        s.append("]")?;
+        parts.push(s)?;
+    }
+    if (a.choiceList.length > 0) {
+        var s = String.from("[possible values: ")?;
+        for (k in 0..a.choiceList.length) {
+            if (k > 0) {
+                s.append(", ")?;
+            }
+            s.append(a.choiceList[k].view())?;
+        }
+        s.append("]")?;
+        parts.push(s)?;
+    }
+    for (k in 0..parts.length) {
+        if (k > 0) {
+            out.append(" ")?;
+        }
+        out.append(parts[k].view())?;
+    }
+    return Ok();
+}
+
+fn spaces(out: borrow mut String, n: usize) -> Result<void, AllocError> {
+    for (k in 0..n) {
+        out.append(" ")?;
+    }
+    return Ok();
+}
+
+/// clap's `help`: the text and its spec values, wrapped to what is left of the width, later lines indented.
+fn writeHelpText(
+    about: StringView,
+    spec: StringView,
+    nextLine: bool,
+    longest: usize,
+    width: usize,
+    out: borrow mut String,
+) -> Result<void, AllocError> {
+    if (nextLine) {
+        out.append("\n          ")?;
+    }
+    let indent = if (nextLine) 10 else longest + 4;
+    var help = String.from(about)?;
+    if (spec.length > 0) {
+        if (help.length > 0) {
+            help.append(" ")?;
+        }
+        help.append(spec)?;
+    }
+    let avail = if (width > indent) width - indent else 0;
+    let wrapped = wrapText(help.view(), avail)?;
+    var first = true;
+    for (line in wrapped.view().split("\n")) {
+        if (!first) {
+            out.append("\n")?;
+            spaces(out, indent)?;
+        }
+        first = false;
+        out.append(line)?;
+    }
+    return Ok();
+}
+
+fn nextLineHelp(helpWidth: usize, longest: usize, width: usize) -> bool {
+    let taken = longest + 4;
+    return width >= taken && round<f64>(taken) / round<f64>(width) > 0.40 && helpWidth > width - taken;
+}
+
+/// clap's sort key for options: display order, then the short name (lower case, `0` after a lower-case one and
+/// `1` after an upper-case one) or the long name.
+fn optionKey(a: borrow Arg) -> Result<String, AllocError> {
+    var s = String.create();
+    if (a.shortChar != 0) {
+        let c = a.shortChar;
+        let lower = if (c >= 'A' && c <= 'Z') c + 32 else c;
+        let _ = s.appendChar(lower as u32)?;
+        s.append(if (c >= 'a' && c <= 'z') "0" else "1")?;
+    } else {
+        s.append(a.longName.view())?;
+    }
+    return Ok(s);
+}
+
+fn writeArgSection(
+    level: borrow Level,
+    ctx: borrow Context,
+    positional: bool,
+    out: borrow mut String,
+) -> Result<void, AllocError> {
+    // The shown arguments, sorted.
+    var shown = Vector<usize>.create();
+    var keys = Vector<String>.create();
+    var orders = Vector<usize>.create();
+    var longest: usize = 2;
+    for (k in 0..level.args.length) {
+        let a = borrow level.args[k];
+        if (a.positional != positional || a.isHidden) {
+            continue;
+        }
+        let d = a.display()?;
+        let w = displayWidth(d.view()) + if (a.hasLong) 4 else 0;
+        longest = if (w > longest) w else longest;
+        let key = if (positional) String.create() else optionKey(a)?;
+        let order = if (positional) a.index else a.order;
+        var pos: usize = 0;
+        while (pos < shown.length &&
+            (orders[pos] < order || (orders[pos] == order && keys[pos].view().compare(key.view()) <= 0))) {
+            pos += 1;
+        }
+        shown.insert(pos, k)?;
+        keys.insert(pos, key)?;
+        orders.insert(pos, order)?;
+    }
+    var nextLine = false;
+    for (k in 0..shown.length) {
+        let a = borrow level.args[shown[k]];
+        var spec = String.create();
+        specValues(a, ctx, mut spec)?;
+        if (nextLineHelp(displayWidth(a.helpText.view()) + displayWidth(spec.view()), longest, ctx.width)) {
+            nextLine = true;
+        }
+    }
+    for (k in 0..shown.length) {
+        if (k > 0) {
+            out.append("\n")?;
+        }
+        let a = borrow level.args[shown[k]];
+        out.append("  ")?;
+        if (a.shortChar != 0) {
+            out.append("-")?;
+            let _ = out.appendChar(a.shortChar as u32)?;
+        } else if (a.hasLong) {
+            out.append("    ")?;
+        }
+        if (a.hasLong) {
+            if (a.shortChar != 0) {
+                out.append(", ")?;
+            }
+            out.append("--")?;
+            out.append(a.longName.view())?;
+        }
+        a.writeSuffix(null, out)?;
+        if (!nextLine) {
+            let d = a.display()?;
+            let w = displayWidth(d.view());
+            if (positional) {
+                spaces(out, longest + 2 - w)?;
+            } else {
+                let pad: usize = if (a.hasLong) 2 else 6;
+                spaces(out, longest + pad - (w + 4))?;
+            }
+        }
+        var spec = String.create();
+        specValues(a, ctx, mut spec)?;
+        writeHelpText(a.helpText.view(), spec.view(), nextLine, longest, ctx.width, out)?;
+    }
+    return Ok();
+}
+
+fn renderHelp(cmd: borrow Command, level: borrow Level, ctx: borrow Context) -> Result<String, AllocError> {
+    var out = String.create();
+    if (cmd.about.length > 0) {
+        out.append(wrapText(cmd.about.view(), ctx.width)?.view())?;
+        out.append("\n")?;
+    }
+    out.append("\nUsage: ")?;
+    let required = level.requiredIds()?;
+    let none = Vector<String>.create();
+    writeUsage(cmd, level, borrow required, borrow none, mut out)?;
+    out.append("\n\n")?;
+    var first = true;
+    if (cmd.subs.length > 0) {
+        first = false;
+        out.append("Commands:\n")?;
+        var longest: usize = 2;
+        for (k in 0..cmd.subs.length) {
+            let w = displayWidth(cmd.subs[k].name.view());
+            longest = if (w > longest) w else longest;
+        }
+        var nextLine = false;
+        for (k in 0..cmd.subs.length) {
+            if (nextLineHelp(displayWidth(cmd.subs[k].about.view()), longest, ctx.width)) {
+                nextLine = true;
+            }
+        }
+        for (k in 0..cmd.subs.length) {
+            if (k > 0) {
+                out.append("\n")?;
+            }
+            out.append("  ")?;
+            out.append(cmd.subs[k].name.view())?;
+            if (!nextLine) {
+                spaces(mut out, longest + 2 - displayWidth(cmd.subs[k].name.view()))?;
+            }
+            writeHelpText(cmd.subs[k].about.view(), "", nextLine, longest, ctx.width, mut out)?;
+        }
+    }
+    var hasPos = false;
+    for (k in 0..level.args.length) {
+        if (level.args[k].positional && !level.args[k].isHidden) {
+            hasPos = true;
+        }
+    }
+    if (hasPos) {
+        if (!first) {
+            out.append("\n\n")?;
+        }
+        first = false;
+        out.append("Arguments:\n")?;
+        writeArgSection(level, ctx, true, mut out)?;
+    }
+    if (!first) {
+        out.append("\n\n")?;
+    }
+    out.append("Options:\n")?;
+    writeArgSection(level, ctx, false, mut out)?;
+    out.append("\n")?;
+    return Ok(out);
+}

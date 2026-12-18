@@ -1,0 +1,250 @@
+// The table in cases.txt, which tools/oracle printed with Laravel for Rust 0.3.0's `Faker` methods over `fake`
+// 5.1.0 and rand 0.10.5: each line is a seed, a method and the value it gave, in the order drawn.
+
+fn hex(bits: u64) -> String {
+    var s = String.create();
+    s.appendHex(bits, 16, false)!;
+    return s;
+}
+
+fn text(r: Result<String, FakeError>) -> String => match (r) {
+    Ok(s) => s,
+    Err(_) => String.from("none")!,
+};
+
+/// What `method` gives; `fake` continues from what was drawn before.
+fn call(fake: borrow mut Faker, method: StringView) -> String {
+    var s = String.create();
+    if (method == "name") {
+        return fake.name()!;
+    } else if (method == "firstName") {
+        return fake.firstName()!;
+    } else if (method == "lastName") {
+        return fake.lastName()!;
+    } else if (method == "userName") {
+        return fake.userName()!;
+    } else if (method == "email") {
+        return fake.email()!;
+    } else if (method == "word") {
+        return fake.word()!;
+    } else if (method == "words 3") {
+        return fake.words(3)!;
+    } else if (method == "words 0") {
+        return fake.words(0)!;
+    } else if (method == "slug") {
+        return fake.slug()!;
+    } else if (method == "sentence") {
+        return fake.sentence()!;
+    } else if (method == "paragraph") {
+        return fake.paragraph()!;
+    } else if (method == "paragraphs 2") {
+        return fake.paragraphs(2)!;
+    } else if (method == "integer 1 100") {
+        s.appendNumber(fake.integer(1, 100))!;
+    } else if (method == "integer -5 5") {
+        s.appendNumber(fake.integer(-5, 5))!;
+    } else if (method == "integer 0 0") {
+        s.appendNumber(fake.integer(0, 0))!;
+    } else if (method == "integer min max") {
+        s.appendNumber(fake.integer(-9223372036854775807 - 1, 9223372036854775807))!;
+    } else if (method == "integer 0 4294967296") {
+        s.appendNumber(fake.integer(0, 4294967296))!;
+    } else if (method == "decimal 1 99 2") {
+        return fake.decimal(1, 99, 2)!;
+    } else if (method == "decimal -1000 1000 4") {
+        return fake.decimal(-1000, 1000, 4)!;
+    } else if (method == "decimal 0 9223372036854775807 18") {
+        return fake.decimal(0, 9223372036854775807, 18)!;
+    } else if (method == "float 0 5") {
+        return hex(fake.float(0.0, 5.0).bits());
+    } else if (method == "float -1000000 1000000") {
+        return hex(fake.float(-1000000.0, 1000000.0).bits());
+    } else if (method == "boolean 50") {
+        s.append(if (fake.boolean(50)) "true" else "false")!;
+    } else if (method == "boolean 0") {
+        s.append(if (fake.boolean(0)) "true" else "false")!;
+    } else if (method == "boolean 100") {
+        s.append(if (fake.boolean(100)) "true" else "false")!;
+    } else if (method == "boolean 7") {
+        s.append(if (fake.boolean(7)) "true" else "false")!;
+    } else if (method == "pick 3") {
+        s.append(fake.pick(["a", "b", "c"][..]))!;
+    } else if (method == "pick 7") {
+        s.append(fake.pick(["0", "1", "2", "3", "4", "5", "6"][..]))!;
+    } else if (method == "between 1700000000 1700086400") {
+        s.appendNumber(fake.between(1700000000, 1700086400).seconds)!;
+    } else if (method == "between -3 -1") {
+        s.appendNumber(fake.between(-3, -1).seconds)!;
+    } else if (method == "dateOffset 30") {
+        s.appendNumber(fake.dateBetween(0, 30))!;
+    } else if (method == "company") {
+        return fake.company()!;
+    } else if (method == "city") {
+        return fake.city()!;
+    } else if (method == "state") {
+        return fake.state()!;
+    } else if (method == "postalCode") {
+        return fake.postalCode()!;
+    } else if (method == "country") {
+        return fake.country()!;
+    } else if (method == "countryCode") {
+        return fake.countryCode()!;
+    } else if (method == "streetAddress") {
+        return fake.streetAddress()!;
+    } else if (method == "phoneNumber") {
+        return fake.phoneNumber()!;
+    } else if (method == "url") {
+        return fake.url()!;
+    } else if (method == "ipv4") {
+        return fake.ipv4()!;
+    } else if (method == "ipv6") {
+        return fake.ipv6()!;
+    } else if (method == "uuid") {
+        return fake.uuid()!;
+    } else if (method == "ulid 1700000000000") {
+        return fake.ulidAt(1700000000000)!;
+    } else if (method == "alphanumeric 12") {
+        return fake.alphanumeric(12)!;
+    } else if (method == "unique word") {
+        return text(fake.unique().word());
+    } else if (method == "unique email") {
+        return text(fake.unique().email());
+    } else if (method == "unique name") {
+        return text(fake.unique().name());
+    } else if (method == "unique firstName") {
+        return text(fake.unique().firstName());
+    } else if (method == "unique lastName") {
+        return text(fake.unique().lastName());
+    } else if (method == "unique userName") {
+        return text(fake.unique().userName());
+    } else if (method == "unique slug") {
+        return text(fake.unique().slug());
+    } else if (method == "unique company") {
+        return text(fake.unique().company());
+    } else if (method == "unique phoneNumber") {
+        return text(fake.unique().phoneNumber());
+    } else if (method == "unique url") {
+        return text(fake.unique().url());
+    } else if (method == "unique integer 1 10") {
+        match (fake.unique().integer(1, 10)) {
+            Ok(n) => { s.appendNumber(n)!; }
+            Err(_) => { s.append("none")!; }
+        }
+    } else if (method == "unique alphanumeric 1") {
+        return text(fake.unique().alphanumeric(1));
+    } else {
+        s.append("unknown method")!;
+    }
+    return s;
+}
+
+@test
+fn table() -> Result<void, TestFailure> {
+    var fake = Faker.seeded(0);
+    var current = String.from("-")!;
+    var count: u64 = 0;
+    var failures: u64 = 0;
+    for (line in embedText("cases.txt").split("\n")) {
+        if (line.length == 0) {
+            continue;
+        }
+        let tab = line.indexOf("\t")!;
+        let rest = line[tab + 1..];
+        let tab2 = rest.indexOf("\t")!;
+        let method = rest[..tab2];
+        let want = rest[tab2 + 1..];
+        // A new seed, or the unique part, starts a new generator.
+        var key = String.from(line[..tab])!;
+        key.append(if (method.startsWith("unique")) " unique" else "")!;
+        if (key.view() != current.view()) {
+            fake = Faker.seeded(line[..tab].parseInt<u64>()!);
+            current = key;
+        }
+        let got = call(mut fake, method);
+        var shown = String.create();
+        for (c in got.view().chars()) {
+            if (c.value == '\n') {
+                shown.append("\\n")!;
+            } else {
+                let _ = shown.appendChar(c.value)!;
+            }
+        }
+        count += 1;
+        if (shown.view() != want) {
+            failures += 1;
+            if (failures <= 15) {
+                let g = shown.view();
+                Console.writeLine($"{line}\n  got {g}");
+            }
+        }
+    }
+    Check.isTrue(count > 12000, "the table has its cases")?;
+    return Check.equalU64(0, failures);
+}
+
+/// ChaCha12 with the all-zero key: rand's `test_chacha_true_values_1` (the first two of its 128-bit values).
+@test
+fn chachaVectors() -> Result<void, TestFailure> {
+    var zero: [u8; 32] = [0; 32];
+    var rng = Compat.fromSeed(zero[..]);
+    let a = rng.nextU64();
+    let b = rng.nextU64();
+    Check.equalU64(0x53f955076a9af49b, a)?;
+    Check.equalU64(0xd583265f12ce1f81, b)?;
+    let c = rng.nextU64();
+    return Check.equalU64(0x1474e049bbc32904, c);
+}
+
+@test
+fn boundsHold() -> Result<void, TestFailure> {
+    var fake = Faker.seeded(99);
+    for (k in 0..2000) {
+        let n = fake.integer(-3, 3);
+        Check.isTrue(n >= -3 && n <= 3, "integer in range")?;
+        let f = fake.float(0.0, 1.0);
+        Check.isTrue(f >= 0.0 && f <= 1.0, "float in range")?;
+        let d = fake.dateBetween(10, 12);
+        Check.isTrue(d >= 10 && d <= 12, "day in range")?;
+        let _ = k;
+    }
+    Check.equalI64(5, fake.integer(5, 5))?;
+    let p = fake.past(3600).seconds;
+    let now = Clock.now().seconds;
+    Check.isTrue(p <= now && p >= now - 3601, "past is in the last hour")?;
+    let f = fake.future(60).seconds;
+    return Check.isTrue(f >= now && f <= now + 61, "future is in the next minute");
+}
+
+@test
+fn uniqueRunsOut() -> Result<void, TestFailure> {
+    var fake = Faker.seeded(1);
+    for (k in 0..3) {
+        let _ = fake.unique().integer(1, 3);
+        let _ = k;
+    }
+    Check.isTrue(fake.unique().integer(1, 3).isErr(), "1 to 3 are given")?;
+    fake.forgetUnique();
+    Check.isTrue(fake.unique().integer(1, 3).isOk(), "forgotten")?;
+    var words = Vector<String>.create();
+    for (k in 0..300) {
+        words.push(fake.unique().word()!)!;
+        let _ = k;
+    }
+    for (i in 0..words.length) {
+        for (j in i + 1..words.length) {
+            Check.isTrue(words[i].view() != words[j].view(), "no word repeats")?;
+        }
+    }
+    return Ok();
+}
+
+@test
+fn seedsFromNamesAsLaravel() -> Result<void, TestFailure> {
+    Check.equalU64(0xcbf29ce484222325, Faker.seedOf(""))?;
+    Check.equalU64(0xaf63dc4c8601ec8c, Faker.seedOf("a"))?;
+    var a = Faker.seeded(Faker.seedOf("users_can_register"));
+    var b = Faker.seeded(Faker.seedOf("users_can_register"));
+    Check.equalText(a.name()!.view(), b.name()!.view())?;
+    var e = Faker.fromEntropy();
+    return Check.isTrue(e.email()!.view().contains("@example."), "an address at a reserved domain");
+}

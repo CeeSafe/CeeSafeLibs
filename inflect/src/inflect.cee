@@ -1,0 +1,447 @@
+// English plurals and singulars (CeeSafe's ADR 0411): the rules of the JavaScript library `pluralize`, with the
+// matching and the case restoration of the Rust crate `pluralizer` 0.6.0, which Laravel for Rust uses. One word at
+// a time; Laravel's handling of names (the last word of `BlogPost`) is the caller's.
+
+import regex.Regex;
+import regex.Captures;
+
+/// One rule: a pattern, and what replaces the text it matches (`$1` and the like are its groups).
+struct Rule {
+    pattern: Regex;
+    placement: String;
+    hasDollar: bool;
+    /// The placement is lower case and does not start with `$`: in a Title-case word it takes the capital letter the
+    /// replaced text started with (`Man` gives `Men`).
+    takesCapital: bool;
+}
+
+/// An irregular pair, with its keys in lower case.
+struct Irregular {
+    singular: String;
+    plural: String;
+    singularKey: String;
+    pluralKey: String;
+}
+
+/// Why a rule given to an `Inflector` was refused.
+public enum InflectError {
+    /// The pattern is not a regular expression `regex` takes.
+    BadPattern,
+    OutOfMemory,
+}
+
+fn oom<T>(r: Result<T, AllocError>) -> Result<T, InflectError> => match (r) {
+    Ok(v) => Ok(v),
+    Err(_) => Err(InflectError.OutOfMemory),
+};
+
+/// A set of rules: `Inflector.english()` is `pluralize`'s, and `addPlural`, `addSingular`, `addIrregular` and
+/// `addUncountable` extend it, as `pluralize`'s functions of those names do. `Inflect` uses one shared English
+/// set.
+public struct Inflector {
+    irregulars: Vector<Irregular>;
+    plurals: Vector<Rule>;
+    singulars: Vector<Rule>;
+    /// Lower case.
+    uncountable: Vector<String>;
+
+    /// The English rules.
+    public fn english() -> Result<Inflector, InflectError> {
+        var r = Inflector {
+            irregulars: Vector<Irregular>.create(),
+            plurals: Vector<Rule>.create(),
+            singulars: Vector<Rule>.create(),
+            uncountable: Vector<String>.create(),
+        };
+        var k: usize = 0;
+        while (k < IRREGULAR.length) {
+            r.addIrregular(IRREGULAR[k], IRREGULAR[k + 1])?;
+            k += 2;
+        }
+        k = 0;
+        while (k < PLURAL_RULES.length) {
+            r.addPlural(PLURAL_RULES[k], PLURAL_RULES[k + 1])?;
+            k += 2;
+        }
+        for (i in 0..UNCOUNTABLE_PATTERNS.length) {
+            r.plurals.push(rule(UNCOUNTABLE_PATTERNS[i], "$0")?).mapErr((e) => InflectError.OutOfMemory)?;
+        }
+        k = 0;
+        while (k < SINGULAR_RULES.length) {
+            r.addSingular(SINGULAR_RULES[k], SINGULAR_RULES[k + 1])?;
+            k += 2;
+        }
+        for (i in 0..UNCOUNTABLE_PATTERNS.length) {
+            r.singulars.push(rule(UNCOUNTABLE_PATTERNS[i], "$0")?).mapErr((e) => InflectError.OutOfMemory)?;
+        }
+        for (i in 0..UNCOUNTABLE.length) {
+            r.uncountable.push(oom(String.from(UNCOUNTABLE[i]))?).mapErr((e) => InflectError.OutOfMemory)?;
+        }
+        return Ok(r);
+    }
+
+    /// Adds an irregular pair (`"ox"`, `"oxen"`): checked before every rule, in any case; a later pair for the same
+    /// word wins.
+    public fn addIrregular(borrow mut this, singular: StringView, plural: StringView) -> Result<void, InflectError> {
+        let entry = Irregular {
+            singular: oom(String.from(singular))?,
+            plural: oom(String.from(plural))?,
+            singularKey: oom(lower(singular))?,
+            pluralKey: oom(lower(plural))?,
+        };
+        return oom(this.irregulars.push(entry));
+    }
+
+    /// Adds a plural rule, which wins over every rule added before it. `placement` replaces the first match; `$N` in
+    /// it is group N (`$0` the whole match), or nothing if that group took no part.
+    public fn addPlural(borrow mut this, pattern: StringView, placement: StringView) -> Result<void, InflectError> =>
+        oom(this.plurals.push(rule(pattern, placement)?));
+
+    /// Adds a singular rule, as `addPlural`.
+    public fn addSingular(borrow mut this, pattern: StringView, placement: StringView) -> Result<void, InflectError> =>
+        oom(this.singulars.push(rule(pattern, placement)?));
+
+    /// Adds a word with no plural (compared in any case).
+    public fn addUncountable(borrow mut this, word: StringView) -> Result<void, InflectError> =>
+        oom(this.uncountable.push(oom(lower(word))?));
+
+    /// Adds a pattern of words with no plural: what it matches is kept, as a plural and as a singular.
+    public fn addUncountablePattern(borrow mut this, pattern: StringView) -> Result<void, InflectError> {
+        oom(this.plurals.push(rule(pattern, "$0")?))?;
+        return oom(this.singulars.push(rule(pattern, "$0")?));
+    }
+
+    /// The plural of `word`, in its case: `category` gives `categories`, `Person` `People`; a plural or uncountable
+    /// word is given back as it is.
+    public fn plural(borrow this, word: StringView) -> Result<String, AllocError> => this.inflect(word, true);
+
+    /// The singular of `word`, as `plural`.
+    public fn singular(borrow this, word: StringView) -> Result<String, AllocError> => this.inflect(word, false);
+
+    /// The singular if `count` is 1, else the plural; with `include`, the count in front (`3 items`), as
+    /// `pluralize(word, count, inclusive)`.
+    public fn pluralize(borrow this, word: StringView, count: i64, include: bool) -> Result<String, AllocError> {
+        let form = this.inflect(word, count != 1)?;
+        if (!include) {
+            return Ok(form);
+        }
+        var out = String.create();
+        out.add().signed(count).text(" ").text(form.view()).done()?;
+        return Ok(out);
+    }
+
+    /// Whether `word` is plural: its plural is itself.
+    public fn isPlural(borrow this, word: StringView) -> Result<bool, AllocError> =>
+        Ok(this.inflect(word, true)?.view() == word);
+
+    /// Whether `word` is singular: its singular is itself.
+    public fn isSingular(borrow this, word: StringView) -> Result<bool, AllocError> =>
+        Ok(this.inflect(word, false)?.view() == word);
+
+    fn inflect(borrow this, word: StringView, toPlural: bool) -> Result<String, AllocError> {
+        let token = lower(word)?;
+        let case = caseOf(word);
+        // An irregular word already in the form asked for stays; one in the other form is replaced. The last pair
+        // added for a word wins, as in pluralizer's maps.
+        var k = this.irregulars.length;
+        while (k > 0) {
+            k -= 1;
+            let pair = borrow this.irregulars[k];
+            let keep = if (toPlural) pair.pluralKey.view() else pair.singularKey.view();
+            if (keep == token.view()) {
+                return String.from(word);
+            }
+        }
+        k = this.irregulars.length;
+        while (k > 0) {
+            k -= 1;
+            let pair = borrow this.irregulars[k];
+            let key = if (toPlural) pair.singularKey.view() else pair.pluralKey.view();
+            if (key == token.view()) {
+                let other = if (toPlural) pair.plural.view() else pair.singular.view();
+                return restoreWordCase(word, case, other);
+            }
+        }
+        if (token.length == 0) {
+            return String.from(word);
+        }
+        for (i in 0..this.uncountable.length) {
+            if (this.uncountable[i].view() == token.view()) {
+                return String.from(word);
+            }
+        }
+        let rules = if (toPlural) borrow this.plurals else borrow this.singulars;
+        k = rules.length;
+        while (k > 0) {
+            k -= 1;
+            let r = borrow rules[k];
+            match (r.pattern.captures(word)?) {
+                Some(c) => { return applyRule(r, word, case, borrow c); }
+                null => {}
+            }
+        }
+        return String.from(word);
+    }
+}
+
+fn rule(pattern: StringView, placement: StringView) -> Result<Rule, InflectError> {
+    let compiled = match (Regex.compile(pattern)) {
+        Ok(re) => re,
+        Err(_) => { return Err(InflectError.BadPattern); }
+    };
+    let lowered = oom(lower(placement))?;
+    return Ok(
+        Rule {
+            pattern: compiled,
+            placement: oom(String.from(placement))?,
+            hasDollar: placement.contains("$"),
+            takesCapital: !placement.startsWith("$") && lowered.view() == placement,
+        },
+    );
+}
+
+/// The case of a word, which its replacement takes.
+enum Case {
+    Lower,
+    Upper,
+    Title,
+    Other,
+}
+
+fn caseOf(word: StringView) -> Case {
+    var anyUpper = false;
+    var anyLower = false;
+    for (ch in word.chars()) {
+        if (Unicode.toLowercase(ch.value) != ch.value) {
+            anyUpper = true;
+        }
+        if (Unicode.toUppercase(ch.value) != ch.value) {
+            anyLower = true;
+        }
+    }
+    if (!anyUpper) {
+        return Case.Lower;
+    }
+    if (!anyLower) {
+        return Case.Upper;
+    }
+    return if (startsWithUppercase(word)) Case.Title else Case.Other;
+}
+
+fn lower(text: StringView) -> Result<String, AllocError> {
+    var out = String.withCapacity(text.length)?;
+    for (ch in text.chars()) {
+        let _ = out.appendChar(Unicode.toLowercase(ch.value))?;
+    }
+    return Ok(out);
+}
+
+fn upper(text: StringView) -> Result<String, AllocError> {
+    var out = String.withCapacity(text.length)?;
+    for (ch in text.chars()) {
+        let _ = out.appendChar(Unicode.toUppercase(ch.value))?;
+    }
+    return Ok(out);
+}
+
+fn startsWithUppercase(text: StringView) -> bool {
+    for (ch in text.chars()) {
+        return Unicode.isUppercase(ch.value);
+    }
+    return false;
+}
+
+/// At least two upper-case letters and no lower-case one.
+fn isUppercaseRun(text: StringView) -> bool {
+    var uppers: u32 = 0;
+    for (ch in text.chars()) {
+        if (Unicode.isLowercase(ch.value)) {
+            return false;
+        }
+        if (Unicode.isUppercase(ch.value)) {
+            uppers += 1;
+        }
+    }
+    return uppers >= 2;
+}
+
+/// `text` with its first letter in upper case, if it was lower case.
+fn capitalize(text: StringView) -> Result<String, AllocError> {
+    var out = String.withCapacity(text.length)?;
+    var first = true;
+    for (ch in text.chars()) {
+        if (first && Unicode.isLowercase(ch.value)) {
+            let _ = out.appendChar(Unicode.toUppercase(ch.value))?;
+        } else {
+            let _ = out.appendChar(ch.value)?;
+        }
+        first = false;
+    }
+    return Ok(out);
+}
+
+/// `token` in the case of `word`.
+fn restoreCase(word: StringView, case: Case, token: StringView) -> Result<String, AllocError> {
+    if (word == token) {
+        return String.from(token);
+    }
+    return match (case) {
+        Case.Lower => lower(token),
+        Case.Other => lower(token),
+        Case.Upper => upper(token),
+        Case.Title => String.from(token),
+    };
+}
+
+/// The irregular word `token` that replaces `word`, in `word`'s case: as `restoreCase` for lower and upper case;
+/// otherwise a replacement with capitals of its own is kept, and a lower-case one takes `word`'s capitals on the
+/// start the two share (`McDonalds` gives `McDonald`), or else `word`'s leading capital (`Is` gives `Are`).
+fn restoreWordCase(word: StringView, case: Case, token: StringView) -> Result<String, AllocError> {
+    match (case) {
+        Case.Lower => { return restoreCase(word, case, token); }
+        Case.Upper => { return restoreCase(word, case, token); }
+        _ => {}
+    }
+    let lowered = lower(token)?;
+    if (lowered.view() != token) {
+        return String.from(token);
+    }
+    var wordEnd: usize = 0;
+    var tokenEnd: usize = 0;
+    var tokenChars = token.chars();
+    for (w in word.chars()) {
+        let t = match (tokenChars.next()) {
+            Some(t) => t,
+            null => { break; }
+        };
+        if (Unicode.toLowercase(w.value) != t.value) {
+            break;
+        }
+        wordEnd = w.offset + w.length;
+        tokenEnd = t.offset + t.length;
+    }
+    if (wordEnd > 0) {
+        var out = String.from(word[..wordEnd])?;
+        out.append(token[tokenEnd..])?;
+        return Ok(out);
+    }
+    return match (case) {
+        Case.Title => capitalize(token),
+        _ => String.from(token),
+    };
+}
+
+/// `template` with `$N` and `$NN` replaced by the groups of `c` (nothing for a group that took no part). `$NN` is
+/// one group only when it does not start with 0 and the rule has that many groups; any other `$` stays.
+fn interpolate<region r>(template: StringView, c: borrow Captures<r>) -> Result<String, AllocError> {
+    let bytes = template.bytes();
+    var out = String.withCapacity(template.length + 16)?;
+    var literalStart: usize = 0;
+    var i: usize = 0;
+    while (i < bytes.length) {
+        if (bytes[i] != 36 || i + 1 >= bytes.length || bytes[i + 1] < 48 || bytes[i + 1] > 57) {
+            i += 1;
+            continue;
+        }
+        let first = (bytes[i + 1] - 48) as usize;
+        var group = first;
+        var end = i + 2;
+        if (first != 0 && i + 2 < bytes.length && bytes[i + 2] >= 48 && bytes[i + 2] <= 57) {
+            let two = first * 10 + (bytes[i + 2] - 48) as usize;
+            if (two < c.length()) {
+                group = two;
+                end = i + 3;
+            }
+        }
+        out.append(template[literalStart..i])?;
+        match (c.get(group)) {
+            Some(m) => { out.append(m.text)?; }
+            null => {}
+        }
+        i = end;
+        literalStart = end;
+    }
+    out.append(template[literalStart..])?;
+    return Ok(out);
+}
+
+fn applyRule<region r>(
+    rule: borrow Rule,
+    word: StringView<r>,
+    wordCase: Case,
+    c: borrow Captures<r>,
+) -> Result<String, AllocError> {
+    let whole = c.get(0)!;
+    let matched = word[whole.start..whole.end];
+    let isRun = isUppercaseRun(matched);
+    let case = match (wordCase) {
+        Case.Title => if (isRun) Case.Upper else Case.Title,
+        Case.Other => if (isRun) Case.Upper else Case.Other,
+        Case.Lower => Case.Lower,
+        Case.Upper => Case.Upper,
+    };
+    let placement = restoreCase(word, case, rule.placement.view())?;
+    var replacement = if (rule.hasDollar) interpolate(placement.view(), c)? else placement;
+    let takesCapital = match (case) {
+        Case.Title => rule.takesCapital,
+        Case.Other => !rule.placement.view().startsWith("$"),
+        _ => false,
+    };
+    if (takesCapital && startsWithUppercase(matched)) {
+        replacement = capitalize(replacement.view())?;
+    }
+    var out = String.withCapacity(word.length - matched.length + replacement.length)?;
+    out.append(word[..whole.start])?;
+    out.append(replacement.view())?;
+    out.append(word[whole.end..])?;
+    return Ok(out);
+}
+
+static ENGLISH: OnceLock<Inflector> = OnceLock<Inflector>.constant();
+
+/// Makes the shared English rules on first use.
+fn ensureEnglish() -> Result<void, AllocError> {
+    if (ENGLISH.get().isSome()) {
+        return Ok();
+    }
+    let made = match (Inflector.english()) {
+        Ok(r) => r,
+        Err(_) => { return Err(AllocError.OutOfMemory); }
+    };
+    // Another thread may have set it first: its rules are the same.
+    let _ = ENGLISH.set(made);
+    return Ok();
+}
+
+/// The English rules, shared and made on first use: `Inflect.plural("child")` is `children`.
+public struct Inflect {
+    /// `Inflector.plural` with the English rules.
+    public fn plural(word: StringView) -> Result<String, AllocError> {
+        ensureEnglish()?;
+        return ENGLISH.get()!.plural(word);
+    }
+
+    /// `Inflector.singular` with the English rules.
+    public fn singular(word: StringView) -> Result<String, AllocError> {
+        ensureEnglish()?;
+        return ENGLISH.get()!.singular(word);
+    }
+
+    /// `Inflector.pluralize` with the English rules.
+    public fn pluralize(word: StringView, count: i64, include: bool) -> Result<String, AllocError> {
+        ensureEnglish()?;
+        return ENGLISH.get()!.pluralize(word, count, include);
+    }
+
+    /// `Inflector.isPlural` with the English rules.
+    public fn isPlural(word: StringView) -> Result<bool, AllocError> {
+        ensureEnglish()?;
+        return ENGLISH.get()!.isPlural(word);
+    }
+
+    /// `Inflector.isSingular` with the English rules.
+    public fn isSingular(word: StringView) -> Result<bool, AllocError> {
+        ensureEnglish()?;
+        return ENGLISH.get()!.isSingular(word);
+    }
+}

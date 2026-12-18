@@ -1,0 +1,410 @@
+import encoding.Base64;
+
+// The writer: headers folded at 78 columns, RFC 2047 encoded words, addresses, quoted-printable and base64 bodies,
+// and the boundaries of multiparts.
+
+/// The longest a header line gets when it can be folded.
+const FOLD_AT: usize = 78;
+
+struct Writer {
+    out: Vector<u8>;
+    rng: u64;
+}
+
+const TOKEN_CHARS: StringView = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+const HEX: StringView = "0123456789ABCDEF";
+
+fn isAsciiPrintable(text: StringView) -> bool {
+    for (b in text.bytes()) {
+        if (b < 0x20 || b >= 0x7F) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// Whether a display name can be written as it is: atext and spaces.
+fn isPhraseAtoms(text: StringView) -> bool {
+    if (text.length == 0 || text.startsWith(" ") || text.endsWith(" ") || text.contains("  ")) {
+        return false;
+    }
+    for (b in text.bytes()) {
+        if (!(isAtext(b) || b == ' ')) {
+            return false;
+        }
+    }
+    return true;
+}
+
+/// Splits text into lines at CRLF, LF or a lone CR.
+fn lines<region r>(text: StringView<r>, out: borrow mut Vector<StringView<r>>) -> Result<void, AllocError> {
+    let b = text.bytes();
+    var start: usize = 0;
+    var i: usize = 0;
+    while (i < b.length) {
+        if (b[i] == '\r' || b[i] == '\n') {
+            out.push(text[start..i])?;
+            if (b[i] == '\r' && i + 1 < b.length && b[i + 1] == '\n') {
+                i += 1;
+            }
+            start = i + 1;
+        }
+        i += 1;
+    }
+    out.push(text[start..])?;
+    return Ok();
+}
+
+impl Writer {
+    fn raw(borrow mut this, text: StringView) -> Result<void, MimeError> => oom(this.out.extend(text.bytes()));
+
+    fn random(borrow mut this) -> u64 {
+        // xorshift64*
+        var x = this.rng;
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        this.rng = x;
+        return x.wrappingMul(0x2545F4914F6CDD1D);
+    }
+
+    fn randomToken(borrow mut this, out: borrow mut String, n: usize) -> Result<void, MimeError> {
+        for (k in 0..n) {
+            let i = truncate<usize>((this.random() >> 32) % 62);
+            oom(out.append(TOKEN_CHARS[i..i + 1]))?;
+        }
+        return Ok();
+    }
+
+    /// A boundary: `=_` and random letters. Quoted-printable writes `=` as `=3D` and base64 has no `=_`, so it
+    /// cannot occur in a part.
+    fn boundary(borrow mut this) -> Result<String, MimeError> {
+        var b = oom(String.from("=_"))?;
+        this.randomToken(mut b, 30)?;
+        return Ok(b);
+    }
+
+    /// Writes `name: ` and the tokens, separated by single spaces, folding before a token that would pass column 78.
+    fn fold(borrow mut this, name: StringView, tokens: borrow Vector<String>) -> Result<void, MimeError> {
+        this.raw(name)?;
+        this.raw(":")?;
+        var column = name.length + 1;
+        for (k in 0..tokens.length) {
+            let t = tokens[k].view();
+            if (t.length > 0 && column + 1 + t.length > FOLD_AT && column > name.length + 1) {
+                this.raw("\r\n ")?;
+                column = 1;
+            } else {
+                this.raw(" ")?;
+                column += 1;
+            }
+            this.raw(t)?;
+            column += t.length;
+        }
+        return this.raw("\r\n");
+    }
+
+    fn header(borrow mut this, name: StringView, value: StringView) -> Result<void, MimeError> {
+        var tokens = Vector<String>.create();
+        for (word in value.split(" ")) {
+            oom(tokens.push(oom(String.from(word))?))?;
+        }
+        return this.fold(name, borrow tokens);
+    }
+
+    /// An unstructured header (`Subject`): as it is when it is printable ASCII without `=?`, else encoded words.
+    fn unstructured(borrow mut this, name: StringView, value: StringView) -> Result<void, MimeError> {
+        if (isAsciiPrintable(value) && !value.contains("=?")) {
+            return this.header(name, value);
+        }
+        var tokens = Vector<String>.create();
+        encodedWords(value, mut tokens)?;
+        return this.fold(name, borrow tokens);
+    }
+
+    fn addresses(borrow mut this, name: StringView, list: borrow Vector<Mailbox>) -> Result<void, MimeError> {
+        var tokens = Vector<String>.create();
+        for (k in 0..list.length) {
+            let m = borrow list[k];
+            let display = m.display.view();
+            let start = tokens.length;
+            if (display.length > 0) {
+                if (isPhraseAtoms(display)) {
+                    for (word in display.split(" ")) {
+                        oom(tokens.push(oom(String.from(word))?))?;
+                    }
+                } else if (isAsciiPrintable(display) && !display.contains("=?")) {
+                    var q = oom(String.from("\""))?;
+                    for (b in display.bytes()) {
+                        if (b == '"' || b == '\\') {
+                            oom(q.append("\\"))?;
+                        }
+                        let _ = oom(q.appendChar(b as u32))?;
+                    }
+                    oom(q.append("\""))?;
+                    oom(tokens.push(q))?;
+                } else {
+                    encodedWords(display, mut tokens)?;
+                }
+                var a = oom(String.from("<"))?;
+                oom(a.append(m.addr.view()))?;
+                oom(a.append(">"))?;
+                oom(tokens.push(a))?;
+            } else {
+                oom(tokens.push(oom(String.from(m.addr.view()))?))?;
+            }
+            if (k + 1 < list.length) {
+                let last = tokens.length - 1;
+                oom(tokens[last].append(","))?;
+            }
+            let _ = start;
+        }
+        return this.fold(name, borrow tokens);
+    }
+
+    fn multipartHead(borrow mut this, subtype: StringView, boundary: StringView) -> Result<void, MimeError> {
+        this.raw("Content-Type: multipart/")?;
+        this.raw(subtype)?;
+        this.raw(";\r\n boundary=\"")?;
+        this.raw(boundary)?;
+        return this.raw("\"\r\n\r\n");
+    }
+
+    /// The delimiter before a part. The CRLF before it belongs to it, so a part's body has no CRLF of its own at
+    /// the end.
+    fn open(borrow mut this, boundary: StringView) -> Result<void, MimeError> {
+        if (!this.out.view().endsWith("\r\n\r\n".bytes())) {
+            this.raw("\r\n")?;
+        }
+        this.raw("--")?;
+        this.raw(boundary)?;
+        return this.raw("\r\n");
+    }
+
+    fn close(borrow mut this, boundary: StringView) -> Result<void, MimeError> {
+        this.raw("\r\n--")?;
+        this.raw(boundary)?;
+        return this.raw("--");
+    }
+
+    /// A text part: 7-bit when it is plain ASCII in short lines, quoted-printable otherwise.
+    fn textPart(borrow mut this, subtype: StringView, text: StringView) -> Result<void, MimeError> {
+        var parts = Vector<StringView>.create();
+        oom(lines(text, mut parts))?;
+        var plain = true;
+        for (k in 0..parts.length) {
+            let line = parts[k];
+            if (line.length > 76 || !isAsciiPrintable(line) || line.contains("=") || line.endsWith(" ") ||
+                line.startsWith("--")) {
+                plain = false;
+                break;
+            }
+        }
+        this.raw("Content-Type: text/")?;
+        this.raw(subtype)?;
+        this.raw("; charset=utf-8\r\n")?;
+        this.raw(
+            if (plain) "Content-Transfer-Encoding: 7bit\r\n\r\n"
+                else "Content-Transfer-Encoding: quoted-printable\r\n\r\n",
+        )?;
+        for (k in 0..parts.length) {
+            if (k > 0) {
+                this.raw("\r\n")?;
+            }
+            if (plain) {
+                this.raw(parts[k])?;
+            } else {
+                this.quotedPrintable(parts[k])?;
+            }
+        }
+        return Ok();
+    }
+
+    /// One line as quoted-printable, with soft breaks so that no line passes 76 characters.
+    fn quotedPrintable(borrow mut this, line: StringView) -> Result<void, MimeError> {
+        let b = line.bytes();
+        var column: usize = 0;
+        for (i in 0..b.length) {
+            let c = b[i];
+            let last = i + 1 == b.length;
+            var piece = [0u8; 3];
+            var n: usize = 1;
+            if ((c >= 33 && c <= 126 && c != '=') || ((c == ' ' || c == '\t') && !last)) {
+                piece[0] = c;
+            } else {
+                piece[0] = '=';
+                piece[1] = HEX.bytes()[(c >> 4) as usize];
+                piece[2] = HEX.bytes()[(c & 15) as usize];
+                n = 3;
+            }
+            // Room for the piece and, unless it ends the line, a soft break's `=`.
+            let room: usize = if (last) 76 else 75;
+            if (column + n > room) {
+                this.raw("=\r\n")?;
+                column = 0;
+            }
+            oom(this.out.extend(piece[..n]))?;
+            column += n;
+        }
+        return Ok();
+    }
+
+    /// An attachment or inline part: base64 in lines of 76.
+    fn binaryPart(
+        borrow mut this,
+        contentType: StringView,
+        name: StringView,
+        inline: bool,
+        data: Slice<u8>,
+    ) -> Result<void, MimeError> {
+        this.raw("Content-Type: ")?;
+        this.raw(contentType)?;
+        if (!inline) {
+            this.raw(";")?;
+            this.parameter("name", name)?;
+        }
+        this.raw("\r\nContent-Transfer-Encoding: base64\r\n")?;
+        if (inline) {
+            this.raw("Content-ID: <")?;
+            this.raw(name)?;
+            this.raw(">\r\nContent-Disposition: inline\r\n\r\n")?;
+        } else {
+            this.raw("Content-Disposition: attachment;")?;
+            this.parameter("filename", name)?;
+            this.raw("\r\n\r\n")?;
+        }
+        var encoded = Vector<u8>.create();
+        oom(Base64.encode(data, mut encoded))?;
+        var at: usize = 0;
+        while (at < encoded.length) {
+            if (at > 0) {
+                this.raw("\r\n")?;
+            }
+            let end = (at + 76).min(encoded.length);
+            oom(this.out.extend(encoded.view()[at..end]))?;
+            at = end;
+        }
+        return Ok();
+    }
+
+    /// `\r\n name="value"`, or RFC 2231's `name*=utf-8''…`, in continuations when it is long.
+    fn parameter(borrow mut this, name: StringView, value: StringView) -> Result<void, MimeError> {
+        var plain = isAsciiPrintable(value) && value.length <= 60;
+        for (b in value.bytes()) {
+            if (b == '"' || b == '\\') {
+                plain = false;
+            }
+        }
+        if (plain) {
+            this.raw("\r\n ")?;
+            this.raw(name)?;
+            this.raw("=\"")?;
+            this.raw(value)?;
+            return this.raw("\"");
+        }
+        var encoded = String.create();
+        for (b in value.bytes()) {
+            let keep = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '.' ||
+                b == '-' || b == '_';
+            if (keep) {
+                let _ = oom(encoded.appendChar(b as u32))?;
+            } else {
+                oom(encoded.append("%"))?;
+                oom(encoded.appendHex(b as u64, 2, true))?;
+            }
+        }
+        let e = encoded.view();
+        var at: usize = 0;
+        var section: usize = 0;
+        while (at < e.length || section == 0) {
+            var end = (at + 50).min(e.length);
+            // Not inside a %XX.
+            if (end < e.length && end >= 1 && e.bytes()[end - 1] == '%') {
+                end -= 1;
+            } else if (end < e.length && end >= 2 && e.bytes()[end - 2] == '%') {
+                end -= 2;
+            }
+            if (section > 0) {
+                this.raw(";")?;
+            }
+            this.raw("\r\n ")?;
+            this.raw(name)?;
+            this.raw("*")?;
+            var digits = String.create();
+            oom(digits.appendNumber(section))?;
+            this.raw(digits.view())?;
+            this.raw("*=")?;
+            if (section == 0) {
+                this.raw("utf-8''")?;
+            }
+            this.raw(e[at..end])?;
+            at = end;
+            section += 1;
+        }
+        return Ok();
+    }
+}
+
+/// `text` as RFC 2047 encoded words of at most 75 characters, in UTF-8, B or Q, whichever is shorter; no word
+/// splits a character.
+fn encodedWords(text: StringView, out: borrow mut Vector<String>) -> Result<void, MimeError> {
+    var qLength: usize = 0;
+    for (b in text.bytes()) {
+        qLength += if (isQSafe(b) || b == ' ') 1 else 3;
+    }
+    let useB = (text.length + 2) / 3 * 4 < qLength;
+    // Group whole characters into chunks whose encoding fits 52 characters, so that a word (64 with `=?utf-8?X?` and
+    // `?=`) fits on one line after the longest header name the writer uses, `Reply-To: `.
+    var start: usize = 0;
+    var length: usize = 0;
+    var count: usize = 0;
+    for (c in text.chars()) {
+        var piece: usize = 0;
+        if (useB) {
+            piece = c.length;
+        } else {
+            for (b in text[c.offset..c.offset + c.length].bytes()) {
+                piece += if (isQSafe(b) || b == ' ') 1 else 3;
+            }
+        }
+        let next = if (useB) (count + piece + 2) / 3 * 4 else length + piece;
+        if (next > 52 && c.offset > start) {
+            oom(out.push(encodedWord(text[start..c.offset], useB)?))?;
+            start = c.offset;
+            length = 0;
+            count = 0;
+        }
+        length += piece;
+        count += piece;
+    }
+    if (start < text.length || text.length == 0) {
+        oom(out.push(encodedWord(text[start..], useB)?))?;
+    }
+    return Ok();
+}
+
+fn isQSafe(b: u8) -> bool =>
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '!' || b == '*' || b == '+' ||
+        b == '-' || b == '/';
+
+fn encodedWord(text: StringView, useB: bool) -> Result<String, MimeError> {
+    var w = oom(String.from(if (useB) "=?utf-8?b?" else "=?utf-8?q?"))?;
+    if (useB) {
+        var v = Vector<u8>.create();
+        oom(Base64.encode(text.bytes(), mut v))?;
+        let _ = oom(w.appendUtf8(v.view()))?;
+    } else {
+        for (b in text.bytes()) {
+            if (b == ' ') {
+                oom(w.append("_"))?;
+            } else if (isQSafe(b)) {
+                let _ = oom(w.appendChar(b as u32))?;
+            } else {
+                oom(w.append("="))?;
+                oom(w.appendHex(b as u64, 2, true))?;
+            }
+        }
+    }
+    oom(w.append("?="))?;
+    return Ok(w);
+}

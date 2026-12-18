@@ -1,0 +1,11 @@
+[package]
+name = "fake-oracle"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+fake = "=5.1.0"
+rand = "=0.10.5"
+
+[workspace]

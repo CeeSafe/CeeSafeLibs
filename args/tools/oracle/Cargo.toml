@@ -1,0 +1,11 @@
+[package]
+name = "args-oracle"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+clap = { version = "=4.6.10", default-features = false, features = ["std", "help", "usage", "error-context", "suggestions", "wrap_help", "env"] }
+shlex = "=2.0.1"
+
+[workspace]

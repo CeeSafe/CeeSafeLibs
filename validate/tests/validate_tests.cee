@@ -1,0 +1,111 @@
+// The table in cases.txt, which tools/oracle printed with Laravel for Rust 0.3.0's format checks over
+// email_address 0.2.10, idna 1.1.0, uuid 1.29.3, ulid 1.2.1 and Rust's std::net: an input in hex, a check, and
+// the answer.
+
+fn nibble(b: u8) -> u8 => if (b <= '9') b - '0' else b - 'a' + 10;
+
+fn unhex(text: StringView) -> String {
+    if (text == "-") {
+        return String.create();
+    }
+    var bytes = Vector<u8>.create();
+    let b = text.bytes();
+    var i: usize = 0;
+    while (i + 1 < b.length) {
+        bytes.push(nibble(b[i]) * 16 + nibble(b[i + 1]))!;
+        i += 2;
+    }
+    return String.from(StringView.fromUtf8(bytes[..])!)!;
+}
+
+fn yes(b: bool) -> StringView => if (b) "yes" else "no";
+
+fn answer(check: StringView, input: StringView) -> String {
+    var s = String.create();
+    if (check == "email") {
+        s.append(yes(Email.isValid(input)))!;
+    } else if (check == "ip") {
+        s.append(yes(IpAddress.parse(input).isSome()))!;
+    } else if (check == "ipv4") {
+        s.append(yes(Ipv4.parse(input).isSome()))!;
+    } else if (check == "ipv6") {
+        s.append(yes(Ipv6.parse(input).isSome()))!;
+    } else if (check == "mac") {
+        s.append(yes(MacAddress.isValid(input)))!;
+    } else if (check == "hexColor") {
+        s.append(yes(HexColor.isValid(input)))!;
+    } else if (check == "ulid") {
+        s.append(yes(Ulid.isValid(input)))!;
+    } else if (check == "uuid") {
+        s.append(yes(Uuid.isValid(input, null)))!;
+        for (v in [0u8, 1, 4, 7, 8, 9]) {
+            s.append(",")!;
+            s.append(yes(Uuid.isValid(input, Some(v))))!;
+        }
+    }
+    return s;
+}
+
+@test
+fn table() -> Result<void, TestFailure> {
+    var count: u64 = 0;
+    var failures: u64 = 0;
+    for (line in embedText("cases.txt").split("\n")) {
+        if (line.length == 0) {
+            continue;
+        }
+        let tab = line.indexOf("\t")!;
+        let rest = line[tab + 1..];
+        let tab2 = rest.indexOf("\t")!;
+        let check = rest[..tab2];
+        let want = rest[tab2 + 1..];
+        let input = unhex(line[..tab]);
+        let got = answer(check, input.view());
+        count += 1;
+        if (got.view() != want) {
+            failures += 1;
+            if (failures <= 30) {
+                let i = input.view();
+                let g = got.view();
+                Console.writeLine($"{check} <{i}>: want {want}, got {g}");
+            }
+        }
+    }
+    Console.writeLine($"{count} cases, {failures} differences");
+    Check.isTrue(count > 12000, "the table has its cases")?;
+    return Check.equalU64(0, failures);
+}
+
+@test
+fn roundTrips() -> Result<void, TestFailure> {
+    Check.equalText("2001:db8::1", Ipv6.parse("2001:0DB8:0:0:0:0:0:1")!.toString()!.view())?;
+    Check.equalText("::", Ipv6.parse("0:0:0:0:0:0:0:0")!.toString()!.view())?;
+    Check.equalText("1:0:0:2::3", Ipv6.parse("1:0:0:2:0:0:0:3")!.toString()!.view())?;
+    Check.equalText("::ffff:102:304", Ipv6.parse("::ffff:1.2.3.4")!.toString()!.view())?;
+    Check.equalText("10.0.0.1", IpAddress.parse("10.0.0.1")!.toString()!.view())?;
+    let net = IpNetwork.parse("10.0.0.0/8")!;
+    Check.isTrue(net.contains(borrow IpAddress.parse("10.200.3.4")!), "in 10/8")?;
+    Check.isTrue(!net.contains(borrow IpAddress.parse("11.0.0.1")!), "not in 10/8")?;
+    Check.isTrue(!net.contains(borrow IpAddress.parse("::1")!), "IPv6 not in an IPv4 network")?;
+    let v6 = IpNetwork.parse("2001:db8::/33")!;
+    Check.isTrue(v6.contains(borrow IpAddress.parse("2001:db8:7fff::1")!), "in /33")?;
+    Check.isTrue(!v6.contains(borrow IpAddress.parse("2001:db8:8000::1")!), "not in /33")?;
+    Check.isTrue(IpNetwork.parse("10.0.0.0/33").isNull(), "a prefix over 32")?;
+    Check.isTrue(IpNetwork.parse("10.0.0.0/08").isNull(), "a prefix with a leading zero")?;
+    Check.equalU64(32, IpNetwork.parse("10.0.0.1")!.prefixLength() as u64)?;
+    Check.equalText("00:1a:2b:3c:4d:5e", MacAddress.parse("001A.2B3C.4D5E")!.toString()!.view())?;
+    let u = Uuid.parse("{550E8400-E29B-41D4-A716-446655440000}")!;
+    Check.equalText("550e8400-e29b-41d4-a716-446655440000", u.toString()!.view())?;
+    Check.equalU64(4, u.version() as u64)?;
+    let r = Uuid.v4()!;
+    Check.isTrue(r.version() == 4 && r.isRfcVariant(), "a v4")?;
+    let s = Uuid.v7(1700000000000)!;
+    Check.isTrue(s.version() == 7 && s.isRfcVariant(), "a v7")?;
+    Check.isTrue(Uuid.isValid(s.toString()!.view(), Some(7)), "a v7 passes the rule")?;
+    let id = Ulid.parse("01ARZ3NDEKTSV4RRFFQ69G5FAV")!;
+    Check.equalText("01ARZ3NDEKTSV4RRFFQ69G5FAV", id.toString()!.view())?;
+    Check.equalU64(1469922850259, id.millis())?;
+    let made = Ulid.create(1700000000000)!;
+    Check.equalU64(1700000000000, made.millis())?;
+    return Check.isTrue(Ulid.isValid(made.toString()!.view()), "a new ULID reads back");
+}

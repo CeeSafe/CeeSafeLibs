@@ -1,0 +1,366 @@
+// The host parser (URL Standard section 3.5): IPv6 in brackets, opaque hosts of other schemes, and domains through
+// UTS #46 and the IPv4 parser.
+
+import idna.Idna;
+import idna.IdnaOptions;
+
+const HOST_NONE: u8 = 0;
+const HOST_DOMAIN: u8 = 1;
+const HOST_IPV4: u8 = 2;
+const HOST_IPV6: u8 = 3;
+const HOST_OPAQUE: u8 = 4;
+const HOST_EMPTY: u8 = 5;
+
+fn isForbiddenHost(c: u32) -> bool =>
+    c == 0 || c == '\t' || c == '\n' || c == '\r' || c == ' ' || c == '#' || c == '/' || c == ':' || c == '<' ||
+        c == '>' || c == '?' || c == '@' || c == '[' || c == '\\' || c == ']' || c == '^' || c == '|';
+
+fn isForbiddenDomain(c: u32) -> bool => isForbiddenHost(c) || c <= 0x1F || c == '%' || c == 0x7F;
+
+fn isDigit(c: u32) -> bool => c >= '0' && c <= '9';
+
+fn isHex(c: u32) -> bool => isDigit(c) || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+
+fn hexOf(c: u32) -> u32 => if (isDigit(c)) c - '0' else if (c >= 'a') c - 'a' + 10 else c - 'A' + 10;
+
+/// An IPv4 number (decimal, `0x` hex or `0` octal), capped above 2^32; null when it is not one.
+fn ipv4Number(part: Slice<u32>, nonDecimal: borrow mut bool) -> u64? {
+    if (part.length == 0) {
+        return null;
+    }
+    var digits = part;
+    var radix: u64 = 10;
+    if (digits.length >= 2 && digits[0] == '0' && (digits[1] == 'x' || digits[1] == 'X')) {
+        digits = digits[2..];
+        radix = 16;
+        nonDecimal = true;
+    } else if (digits.length >= 2 && digits[0] == '0') {
+        digits = digits[1..];
+        radix = 8;
+        nonDecimal = true;
+    }
+    var value: u64 = 0;
+    for (c in digits) {
+        let d: u64 = if (radix == 16 && isHex(c)) hexOf(c) as u64 else if (isDigit(c)) (c - '0') as u64 else 99;
+        if (d >= radix) {
+            return null;
+        }
+        value = value * radix + d;
+        if (value > 0x1_0000_0000) {
+            value = 0x1_0000_0001;
+        }
+    }
+    return Some(value);
+}
+
+/// Whether the domain's last label (a trailing dot aside) is a number, so that it must be IPv4.
+fn endsInNumber(domain: Slice<u32>) -> bool {
+    var end = domain.length;
+    if (end > 0 && domain[end - 1] == '.') {
+        end -= 1;
+        if (end == 0) {
+            return false;
+        }
+    }
+    var start = end;
+    while (start > 0 && domain[start - 1] != '.') {
+        start -= 1;
+    }
+    let last = domain[start..end];
+    if (last.length == 0) {
+        return false;
+    }
+    var digits = true;
+    for (c in last) {
+        digits = digits && isDigit(c);
+    }
+    var ignored = false;
+    return digits || ipv4Number(last, mut ignored).isSome();
+}
+
+/// The IPv4 parser: up to four parts, the last filling the bytes left.
+fn parseIpv4(domain: Slice<u32>, report: borrow mut Vector<UrlViolation>) -> Result<u32?, AllocError> {
+    var parts = Vector<Slice<u32>>.create();
+    var start: usize = 0;
+    for (k in 0..domain.length + 1) {
+        if (k == domain.length || domain[k] == '.') {
+            parts.push(domain[start..k])?;
+            start = k + 1;
+        }
+    }
+    if (parts[parts.length - 1].length == 0) {
+        report.push(UrlViolation.Ipv4EmptyPart)?;
+        if (parts.length > 1) {
+            let _ = parts.pop();
+        }
+    }
+    if (parts.length > 4) {
+        return Ok(null);
+    }
+    var numbers = Vector<u64>.create();
+    var nonDecimal = false;
+    for (k in 0..parts.length) {
+        let n = ipv4Number(parts[k], mut nonDecimal) ?? { return Ok(null); };
+        numbers.push(n)?;
+    }
+    if (nonDecimal) {
+        report.push(UrlViolation.Ipv4NonDecimalPart)?;
+    }
+    for (k in 0..numbers.length) {
+        if (numbers[k] > 255) {
+            if (k + 1 < numbers.length) {
+                return Ok(null);
+            }
+            report.push(UrlViolation.Ipv4OutOfRangePart)?;
+        }
+    }
+    let count = numbers.length;
+    let last = numbers[count - 1];
+    if (last >= (1u64 << truncate<u32>(8 * (5 - count)))) {
+        return Ok(null);
+    }
+    var ip = last;
+    for (k in 0..count - 1) {
+        ip += numbers[k] << truncate<u32>(8 * (3 - k));
+    }
+    return Ok(Some(truncate<u32>(ip)));
+}
+
+/// The IPv6 parser; null on failure.
+fn parseIpv6(input: Slice<u32>) -> [u16; 8]? {
+    var address = [0u16; 8];
+    var piece: usize = 0;
+    var compress: usize? = null;
+    var p: usize = 0;
+    let n = input.length;
+    if (p < n && input[p] == ':') {
+        if (p + 1 >= n || input[p + 1] != ':') {
+            return null;
+        }
+        p += 2;
+        piece += 1;
+        compress = Some(piece);
+    }
+    while (p < n) {
+        if (piece == 8) {
+            return null;
+        }
+        if (input[p] == ':') {
+            if (compress.isSome()) {
+                return null;
+            }
+            p += 1;
+            piece += 1;
+            compress = Some(piece);
+            continue;
+        }
+        var value: u32 = 0;
+        var length: usize = 0;
+        while (length < 4 && p < n && isHex(input[p])) {
+            value = value * 16 + hexOf(input[p]);
+            p += 1;
+            length += 1;
+        }
+        if (p < n && input[p] == '.') {
+            if (length == 0) {
+                return null;
+            }
+            p -= length;
+            if (piece > 6) {
+                return null;
+            }
+            var seen: u32 = 0;
+            while (p < n) {
+                var part: u32? = null;
+                if (seen > 0) {
+                    if (input[p] == '.' && seen < 4) {
+                        p += 1;
+                    } else {
+                        return null;
+                    }
+                }
+                if (p >= n || !isDigit(input[p])) {
+                    return null;
+                }
+                while (p < n && isDigit(input[p])) {
+                    let d = input[p] - '0';
+                    match (part) {
+                        null => { part = Some(d); }
+                        Some(v) => {
+                            if (v == 0) {
+                                return null;
+                            }
+                            part = Some(v * 10 + d);
+                        }
+                    }
+                    if ((part ?? 0) > 255) {
+                        return null;
+                    }
+                    p += 1;
+                }
+                address[piece] = truncate<u16>(address[piece] as u32 * 0x100 + (part ?? 0));
+                seen += 1;
+                if (seen == 2 || seen == 4) {
+                    piece += 1;
+                }
+            }
+            if (seen != 4) {
+                return null;
+            }
+            break;
+        } else if (p < n && input[p] == ':') {
+            p += 1;
+            if (p >= n) {
+                return null;
+            }
+        } else if (p < n) {
+            return null;
+        }
+        address[piece] = truncate<u16>(value);
+        piece += 1;
+    }
+    match (compress) {
+        Some(c) => {
+            var swaps = piece - c;
+            piece = 7;
+            while (piece != 0 && swaps > 0) {
+                let t = address[piece];
+                address[piece] = address[c + swaps - 1];
+                address[c + swaps - 1] = t;
+                piece -= 1;
+                swaps -= 1;
+            }
+        }
+        null => {
+            if (piece != 8) {
+                return null;
+            }
+        }
+    }
+    return Some(address);
+}
+
+fn serializeIpv6(address: borrow [u16; 8], out: borrow mut String) -> Result<void, AllocError> {
+    // The first longest run of two or more zero pieces becomes "::".
+    var best: usize? = null;
+    var bestLength: usize = 1;
+    var k: usize = 0;
+    while (k < 8) {
+        if (address[k] == 0) {
+            var end = k;
+            while (end < 8 && address[end] == 0) {
+                end += 1;
+            }
+            if (end - k > bestLength) {
+                best = Some(k);
+                bestLength = end - k;
+            }
+            k = end;
+        } else {
+            k += 1;
+        }
+    }
+    out.append("[")?;
+    var ignoring = false;
+    for (i in 0..8) {
+        if (ignoring && address[i] == 0) {
+            continue;
+        }
+        ignoring = false;
+        if (best == Some(i)) {
+            out.append(if (i == 0) "::" else ":")?;
+            ignoring = true;
+            continue;
+        }
+        out.appendHex(address[i] as u64, 1, false)?;
+        if (i != 7) {
+            out.append(":")?;
+        }
+    }
+    return out.append("]");
+}
+
+fn codePointsOf(text: StringView) -> Result<Vector<u32>, AllocError> {
+    var out = Vector<u32>.create();
+    for (ch in text.chars()) {
+        out.push(ch.value)?;
+    }
+    return Ok(out);
+}
+
+/// The host parser: the host's kind and its serialization into `out`, or null on failure.
+fn parseHost(
+    input: Slice<u32>,
+    opaque: bool,
+    out: borrow mut String,
+    report: borrow mut Vector<UrlViolation>,
+) -> Result<u8?, AllocError> {
+    if (input.length > 0 && input[0] == '[') {
+        if (input[input.length - 1] != ']') {
+            return Ok(null);
+        }
+        let address = parseIpv6(input[1..input.length - 1]) ?? { return Ok(null); };
+        serializeIpv6(borrow address, out)?;
+        return Ok(Some(HOST_IPV6));
+    }
+    if (opaque) {
+        for (k in 0..input.length) {
+            let c = input[k];
+            if (isForbiddenHost(c)) {
+                return Ok(null);
+            }
+            if (c == '%' && !(k + 2 < input.length && isHex(input[k + 1]) && isHex(input[k + 2]))) {
+                report.push(UrlViolation.InvalidUrlUnit)?;
+            } else if (c != '%' && !isUrlCodePoint(c)) {
+                report.push(UrlViolation.InvalidUrlUnit)?;
+            }
+            encodeInto(out, c, C0_SET)?;
+        }
+        return Ok(Some(HOST_OPAQUE));
+    }
+    var text = String.create();
+    for (c in input) {
+        let _ = text.appendChar(c)?;
+    }
+    let decoded = percentDecode(text.view().bytes(), false)?;
+    let domain = StringView.fromUtf8(decoded[..]) ?? { return Ok(null); };
+    let ascii = match (Idna.toAscii(domain, IdnaOptions.url())) {
+        Ok(a) => a,
+        Err(_) => { return Ok(null); }
+    };
+    if (ascii.length == 0) {
+        return Ok(null);
+    }
+    let points = codePointsOf(ascii.view())?;
+    for (c in points[..]) {
+        if (isForbiddenDomain(c)) {
+            return Ok(null);
+        }
+    }
+    if (endsInNumber(points[..])) {
+        let ip = parseIpv4(points[..], report)? ?? { return Ok(null); };
+        out.appendNumber(ip >> 24)?;
+        out.append(".")?;
+        out.appendNumber(ip >> 16 & 0xFF)?;
+        out.append(".")?;
+        out.appendNumber(ip >> 8 & 0xFF)?;
+        out.append(".")?;
+        out.appendNumber(ip & 0xFF)?;
+        return Ok(Some(HOST_IPV4));
+    }
+    out.append(ascii.view())?;
+    return Ok(Some(HOST_DOMAIN));
+}
+
+/// A URL code point (section 1.3), for the validation errors.
+fn isUrlCodePoint(c: u32) -> bool {
+    if (c < 0x80) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || isDigit(c) || c == '!' || c == '$' || c == '&' ||
+            c == '\'' || c == '(' || c == ')' || c == '*' || c == '+' || c == ',' || c == '-' || c == '.' ||
+            c == '/' || c == ':' || c == ';' || c == '=' || c == '?' || c == '@' || c == '_' || c == '~';
+    }
+    if (c < 0xA0 || (c >= 0xD800 && c <= 0xDFFF) || c > 0x10FFFD) {
+        return false;
+    }
+    return !((c >= 0xFDD0 && c <= 0xFDEF) || (c & 0xFFFE) == 0xFFFE);
+}

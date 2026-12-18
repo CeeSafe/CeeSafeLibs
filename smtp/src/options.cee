@@ -1,0 +1,328 @@
+import tls.TlsConfig;
+
+/// How the connection is protected.
+public enum SmtpSecurity {
+    /// TLS from the first byte (`smtps://`, port 465; RFC 8314).
+    Implicit,
+    /// STARTTLS, and the connection fails if the server does not offer it (the default for `smtp://`).
+    StartTls,
+    /// STARTTLS when the server offers it, plain text otherwise (`tls=opportunistic`).
+    StartTlsIfOffered,
+    /// No TLS (`tls=none`): a local catcher such as Mailpit.
+    None,
+}
+
+/// The AUTH mechanism to use when the options name a user.
+public enum SmtpAuth {
+    /// PLAIN if the server offers it, else LOGIN.
+    Auto,
+    Plain,
+    Login,
+    /// OAuth 2 bearer token (the password is the token), as Gmail and Microsoft 365 take it.
+    XOAuth2,
+}
+
+/// Where and how to submit mail. Made from a URL with `parse`, or from `create(host, port)` and the setters.
+public struct SmtpOptions {
+    host: String;
+    port: u16;
+    security: SmtpSecurity;
+    username: String;
+    password: String;
+    auth: SmtpAuth;
+    insecureAuth: bool;
+    helo: String;
+    connectMs: u64;
+    commandMs: u64;
+    dataEndMs: u64;
+    tlsConfig: TlsConfig?;
+
+    /// `host` and `port` with STARTTLS required, no user, `EHLO localhost`, and RFC 5321 §4.5.3.2's timeouts:
+    /// 5 minutes for a command's reply, 10 for the reply to the end of the data; 30 seconds to connect.
+    public fn create(host: StringView, port: u16) -> Result<SmtpOptions, SmtpError> {
+        if (host.length == 0 || host.length > 253 || hasControl(host)) {
+            return Err(SmtpError.of(SmtpErrorKind.InvalidOptions));
+        }
+        return Ok(SmtpOptions {
+            host: oom(String.from(host))?,
+            port: port,
+            security: SmtpSecurity.StartTls,
+            username: String.create(),
+            password: String.create(),
+            auth: SmtpAuth.Auto,
+            insecureAuth: false,
+            helo: oom(String.from("localhost"))?,
+            connectMs: 30000,
+            commandMs: 300000,
+            dataEndMs: 600000,
+            tlsConfig: null,
+        });
+    }
+
+    /// Reads `smtp://[user[:password]@]host[:port][?name=value&…]` or `smtps://…`. The user and password are
+    /// percent-decoded. The port is 587 for `smtp` and 465 for `smtps` when not given. Parameters:
+    /// `tls=starttls|opportunistic|none` (smtp only), `auth=auto|plain|login|xoauth2`, `insecure-auth=true` (allow
+    /// AUTH without TLS), `helo=name`, `timeout=seconds` (each command), `data-timeout=seconds`,
+    /// `connect-timeout=seconds`.
+    public fn parse(url: StringView) -> Result<SmtpOptions, SmtpError> {
+        let bad = SmtpErrorKind.InvalidOptions;
+        var rest = url;
+        var implicit = false;
+        if (rest.startsWithIgnoreAsciiCase("smtps://")) {
+            implicit = true;
+            rest = rest[8..];
+        } else if (rest.startsWithIgnoreAsciiCase("smtp://")) {
+            rest = rest[7..];
+        } else {
+            return Err(SmtpError.of(bad));
+        }
+        var query = "";
+        match (rest.indexOf("?")) {
+            Some(q) => {
+                query = rest[q + 1..];
+                rest = rest[..q];
+            }
+            null => {}
+        }
+        if (rest.endsWith("/")) {
+            rest = rest[..rest.length - 1];
+        }
+        var user = String.create();
+        var password = String.create();
+        match (rest.lastIndexOf("@")) {
+            Some(at) => {
+                let info = rest[..at];
+                rest = rest[at + 1..];
+                match (info.indexOf(":")) {
+                    Some(colon) => {
+                        percentDecode(info[..colon], mut user)?;
+                        percentDecode(info[colon + 1..], mut password)?;
+                    }
+                    null => { percentDecode(info, mut user)?; }
+                }
+            }
+            null => {}
+        }
+        var host = rest;
+        var port: u16 = if (implicit) 465 else 587;
+        if (rest.startsWith("[")) {
+            let close = rest.indexOf("]") ?? { return Err(SmtpError.of(bad)); };
+            host = rest[1..close];
+            let after = rest[close + 1..];
+            if (after.length > 0) {
+                if (!after.startsWith(":")) {
+                    return Err(SmtpError.of(bad));
+                }
+                port = parsePort(after[1..]) ?? { return Err(SmtpError.of(bad)); };
+            }
+        } else {
+            match (rest.lastIndexOf(":")) {
+                Some(colon) => {
+                    host = rest[..colon];
+                    port = parsePort(rest[colon + 1..]) ?? { return Err(SmtpError.of(bad)); };
+                }
+                null => {}
+            }
+        }
+        if (host.contains("/")) {
+            return Err(SmtpError.of(bad));
+        }
+        var options = SmtpOptions.create(host, port)?;
+        if (implicit) {
+            options.security = SmtpSecurity.Implicit;
+        }
+        options.username = user;
+        options.password = password;
+        if (query.length > 0) {
+            for (pair in query.split("&")) {
+                let eq = pair.indexOf("=") ?? { return Err(SmtpError.of(bad)); };
+                let name = pair[..eq];
+                var value = String.create();
+                percentDecode(pair[eq + 1..], mut value)?;
+                options.setParameter(name, value.view())?;
+            }
+        }
+        return Ok(options);
+    }
+
+    fn setParameter(borrow mut this, name: StringView, value: StringView) -> Result<void, SmtpError> {
+        if (name == "tls") {
+            match (this.security) {
+                SmtpSecurity.Implicit => { return Err(invalid()); }
+                _ => {}
+            }
+            if (value.equalsIgnoreAsciiCase("starttls")) {
+                this.security = SmtpSecurity.StartTls;
+            } else if (value.equalsIgnoreAsciiCase("opportunistic")) {
+                this.security = SmtpSecurity.StartTlsIfOffered;
+            } else if (value.equalsIgnoreAsciiCase("none")) {
+                this.security = SmtpSecurity.None;
+            } else {
+                return Err(invalid());
+            }
+        } else if (name == "auth") {
+            if (value.equalsIgnoreAsciiCase("auto")) {
+                this.auth = SmtpAuth.Auto;
+            } else if (value.equalsIgnoreAsciiCase("plain")) {
+                this.auth = SmtpAuth.Plain;
+            } else if (value.equalsIgnoreAsciiCase("login")) {
+                this.auth = SmtpAuth.Login;
+            } else if (value.equalsIgnoreAsciiCase("xoauth2")) {
+                this.auth = SmtpAuth.XOAuth2;
+            } else {
+                return Err(invalid());
+            }
+        } else if (name == "insecure-auth") {
+            this.insecureAuth = value == "true" || value == "1";
+        } else if (name == "helo") {
+            this.setHelo(value)?;
+        } else if (name == "timeout") {
+            this.commandMs = seconds(value) ?? { return Err(invalid()); };
+        } else if (name == "data-timeout") {
+            this.dataEndMs = seconds(value) ?? { return Err(invalid()); };
+        } else if (name == "connect-timeout") {
+            this.connectMs = seconds(value) ?? { return Err(invalid()); };
+        } else {
+            return Err(invalid());
+        }
+        return Ok();
+    }
+
+    /// The user and password (or OAuth token) for AUTH; an empty user means no AUTH.
+    public fn setCredentials(borrow mut this, user: StringView, password: StringView) -> Result<void, SmtpError> {
+        this.username.clear();
+        oom(this.username.append(user))?;
+        this.password.clear();
+        return oom(this.password.append(password));
+    }
+
+    public fn setSecurity(borrow mut this, security: SmtpSecurity) {
+        this.security = security;
+    }
+
+    public fn setAuth(borrow mut this, auth: SmtpAuth) {
+        this.auth = auth;
+    }
+
+    /// Lets AUTH send the password over a connection without TLS (a test server, a relay on localhost).
+    public fn allowInsecureAuth(borrow mut this, allow: bool) {
+        this.insecureAuth = allow;
+    }
+
+    /// The name given in EHLO: a domain or an address literal such as `[192.0.2.1]`.
+    public fn setHelo(borrow mut this, name: StringView) -> Result<void, SmtpError> {
+        if (name.length == 0 || name.length > 255 || hasControl(name) || name.contains(" ")) {
+            return Err(SmtpError.of(SmtpErrorKind.InvalidOptions));
+        }
+        this.helo.clear();
+        return oom(this.helo.append(name));
+    }
+
+    /// The timeouts, in milliseconds: to connect (and finish TLS), for each command's reply, and for the reply to
+    /// the end of the data.
+    public fn setTimeouts(borrow mut this, connectMs: u64, commandMs: u64, dataEndMs: u64) {
+        this.connectMs = connectMs;
+        this.commandMs = commandMs;
+        this.dataEndMs = dataEndMs;
+    }
+
+    /// The TLS configuration to verify the server with; the system's trusted roots when none is set.
+    public fn setTls(borrow mut this, config: TlsConfig) {
+        this.tlsConfig = Some(config);
+    }
+
+    public fn hostName(borrow this) -> StringView => this.host.view();
+
+    public fn portNumber(borrow this) -> u16 => this.port;
+
+    public fn securityMode(borrow this) -> SmtpSecurity => this.security;
+
+    public fn user(borrow this) -> StringView => this.username.view();
+
+    public fn authMechanism(borrow this) -> SmtpAuth => this.auth;
+}
+
+fn invalid() -> SmtpError => SmtpError.of(SmtpErrorKind.InvalidOptions);
+
+fn hasControl(text: StringView) -> bool {
+    for (b in text.bytes()) {
+        if (b < 0x20 || b == 0x7F) {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn parsePort(text: StringView) -> u16? {
+    if (text.length == 0 || text.length > 5) {
+        return null;
+    }
+    var n: u32 = 0;
+    for (b in text.bytes()) {
+        if (b < '0' || b > '9') {
+            return null;
+        }
+        n = n * 10 + ((b - '0') as u32);
+    }
+    if (n == 0 || n > 65535) {
+        return null;
+    }
+    return Some(truncate<u16>(n));
+}
+
+fn seconds(text: StringView) -> u64? {
+    if (text.length == 0 || text.length > 9) {
+        return null;
+    }
+    var n: u64 = 0;
+    for (b in text.bytes()) {
+        if (b < '0' || b > '9') {
+            return null;
+        }
+        n = n * 10 + ((b - '0') as u64);
+    }
+    if (n == 0) {
+        return null;
+    }
+    return Some(n * 1000);
+}
+
+fn hexValue(b: u8) -> u8? {
+    if (b >= '0' && b <= '9') {
+        return Some(b - '0');
+    }
+    if (b >= 'a' && b <= 'f') {
+        return Some(b - 'a' + 10);
+    }
+    if (b >= 'A' && b <= 'F') {
+        return Some(b - 'A' + 10);
+    }
+    return null;
+}
+
+/// `%XX` decoded; the result must be UTF-8 without control characters.
+fn percentDecode(text: StringView, out: borrow mut String) -> Result<void, SmtpError> {
+    let bad = SmtpErrorKind.InvalidOptions;
+    var bytes = Vector<u8>.create();
+    let b = text.bytes();
+    var i: usize = 0;
+    while (i < b.length) {
+        if (b[i] == '%') {
+            if (i + 2 >= b.length) {
+                return Err(SmtpError.of(bad));
+            }
+            let hi = hexValue(b[i + 1]) ?? { return Err(SmtpError.of(bad)); };
+            let lo = hexValue(b[i + 2]) ?? { return Err(SmtpError.of(bad)); };
+            oom(bytes.push(hi * 16 + lo))?;
+            i += 3;
+        } else {
+            oom(bytes.push(b[i]))?;
+            i += 1;
+        }
+    }
+    let decoded = StringView.fromUtf8(bytes.view()) ?? { return Err(SmtpError.of(bad)); };
+    if (hasControl(decoded)) {
+        return Err(SmtpError.of(bad));
+    }
+    return oom(out.append(decoded));
+}

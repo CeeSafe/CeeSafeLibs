@@ -1,0 +1,157 @@
+// The table of cases in cases.txt: templates with a context, and MiniJinja's output or error kind for them, as
+// tools/oracle wrote them from cases.in.
+
+import json.Json;
+
+struct Case {
+    name: String;
+    options: String;
+    context: String;
+    names: Vector<String>;
+    sources: Vector<String>;
+    expected: String;
+    error: String;
+    isError: bool;
+}
+
+fn newCase(name: StringView) -> Case => Case {
+    name: String.from(name)!,
+    options: String.create(),
+    context: String.from("{}")!,
+    names: Vector<String>.create(),
+    sources: Vector<String>.create(),
+    expected: String.create(),
+    error: String.create(),
+    isError: false,
+};
+
+/// The cases, read from `text`.
+fn parseCases(text: StringView) -> Vector<Case> {
+    var cases = Vector<Case>.create();
+    // 0: none, 1: template, 2: output
+    var section: u32 = 0;
+    var lines = Vector<StringView>.create();
+    var nl = false;
+    for (line in text.split("\n")) {
+        let header = line.startsWith("### ") || line.startsWith("@@ ");
+        if (header && section != 0) {
+            var body = String.create();
+            for (k in 0..lines.length) {
+                if (k > 0) {
+                    body.append("\n")!;
+                }
+                body.append(lines[k])!;
+            }
+            if (nl) {
+                body.append("\n")!;
+            }
+            let last = cases.length - 1;
+            if (section == 1) {
+                cases[last].sources.push(body)!;
+            } else {
+                cases[last].expected = body;
+            }
+            section = 0;
+            lines.clear();
+        }
+        if (line.startsWith("### ")) {
+            cases.push(newCase(line[4..]))!;
+        } else if (line.startsWith("@@ ")) {
+            let rest = line[3..];
+            let last = cases.length - 1;
+            if (rest.startsWith("options ")) {
+                cases[last].options = String.from(rest[8..])!;
+            } else if (rest.startsWith("context ")) {
+                cases[last].context = String.from(rest[8..])!;
+            } else if (rest.startsWith("template ")) {
+                var name = rest[9..];
+                nl = name.endsWith(" nl");
+                if (nl) {
+                    name = name[..name.length - 3];
+                }
+                cases[last].names.push(String.from(name)!)!;
+                section = 1;
+            } else if (rest.startsWith("output")) {
+                nl = rest == "output nl";
+                section = 2;
+            } else if (rest.startsWith("error ")) {
+                cases[last].error = String.from(rest[6..])!;
+                cases[last].isError = true;
+            }
+        } else if (section != 0) {
+            lines.push(line)!;
+        }
+    }
+    return cases;
+}
+
+/// Renders `c`: the output, or `error: Kind`.
+fn run(c: borrow Case) -> String {
+    var env = Environment.create();
+    var syntax = Syntax.defaults();
+    for (o in c.options.view().split(" ")) {
+        if (o == "semistrict") {
+            env.setUndefined(Undefined.SemiStrict);
+        } else if (o == "strict") {
+            env.setUndefined(Undefined.Strict);
+        } else if (o == "trim_blocks") {
+            syntax.trimBlocks = true;
+        } else if (o == "lstrip_blocks") {
+            syntax.lstripBlocks = true;
+        } else if (o == "keep_trailing_newline") {
+            syntax.keepTrailingNewline = true;
+        } else if (o == "html") {
+            env.setAutoEscape(AutoEscape.Html);
+        } else if (o == "noescape") {
+            env.setAutoEscape(AutoEscape.Off);
+        }
+    }
+    env.setSyntax(syntax);
+    var out = String.create();
+    for (k in 0..c.names.length) {
+        match (env.addTemplate(c.names[k].view(), c.sources[k].view())) {
+            Ok => {}
+            Err(e) => {
+                out.append("error: ")!;
+                out.append(e.kind.name())!;
+                return out;
+            }
+        }
+    }
+    let json = Json.parse(c.context.bytes())!;
+    let context = Value.fromJson(borrow json)!;
+    match (env.render(c.names[0].view(), borrow context)) {
+        Ok(s) => { return s; }
+        Err(e) => {
+            out.append("error: ")!;
+            out.append(e.kind.name())!;
+            return out;
+        }
+    }
+}
+
+@test
+fn table() -> Result<void, TestFailure> {
+    let cases = parseCases(embedText("cases.txt"));
+    var failures: u64 = 0;
+    for (k in 0..cases.length) {
+        let c = borrow cases[k];
+        var want = String.create();
+        if (c.isError) {
+            want.append("error: ")!;
+            want.append(c.error.view())!;
+        } else {
+            want.append(c.expected.view())!;
+        }
+        let got = run(c);
+        if (got.view() != want.view()) {
+            failures += 1;
+            let name = c.name.view();
+            let g = got.view();
+            let w = want.view();
+            Console.writeLine($"--- {name}\n  got:  {g}\n  want: {w}");
+        }
+    }
+    Check.isTrue(cases.length > 200, "the table has its cases")?;
+    return Check.equalU64(0, failures);
+}

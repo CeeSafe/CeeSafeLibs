@@ -1,0 +1,321 @@
+/// What an argument does when it is given: clap's `ArgAction`.
+enum ArgAction {
+    Set,
+    Append,
+    SetTrue,
+    Count,
+    Help,
+    Version,
+}
+
+/// A declaration of a positional argument (`Command.argument`) or an option (`Command.option`), built by calls:
+/// `Arg.named("force").short('f').flag().help("…")`. A text that cannot be stored marks the declaration, and
+/// `argument` or `option` then fails with `Alloc`.
+public struct Arg {
+    id: String;
+    longName: String;
+    hasLong: bool;
+    shortChar: u8;
+    positional: bool;
+    action: ArgAction;
+    manyValues: bool;
+    hyphenValues: bool;
+    isRequired: bool;
+    hasDefault: bool;
+    defaultText: String;
+    valueNameText: String;
+    choiceList: Vector<String>;
+    requiresList: Vector<String>;
+    conflictsList: Vector<String>;
+    envName: String;
+    isHidden: bool;
+    isGlobal: bool;
+    helpText: String;
+    aliasList: Vector<String>;
+    order: usize;
+    index: usize;
+    failed: bool;
+
+    /// An argument named `id`: the name `Matches` knows it by, and an option's long name unless `long` sets one.
+    public fn named(id: StringView) -> Arg {
+        var a = Arg {
+            id: String.create(),
+            longName: String.create(),
+            hasLong: false,
+            shortChar: 0,
+            positional: false,
+            action: ArgAction.Set,
+            manyValues: false,
+            hyphenValues: false,
+            isRequired: false,
+            hasDefault: false,
+            defaultText: String.create(),
+            valueNameText: String.create(),
+            choiceList: Vector<String>.create(),
+            requiresList: Vector<String>.create(),
+            conflictsList: Vector<String>.create(),
+            envName: String.create(),
+            isHidden: false,
+            isGlobal: false,
+            helpText: String.create(),
+            aliasList: Vector<String>.create(),
+            order: 999,
+            index: 0,
+            failed: false,
+        };
+        a.failed = a.id.append(id).isErr();
+        return a;
+    }
+
+    fn put(borrow mut this, field: borrow mut String, text: StringView) {
+        field.clear();
+        if (field.append(text).isErr()) {
+            this.failed = true;
+        }
+    }
+
+    fn push(borrow mut this, list: borrow mut Vector<String>, text: StringView) {
+        match (String.from(text)) {
+            Ok(s) => {
+                if (list.push(s).isErr()) {
+                    this.failed = true;
+                }
+            }
+            Err(_) => { this.failed = true; }
+        }
+    }
+
+    /// The option's short name: `-f`.
+    public fn short(this, c: u8) -> Arg {
+        var a = this;
+        a.shortChar = c;
+        return a;
+    }
+
+    /// The option's long name (`--name`), when it differs from the id.
+    public fn long(this, name: StringView) -> Arg {
+        var a = this;
+        var text = String.create();
+        a.put(mut text, name);
+        a.longName = text;
+        a.hasLong = true;
+        return a;
+    }
+
+    /// Another long name, listed in the help (clap's `visible_alias`).
+    public fn alias(this, name: StringView) -> Arg {
+        var a = this;
+        var list = replace(mut a.aliasList, Vector<String>.create());
+        a.push(mut list, name);
+        a.aliasList = list;
+        return a;
+    }
+
+    /// An option without a value: `Matches.flag` is true when it is given (clap's `SetTrue`).
+    public fn flag(this) -> Arg {
+        var a = this;
+        a.action = ArgAction.SetTrue;
+        return a;
+    }
+
+    /// An option without a value that counts how often it is given: `-vvv` (clap's `Count`).
+    public fn count(this) -> Arg {
+        var a = this;
+        a.action = ArgAction.Count;
+        return a;
+    }
+
+    /// Several values: for an option, one each time it is given (`--tag a --tag b`, clap's `Append`); for the last
+    /// positional argument, every remaining one (`<ids>...`).
+    public fn many(this) -> Arg {
+        var a = this;
+        a.action = ArgAction.Append;
+        a.manyValues = true;
+        return a;
+    }
+
+    /// The last positional argument takes everything after it, options included (clap's `trailing_var_arg`).
+    public fn trailing(this) -> Arg {
+        var a = this;
+        a.action = ArgAction.Append;
+        a.manyValues = true;
+        a.hyphenValues = true;
+        return a;
+    }
+
+    public fn required(this) -> Arg {
+        var a = this;
+        a.isRequired = true;
+        return a;
+    }
+
+    /// The value's name in the help and usage: `--min-votes <VOTES>`.
+    public fn valueName(this, name: StringView) -> Arg {
+        var a = this;
+        var text = String.create();
+        a.put(mut text, name);
+        a.valueNameText = text;
+        return a;
+    }
+
+    /// The value when the argument is not given.
+    public fn defaultValue(this, value: StringView) -> Arg {
+        var a = this;
+        var text = String.create();
+        a.put(mut text, value);
+        a.defaultText = text;
+        a.hasDefault = true;
+        return a;
+    }
+
+    /// The only values accepted, listed in the help.
+    public fn choices(this, values: Slice<StringView>) -> Arg {
+        var a = this;
+        var list = replace(mut a.choiceList, Vector<String>.create());
+        for (v in values) {
+            a.push(mut list, v);
+        }
+        a.choiceList = list;
+        return a;
+    }
+
+    /// When this argument is given, `id` must be given too.
+    public fn requires(this, id: StringView) -> Arg {
+        var a = this;
+        var list = replace(mut a.requiresList, Vector<String>.create());
+        a.push(mut list, id);
+        a.requiresList = list;
+        return a;
+    }
+
+    /// This argument and `id` cannot both be given.
+    public fn conflictsWith(this, id: StringView) -> Arg {
+        var a = this;
+        var list = replace(mut a.conflictsList, Vector<String>.create());
+        a.push(mut list, id);
+        a.conflictsList = list;
+        return a;
+    }
+
+    /// When the argument is not given, the environment variable `name` gives its value; the help shows it.
+    public fn env(this, name: StringView) -> Arg {
+        var a = this;
+        var text = String.create();
+        a.put(mut text, name);
+        a.envName = text;
+        return a;
+    }
+
+    /// Accepted but left out of the help and usage.
+    public fn hidden(this) -> Arg {
+        var a = this;
+        a.isHidden = true;
+        return a;
+    }
+
+    /// Declared once, accepted by every subcommand too; its value is the same at every level.
+    public fn global(this) -> Arg {
+        var a = this;
+        a.isGlobal = true;
+        return a;
+    }
+
+    /// The line in the help.
+    public fn help(this, text: StringView) -> Arg {
+        var a = this;
+        var t = String.create();
+        a.put(mut t, text);
+        a.helpText = t;
+        return a;
+    }
+
+    fn takesValue(borrow this) -> bool => match (this.action) {
+        ArgAction.Set => true,
+        ArgAction.Append => true,
+        _ => false,
+    };
+
+    fn clone(borrow this) -> Result<Arg, AllocError> {
+        var a = Arg.named(this.id.view());
+        if (a.failed) {
+            return Err(AllocError.OutOfMemory);
+        }
+        a.longName = String.from(this.longName.view())?;
+        a.hasLong = this.hasLong;
+        a.shortChar = this.shortChar;
+        a.positional = this.positional;
+        a.action = this.action;
+        a.manyValues = this.manyValues;
+        a.hyphenValues = this.hyphenValues;
+        a.isRequired = this.isRequired;
+        a.hasDefault = this.hasDefault;
+        a.defaultText = String.from(this.defaultText.view())?;
+        a.valueNameText = String.from(this.valueNameText.view())?;
+        a.choiceList = cloneList(borrow this.choiceList)?;
+        a.requiresList = cloneList(borrow this.requiresList)?;
+        a.conflictsList = cloneList(borrow this.conflictsList)?;
+        a.envName = String.from(this.envName.view())?;
+        a.isHidden = this.isHidden;
+        a.isGlobal = this.isGlobal;
+        a.helpText = String.from(this.helpText.view())?;
+        a.aliasList = cloneList(borrow this.aliasList)?;
+        a.order = this.order;
+        a.index = this.index;
+        return Ok(a);
+    }
+
+    /// clap's `stylize_arg_suffix`: ` <VALUE>` for an option that takes one, `<name>` or `[name]` (and `...`) for a
+    /// positional argument, `...` for a counter. `required` overrides the declaration's.
+    fn writeSuffix(borrow this, required: bool?, out: borrow mut String) -> Result<void, AllocError> {
+        if (this.positional) {
+            let req = required ?? this.isRequired;
+            out.append(if (req) "<" else "[")?;
+            out.append(this.shownValueName())?;
+            out.append(if (req) ">" else "]")?;
+            if (this.manyValues) {
+                out.append("...")?;
+            }
+            return Ok();
+        }
+        if (this.takesValue()) {
+            out.append(" <")?;
+            out.append(this.shownValueName())?;
+            out.append(">")?;
+        } else {
+            match (this.action) {
+                ArgAction.Count => { out.append("...")?; }
+                _ => {}
+            }
+        }
+        return Ok();
+    }
+
+    fn shownValueName(borrow this) -> StringView =>
+        if (this.valueNameText.length > 0) this.valueNameText.view() else this.id.view();
+
+    /// clap's `Display` of an argument (`stylized`): `--name <VALUE>`, `-n`, `<name>...`.
+    fn writeDisplay(borrow this, required: bool?, out: borrow mut String) -> Result<void, AllocError> {
+        if (this.hasLong) {
+            out.append("--")?;
+            out.append(this.longName.view())?;
+        } else if (this.shortChar != 0) {
+            out.append("-")?;
+            let _ = out.appendChar(this.shortChar as u32)?;
+        }
+        return this.writeSuffix(required, out);
+    }
+
+    fn display(borrow this) -> Result<String, AllocError> {
+        var s = String.create();
+        this.writeDisplay(null, mut s)?;
+        return Ok(s);
+    }
+}
+
+fn cloneList(list: borrow Vector<String>) -> Result<Vector<String>, AllocError> {
+    var out = Vector<String>.create();
+    for (k in 0..list.length) {
+        out.push(String.from(list[k].view())?)?;
+    }
+    return Ok(out);
+}

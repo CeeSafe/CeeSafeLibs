@@ -1,0 +1,156 @@
+// The URL Standard's percent-encode sets (section 1.3) and percent-decoding.
+
+const C0_SET: u8 = 0;
+const FRAGMENT_SET: u8 = 1;
+const QUERY_SET: u8 = 2;
+const SPECIAL_QUERY_SET: u8 = 3;
+const PATH_SET: u8 = 4;
+const USERINFO_SET: u8 = 5;
+const COMPONENT_SET: u8 = 6;
+const FORM_SET: u8 = 7;
+
+fn inSet(c: u32, set: u8) -> bool {
+    if (c < 0x20 || c > 0x7E) {
+        return true;
+    }
+    if (set == C0_SET) {
+        return false;
+    }
+    if (set == FRAGMENT_SET) {
+        return c == ' ' || c == '"' || c == '<' || c == '>' || c == '`';
+    }
+    if (c == ' ' || c == '"' || c == '#' || c == '<' || c == '>') {
+        return true;
+    }
+    if (set == QUERY_SET) {
+        return false;
+    }
+    if (set == SPECIAL_QUERY_SET) {
+        return c == '\'';
+    }
+    if (c == '?' || c == '^' || c == '`' || c == '{' || c == '}') {
+        return true;
+    }
+    if (set == PATH_SET) {
+        return false;
+    }
+    if (c == '/' || c == ':' || c == ';' || c == '=' || c == '@' || c == '[' || c == '\\' || c == ']' || c == '|') {
+        return true;
+    }
+    if (set == USERINFO_SET) {
+        return false;
+    }
+    if (c == '$' || c == '%' || c == '&' || c == '+' || c == ',') {
+        return true;
+    }
+    if (set == COMPONENT_SET) {
+        return false;
+    }
+    return c == '!' || c == '\'' || c == '(' || c == ')' || c == '~';
+}
+
+fn appendByteEscape(out: borrow mut String, b: u8) -> Result<void, AllocError> {
+    out.append("%")?;
+    return out.appendHex(b as u64, 2, true);
+}
+
+/// `c` as itself, or its UTF-8 bytes percent-encoded when it is in `set`.
+fn encodeInto(out: borrow mut String, c: u32, set: u8) -> Result<void, AllocError> {
+    if (!inSet(c, set)) {
+        let _ = out.appendChar(c)?;
+        return Ok();
+    }
+    var bytes = [0u8; 4];
+    let n = utf8Of(c, mut bytes);
+    for (k in 0..n) {
+        appendByteEscape(out, bytes[k])?;
+    }
+    return Ok();
+}
+
+fn utf8Of(c: u32, out: borrow mut [u8; 4]) -> usize {
+    if (c < 0x80) {
+        out[0] = truncate<u8>(c);
+        return 1;
+    }
+    if (c < 0x800) {
+        out[0] = truncate<u8>(0xC0 | c >> 6);
+        out[1] = truncate<u8>(0x80 | c & 0x3F);
+        return 2;
+    }
+    if (c < 0x10000) {
+        out[0] = truncate<u8>(0xE0 | c >> 12);
+        out[1] = truncate<u8>(0x80 | c >> 6 & 0x3F);
+        out[2] = truncate<u8>(0x80 | c & 0x3F);
+        return 3;
+    }
+    out[0] = truncate<u8>(0xF0 | c >> 18);
+    out[1] = truncate<u8>(0x80 | c >> 12 & 0x3F);
+    out[2] = truncate<u8>(0x80 | c >> 6 & 0x3F);
+    out[3] = truncate<u8>(0x80 | c & 0x3F);
+    return 4;
+}
+
+fn hexValue(b: u8) -> u8? {
+    if (b >= '0' && b <= '9') {
+        return Some(b - '0');
+    }
+    if (b >= 'a' && b <= 'f') {
+        return Some(b - 'a' + 10);
+    }
+    if (b >= 'A' && b <= 'F') {
+        return Some(b - 'A' + 10);
+    }
+    return null;
+}
+
+/// The bytes of `text` with each `%XX` decoded (a `%` without two hex digits stays).
+fn percentDecode(text: Slice<u8>, plusAsSpace: bool) -> Result<Vector<u8>, AllocError> {
+    var out = Vector<u8>.create();
+    var i: usize = 0;
+    while (i < text.length) {
+        let b = text[i];
+        if (b == '%' && i + 2 < text.length) {
+            let h = hexValue(text[i + 1]);
+            let l = hexValue(text[i + 2]);
+            if (h.isSome() && l.isSome()) {
+                out.push((h ?? 0) * 16 + (l ?? 0))?;
+                i += 3;
+                continue;
+            }
+        }
+        out.push(if (plusAsSpace && b == '+') ' ' else b)?;
+        i += 1;
+    }
+    return Ok(out);
+}
+
+/// UTF-8 decoding with each invalid sequence as U+FFFD.
+fn decodeLossy(bytes: Slice<u8>, out: borrow mut String) -> Result<void, AllocError> {
+    var i: usize = 0;
+    while (i < bytes.length) {
+        var end = i + 1;
+        while (end < bytes.length && end < i + 4 && bytes[end] & 0xC0 == 0x80) {
+            end += 1;
+        }
+        // The longest valid prefix of the sequence starting at i.
+        var taken = false;
+        var n = end - i;
+        while (n > 0) {
+            match (StringView.fromUtf8(bytes[i..i + n])) {
+                Some(v) => {
+                    out.append(v)?;
+                    i += n;
+                    taken = true;
+                    break;
+                }
+                null => { n -= 1; }
+            }
+        }
+        if (!taken) {
+            let _ = out.appendChar(0xFFFD)?;
+            i += 1;
+        }
+    }
+    return Ok();
+}

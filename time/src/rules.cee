@@ -1,0 +1,485 @@
+// A zone's rules: the transitions and local time types of a TZif file (RFC 9636, versions 1 to 4), and the POSIX
+// `TZ` string of its footer (or of the `TZ` variable) for the times after the last transition. Every count and
+// offset of a file is checked before it is used: TZif files are untrusted input.
+
+/// Why a zone could not be had.
+public enum TimeError {
+    /// No zone by this name in the system's database or the bundled one.
+    UnknownZone,
+    /// A name that cannot be a zone's (empty, absolute, with `..` or other characters).
+    BadZoneName,
+    /// A TZif file or a POSIX `TZ` string that does not read.
+    BadZoneData,
+    /// A result outside ADR 0390's years -9999 to 9999, or a span too large.
+    OutOfRange,
+    /// Text that does not match its pattern or format.
+    BadText,
+    /// A pattern with an unknown or unsupported directive.
+    BadPattern,
+    /// The system refused a file read other than a missing file.
+    Io,
+    /// `until` or `since` in days or larger between times in two different zones.
+    MismatchedZones,
+    /// A unit `round` does not take (weeks, months or years).
+    BadUnit,
+    OutOfMemory,
+}
+
+/// A local time type: an offset east of UTC, whether it is daylight saving time, and its abbreviation (an index
+/// into the zone's abbreviation text, which ends at a NUL).
+struct LocalType {
+    offset: i32;
+    isDst: bool;
+    abbreviation: usize;
+}
+
+/// When a POSIX rule's change happens in a year: `Jn` (day 1 to 365, never February 29), `n` (day 0 to 365) or
+/// `Mm.w.d` (day `d` of week `w` of month `m`, week 5 the last).
+struct RuleDay {
+    kind: u8;
+    a: u32;
+    b: u32;
+    c: u32;
+}
+
+/// A POSIX `TZ` rule: standard time, and optionally daylight saving time with the days and local times it starts
+/// and ends (the time of the start in standard time, of the end in daylight time).
+struct PosixRule {
+    standardOffset: i32;
+    standardName: String;
+    hasDst: bool;
+    dstOffset: i32;
+    dstName: String;
+    start: RuleDay;
+    startTime: i32;
+    end: RuleDay;
+    endTime: i32;
+}
+
+/// A zone's rules, shared (through `Arc`) by the `TzZone`s that name it.
+struct Rules {
+    name: String;
+    transitions: Vector<i64>;
+    typeIndex: Vector<u8>;
+    types: Vector<LocalType>;
+    abbreviations: Vector<u8>;
+    footer: PosixRule?;
+}
+
+fn be32(b: Slice<u8>, i: usize) -> u32 =>
+    (b[i] as u32) << 24 | (b[i + 1] as u32) << 16 | (b[i + 2] as u32) << 8 | b[i + 3] as u32;
+
+fn be64(b: Slice<u8>, i: usize) -> i64 {
+    var v: u64 = 0;
+    for (k in 0..8usize) {
+        v = v << 8 | b[i + k] as u64;
+    }
+    return truncate<i64>(v);
+}
+
+fn signed32(v: u32) -> i32 => truncate<i32>(v);
+
+fn oom<T>(r: Result<T, AllocError>) -> Result<T, TimeError> => match (r) {
+    Ok(v) => Ok(v),
+    Err(_) => Err(TimeError.OutOfMemory),
+};
+
+/// The six counts of a TZif header at `at`: isutcnt, isstdcnt, leapcnt, timecnt, typecnt, charcnt.
+fn counts(b: Slice<u8>, at: usize) -> [u32; 6]? {
+    if (b.length < at + 44 || b[at] != 'T' || b[at + 1] != 'Z' || b[at + 2] != 'i' || b[at + 3] != 'f') {
+        return null;
+    }
+    var c = [0u32; 6];
+    for (k in 0..6usize) {
+        c[k] = be32(b, at + 20 + 4 * k);
+        if (c[k] > 100000) {
+            return null;
+        }
+    }
+    return Some(c);
+}
+
+/// The length of a data block with these counts and `timeSize`-byte times.
+fn blockLength(c: borrow [u32; 6], timeSize: usize) -> usize =>
+    c[3] as usize * timeSize + c[3] as usize + c[4] as usize * 6 + c[5] as usize + c[2] as usize * (timeSize + 4) +
+        c[1] as usize + c[0] as usize;
+
+/// Reads a TZif file into rules named `name`.
+fn readTzif(name: StringView, b: Slice<u8>) -> Result<Rules, TimeError> {
+    let first = counts(b, 0) ?? { return Err(TimeError.BadZoneData); };
+    let version = b[4];
+    var at: usize = 44;
+    var c = first;
+    var timeSize: usize = 4;
+    if (version >= '2') {
+        at = 44 + blockLength(borrow first, 4);
+        c = counts(b, at) ?? { return Err(TimeError.BadZoneData); };
+        at += 44;
+        timeSize = 8;
+    }
+    let timeCount = c[3] as usize;
+    let typeCount = c[4] as usize;
+    let charCount = c[5] as usize;
+    if (typeCount == 0 || charCount == 0 || (c[1] != 0 && c[1] != c[4]) || (c[0] != 0 && c[0] != c[4])) {
+        return Err(TimeError.BadZoneData);
+    }
+    if (b.length < at + blockLength(borrow c, timeSize)) {
+        return Err(TimeError.BadZoneData);
+    }
+    var rules = Rules {
+        name: oom(String.from(name))?,
+        transitions: Vector<i64>.create(),
+        typeIndex: Vector<u8>.create(),
+        types: Vector<LocalType>.create(),
+        abbreviations: Vector<u8>.create(),
+        footer: null,
+    };
+    for (k in 0..timeCount) {
+        let t = if (timeSize == 8) be64(b, at + 8 * k) else signed32(be32(b, at + 4 * k)) as i64;
+        if (k > 0 && t <= rules.transitions[k - 1]) {
+            return Err(TimeError.BadZoneData);
+        }
+        oom(rules.transitions.push(t))?;
+    }
+    at += timeCount * timeSize;
+    for (k in 0..timeCount) {
+        if (b[at + k] as usize >= typeCount) {
+            return Err(TimeError.BadZoneData);
+        }
+        oom(rules.typeIndex.push(b[at + k]))?;
+    }
+    at += timeCount;
+    for (k in 0..typeCount) {
+        let offset = signed32(be32(b, at + 6 * k));
+        let dst = b[at + 6 * k + 4];
+        let index = b[at + 6 * k + 5] as usize;
+        if (offset == -2147483648 || offset <= -89999 || offset >= 93600 || dst > 1 || index >= charCount) {
+            return Err(TimeError.BadZoneData);
+        }
+        oom(rules.types.push(LocalType { offset: offset, isDst: dst == 1, abbreviation: index }))?;
+    }
+    at += typeCount * 6;
+    oom(rules.abbreviations.extend(b[at..at + charCount]))?;
+    if (b[at + charCount - 1] != 0) {
+        return Err(TimeError.BadZoneData);
+    }
+    at += blockLength(borrow c, timeSize) - timeCount * timeSize - timeCount - typeCount * 6;
+    if (version >= '2') {
+        // The footer: a newline, a POSIX TZ string (perhaps empty), a newline.
+        if (at >= b.length || b[at] != '\n') {
+            return Err(TimeError.BadZoneData);
+        }
+        var end = at + 1;
+        while (end < b.length && b[end] != '\n') {
+            end += 1;
+        }
+        if (end >= b.length) {
+            return Err(TimeError.BadZoneData);
+        }
+        if (end > at + 1) {
+            let text = StringView.fromUtf8(b[at + 1..end]) ?? { return Err(TimeError.BadZoneData); };
+            rules.footer = Some(parsePosix(text)?);
+        }
+    }
+    return Ok(rules);
+}
+
+/// Rules with one local type and no transitions: a fixed offset.
+fn fixedRules(name: StringView, offset: i32, abbreviation: StringView) -> Result<Rules, TimeError> {
+    var rules = Rules {
+        name: oom(String.from(name))?,
+        transitions: Vector<i64>.create(),
+        typeIndex: Vector<u8>.create(),
+        types: Vector<LocalType>.create(),
+        abbreviations: Vector<u8>.create(),
+        footer: null,
+    };
+    oom(rules.types.push(LocalType { offset: offset, isDst: false, abbreviation: 0 }))?;
+    oom(rules.abbreviations.extend(abbreviation.bytes()))?;
+    oom(rules.abbreviations.push(0))?;
+    return Ok(rules);
+}
+
+/// Rules from a POSIX `TZ` string alone (`EST5EDT,M3.2.0,M11.1.0`).
+fn posixRules(name: StringView, text: StringView) -> Result<Rules, TimeError> {
+    var rules = fixedRules(name, 0, "")?;
+    let rule = parsePosix(text)?;
+    rules.types[0].offset = rule.standardOffset;
+    rules.footer = Some(rule);
+    return Ok(rules);
+}
+
+/// A reader over a POSIX `TZ` string.
+struct PosixReader<region r> {
+    b: Slice<r, u8>;
+    at: usize;
+}
+
+impl<region r> PosixReader<r> {
+    fn peek(borrow this) -> u8 => if (this.at < this.b.length) this.b[this.at] else 0;
+
+    /// A zone abbreviation: three or more letters, or `<…>` of letters, digits, `+` and `-`.
+    fn name(borrow mut this) -> Result<String, TimeError> {
+        var out = String.create();
+        if (this.peek() == '<') {
+            this.at += 1;
+            while (this.peek() != '>') {
+                let c = this.peek();
+                if (!((c >= 'A' && c <= 'Z') ||
+                    (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '+' || c == '-')) {
+                    return Err(TimeError.BadZoneData);
+                }
+                oom(out.appendAscii(c))?;
+                this.at += 1;
+            }
+            this.at += 1;
+        } else {
+            while ((this.peek() >= 'A' && this.peek() <= 'Z') || (this.peek() >= 'a' && this.peek() <= 'z')) {
+                oom(out.appendAscii(this.peek()))?;
+                this.at += 1;
+            }
+        }
+        if (out.length < 3) {
+            return Err(TimeError.BadZoneData);
+        }
+        return Ok(out);
+    }
+
+    /// A number of at most `digits` digits.
+    fn number(borrow mut this, digits: usize) -> Result<u32, TimeError> {
+        var n: u32 = 0;
+        var count: usize = 0;
+        while (count < digits && this.peek() >= '0' && this.peek() <= '9') {
+            n = n * 10 + (this.peek() - '0') as u32;
+            this.at += 1;
+            count += 1;
+        }
+        return if (count == 0) Err(TimeError.BadZoneData) else Ok(n);
+    }
+
+    /// `[+-]hh[:mm[:ss]]` in seconds, hours up to `maxHours`.
+    fn time(borrow mut this, maxHours: u32) -> Result<i32, TimeError> {
+        var sign: i32 = 1;
+        if (this.peek() == '+' || this.peek() == '-') {
+            sign = if (this.peek() == '-') -1 else 1;
+            this.at += 1;
+        }
+        let h = this.number(3)?;
+        if (h > maxHours) {
+            return Err(TimeError.BadZoneData);
+        }
+        var seconds = truncate<i32>(h * 3600);
+        if (this.peek() == ':') {
+            this.at += 1;
+            let m = this.number(2)?;
+            if (m > 59) {
+                return Err(TimeError.BadZoneData);
+            }
+            seconds += truncate<i32>(m * 60);
+            if (this.peek() == ':') {
+                this.at += 1;
+                let s = this.number(2)?;
+                if (s > 59) {
+                    return Err(TimeError.BadZoneData);
+                }
+                seconds += truncate<i32>(s);
+            }
+        }
+        return Ok(sign * seconds);
+    }
+
+    /// A rule's day and, after `/`, its time (default 02:00).
+    fn day(borrow mut this) -> Result<(RuleDay, i32), TimeError> {
+        var day = RuleDay { kind: 0, a: 0, b: 0, c: 0 };
+        if (this.peek() == 'J') {
+            this.at += 1;
+            day.a = this.number(3)?;
+            if (day.a < 1 || day.a > 365) {
+                return Err(TimeError.BadZoneData);
+            }
+        } else if (this.peek() == 'M') {
+            this.at += 1;
+            day.kind = 2;
+            day.a = this.number(2)?;
+            if (this.peek() != '.') {
+                return Err(TimeError.BadZoneData);
+            }
+            this.at += 1;
+            day.b = this.number(1)?;
+            if (this.peek() != '.') {
+                return Err(TimeError.BadZoneData);
+            }
+            this.at += 1;
+            day.c = this.number(1)?;
+            if (day.a < 1 || day.a > 12 || day.b < 1 || day.b > 5 || day.c > 6) {
+                return Err(TimeError.BadZoneData);
+            }
+        } else {
+            day.kind = 1;
+            day.a = this.number(3)?;
+            if (day.a > 365) {
+                return Err(TimeError.BadZoneData);
+            }
+        }
+        var time: i32 = 7200;
+        if (this.peek() == '/') {
+            this.at += 1;
+            time = this.time(167)?;
+        }
+        return Ok((day, time));
+    }
+}
+
+/// Parses a POSIX `TZ` string, as TZif footers write it (RFC 9636 §3.3, with version 3's extensions).
+fn parsePosix(text: StringView) -> Result<PosixRule, TimeError> {
+    var r = PosixReader { b: text.bytes(), at: 0 };
+    let standardName = r.name()?;
+    // POSIX offsets are west of UTC; these are east.
+    let standardOffset = -r.time(24)?;
+    var rule = PosixRule {
+        standardOffset: standardOffset,
+        standardName: standardName,
+        hasDst: false,
+        dstOffset: standardOffset,
+        dstName: String.create(),
+        start: RuleDay { kind: 2, a: 3, b: 2, c: 0 },
+        startTime: 7200,
+        end: RuleDay { kind: 2, a: 11, b: 1, c: 0 },
+        endTime: 7200,
+    };
+    if (r.at < r.b.length) {
+        rule.hasDst = true;
+        rule.dstName = r.name()?;
+        rule.dstOffset = standardOffset + 3600;
+        if (r.peek() != ',' && r.at < r.b.length) {
+            rule.dstOffset = -r.time(24)?;
+        }
+        if (r.peek() == ',') {
+            r.at += 1;
+            let (start, startTime) = r.day()?;
+            if (r.peek() != ',') {
+                return Err(TimeError.BadZoneData);
+            }
+            r.at += 1;
+            let (end, endTime) = r.day()?;
+            rule.start = start;
+            rule.startTime = startTime;
+            rule.end = end;
+            rule.endTime = endTime;
+        }
+    }
+    if (r.at != r.b.length) {
+        return Err(TimeError.BadZoneData);
+    }
+    return Ok(rule);
+}
+
+/// The days since 1970-01-01 of a rule's day in `year`.
+fn ruleDay(day: RuleDay, year: i32) -> i64 {
+    let jan1 = Date.of(year, 1, 1)!.daysSinceEpoch();
+    if (day.kind == 0) {
+        // Jn: February 29 is never counted.
+        let n = day.a as i64;
+        return jan1 + n - 1 + (if (Date.isLeapYear(year) && n >= 60) 1 else 0);
+    }
+    if (day.kind == 1) {
+        return jan1 + day.a as i64;
+    }
+    let first = Date.of(year, day.a, 1)!;
+    let wantSunday = day.c;
+    let firstSunday = first.weekday().daysFromSunday();
+    var d = ((wantSunday + 7 - firstSunday) % 7) + 1 + (day.b - 1) * 7;
+    let last = Date.daysInMonth(year, day.a);
+    while (d > last) {
+        d -= 7;
+    }
+    return first.daysSinceEpoch() + (d - 1) as i64;
+}
+
+/// The instants daylight saving time starts and ends in `year` (UTC seconds).
+fn dstBounds(rule: borrow PosixRule, year: i32) -> (i64, i64) {
+    let start = ruleDay(rule.start, year) * 86400 + rule.startTime as i64 - rule.standardOffset as i64;
+    let end = ruleDay(rule.end, year) * 86400 + rule.endTime as i64 - rule.dstOffset as i64;
+    return (start, end);
+}
+
+/// Whether the rule is in daylight saving time at `t`.
+fn posixIsDst(rule: borrow PosixRule, t: i64) -> bool {
+    if (!rule.hasDst) {
+        return false;
+    }
+    // The year of `t` in standard time; years beyond ADR 0390's range are clamped.
+    let local = t + rule.standardOffset as i64;
+    let days = if (local >= 0) local / 86400 else (local - 86399) / 86400;
+    let year = match (Date.fromDaysSinceEpoch(days)) {
+        Some(d) => d.year(),
+        null => if (days < 0) -9999 else 9999,
+    };
+    let (start, end) = dstBounds(rule, year);
+    if (start < end) {
+        return t >= start && t < end;
+    }
+    return !(t >= end && t < start);
+}
+
+impl Rules {
+    /// The local time type in effect at `t`, or null when the footer applies.
+    fn typeAt(borrow this, t: i64) -> usize? {
+        let n = this.transitions.length;
+        if (n == 0) {
+            return if (this.footer.isSome()) null else Some(0);
+        }
+        if (t < this.transitions[0]) {
+            return Some(0);
+        }
+        if (t >= this.transitions[n - 1] && this.footer.isSome()) {
+            return null;
+        }
+        // The last transition at or before `t`.
+        var low: usize = 0;
+        var high = n;
+        while (high - low > 1) {
+            let middle = low + (high - low) / 2;
+            if (this.transitions[middle] <= t) {
+                low = middle;
+            } else {
+                high = middle;
+            }
+        }
+        return Some(this.typeIndex[low] as usize);
+    }
+
+    fn offsetAt(borrow this, t: i64) -> i32 {
+        match (this.typeAt(t)) {
+            Some(i) => { return this.types[i].offset; }
+            null => {}
+        }
+        let rule = this.footer.asBorrow()!;
+        return if (posixIsDst(rule, t)) rule.dstOffset else rule.standardOffset;
+    }
+
+    fn isDstAt(borrow this, t: i64) -> bool {
+        match (this.typeAt(t)) {
+            Some(i) => { return this.types[i].isDst; }
+            null => {}
+        }
+        return posixIsDst(this.footer.asBorrow()!, t);
+    }
+
+    /// The abbreviation in effect at `t`.
+    fn abbreviationAt(borrow this, t: i64) -> StringView {
+        match (this.typeAt(t)) {
+            Some(i) => {
+                let start = this.types[i].abbreviation;
+                var end = start;
+                while (end < this.abbreviations.length && this.abbreviations[end] != 0) {
+                    end += 1;
+                }
+                return StringView.fromUtf8(this.abbreviations[start..end]) ?? "";
+            }
+            null => {}
+        }
+        let rule = this.footer.asBorrow()!;
+        return if (posixIsDst(rule, t)) rule.dstName.view() else rule.standardName.view();
+    }
+}

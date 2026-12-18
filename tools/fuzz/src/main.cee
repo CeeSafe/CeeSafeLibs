@@ -1,0 +1,267 @@
+// A mutation fuzzer for the parsers of untrusted input that ADR 0409 names: idna, url and validate.
+//
+//     fuzz TARGET SEED COUNT        TARGET is idna, url, validate or sniff
+//
+// Each case is a seed input changed by one to four random edits (pieces inserted from an alphabet of awkward
+// text, bytes deleted, a piece repeated, two seeds spliced). A panic anywhere is a finding (the process stops with
+// the case on standard error, so the command line reproduces it); so is a broken property, printed and counted:
+// idna's ToASCII is idempotent, a URL's serialization parses to itself (also after a join and after each setter),
+// and validate's formats never panic. Exit status 1 when a property broke.
+
+import idna.Idna;
+import idna.IdnaOptions;
+import url.Url;
+import url.UrlSearchParams;
+import validate.Email;
+import validate.FileType;
+import validate.HexColor;
+import validate.IpAddress;
+import validate.IpNetwork;
+import validate.MacAddress;
+import validate.MimeTypes;
+import validate.Ulid;
+import validate.Uuid;
+
+struct Rng {
+    state: u64;
+
+    fn next(borrow mut this) -> u64 {
+        this.state = this.state ^ (this.state << 13);
+        this.state = this.state ^ (this.state >> 7);
+        this.state = this.state ^ (this.state << 17);
+        return this.state;
+    }
+
+    fn below(borrow mut this, n: usize) -> usize => truncate<usize>(this.next() % (n as u64));
+}
+
+static PIECES: [StringView; 64] = [
+    "a", "Z", "0", "9", ".", "..", "/", "//", "\\", ":", "::", "@", "#", "?", "&", "=", "%", "%2e", "%00", "%zz",
+    "[", "]", "[::1]", "[v1.x]", "-", "--", "xn--", "xn--a", "xn--ls8h", "_", "+", " ", "\t", "\n", "\u{0}",
+    "ß", "ﬀ", "Ⅸ", "。", "．", "\u{200C}", "\u{200D}", "\u{0300}", "١", "א", "ა", "日本", "😀", "\u{FFFD}",
+    "\u{10FFFF}", "http:", "file:", "javascript:", "localhost", "127.0.0.1", "0x7f.1", "4294967296", "::ffff:1.2.3.4",
+    "example.com", "user:pw", "@[", "%61", "ab", "%%",
+];
+
+static URL_SEEDS: [StringView; 16] = [
+    "http://example.com/a/b?c=d#e", "https://user:pass@xn--bcher-kva.example:8080/p/../q/./r?x#y",
+    "file:///C:/Windows/../x", "file://host/share/a", "mailto:someone@example.com", "data:text/plain,hi",
+    "http://[2001:db8::1]:80/", "http://0x7f.0.0.1/", "javascript:alert(1)", "web+demo:/.//not-a-host/",
+    "  http://EXAMPLE.com:0443/%7e?%20#%20  ", "http://a/b/c/d;p?q", "non-spec:/a/../b", "https://日本.example/ä",
+    "blob:https://example.com/uuid", "http://1.2.3.4.5/",
+];
+
+static IDNA_SEEDS: [StringView; 10] = [
+    "example.com", "bücher.example", "xn--bcher-kva.example", "faß.de", "日本語.jp", "a\u{200D}b.com",
+    "١٢٣.com", "ⅷ.example", "xn--.example", "-a-.b-",
+];
+
+static TEXT_SEEDS: [StringView; 14] = [
+    "ana@bücher.example", "a.b+c@example.co.uk", "\"quoted\"@example.com", "127.0.0.1", "::1", "10.0.0.0/8",
+    "2001:db8::/32", "01:23:45:67:89:ab", "123e4567-e89b-12d3-a456-426614174000", "01ARZ3NDEKTSV4RRFFQ69G5FAV",
+    "#ff00aa", "report.PDF", "archive.tar.gz", "x@[IPv6:::1]",
+];
+
+fn mutate(rng: borrow mut Rng, seeds: Slice<StringView>) -> String {
+    var s = String.from(seeds[rng.below(seeds.length)])!;
+    let edits = 1 + rng.below(4);
+    for (k in 0..edits) {
+        let choice = rng.below(5);
+        let at = boundary(s.view(), rng.below(s.length + 1));
+        if (choice <= 1) {
+            var t = String.from(s.view()[..at])!;
+            t.append(PIECES[rng.below(PIECES.length)])!;
+            t.append(s.view()[at..])!;
+            s = t;
+        } else if (choice == 2 && s.length > 0) {
+            let end = boundary(s.view(), at + 1 + rng.below(4));
+            var t = String.from(s.view()[..at])!;
+            t.append(s.view()[end..])!;
+            s = t;
+        } else if (choice == 3) {
+            let end = boundary(s.view(), at + rng.below(8));
+            var t = String.from(s.view()[..end])!;
+            t.append(s.view()[at..])!;
+            s = t;
+        } else {
+            let other = seeds[rng.below(seeds.length)];
+            let cut = boundary(other, rng.below(other.length + 1));
+            var t = String.from(s.view()[..at])!;
+            t.append(other[cut..])!;
+            s = t;
+        }
+    }
+    return s;
+}
+
+/// The nearest UTF-8 boundary at or before `i` (clamped to the length).
+fn boundary(s: StringView, i: usize) -> usize {
+    var k = if (i > s.length) s.length else i;
+    let b = s.bytes();
+    while (k > 0 && k < b.length && (b[k] & 0xC0) == 0x80) {
+        k -= 1;
+    }
+    return k;
+}
+
+struct Findings {
+    count: u64;
+
+    fn broke(borrow mut this, what: StringView, input: StringView, detail: StringView) {
+        this.count += 1;
+        if (this.count <= 20) {
+            Console.writeLine($"{what}: input \"{input}\": {detail}");
+        }
+    }
+}
+
+fn fuzzIdna(rng: borrow mut Rng, findings: borrow mut Findings) {
+    let input = mutate(rng, IDNA_SEEDS[..]);
+    let _ = Idna.toUnicode(input.view(), IdnaOptions.url());
+    let _ = Idna.toUnicode(input.view(), IdnaOptions.strict());
+    let _ = Idna.toAscii(input.view(), IdnaOptions.strict());
+    match (Idna.toAscii(input.view(), IdnaOptions.url())) {
+        Ok(a) => {
+            match (Idna.toAscii(a.view(), IdnaOptions.url())) {
+                Ok(b) => {
+                    if (a.view() != b.view()) {
+                        findings.broke("idna: ToASCII not idempotent", input.view(), b.view());
+                    }
+                }
+                Err(_) => { findings.broke("idna: ToASCII of a result fails", input.view(), a.view()); }
+            }
+        }
+        Err(_) => {}
+    }
+}
+
+fn reparses(what: StringView, input: StringView, u: borrow Url, findings: borrow mut Findings) {
+    match (Url.parse(u.href())) {
+        Ok(v) => {
+            if (v.href() != u.href()) {
+                let before = u.href();
+                let after = v.href();
+                var detail = String.from(before)!;
+                detail.append(" -> ")!;
+                detail.append(after)!;
+                findings.broke(what, input, detail.view());
+            }
+        }
+        Err(_) => { findings.broke(what, input, u.href()); }
+    }
+}
+
+fn fuzzUrl(rng: borrow mut Rng, findings: borrow mut Findings) {
+    let input = mutate(rng, URL_SEEDS[..]);
+    match (Url.parse(input.view())) {
+        Ok(u) => {
+            reparses("url: serialization does not reparse to itself", input.view(), borrow u, findings);
+            let other = mutate(rng, URL_SEEDS[..]);
+            match (u.join(other.view())) {
+                Ok(j) => { reparses("url: a join does not reparse to itself", other.view(), borrow j, findings); }
+                Err(_) => {}
+            }
+            let before = String.from(u.href())!;
+            var w = u;
+            let value = mutate(rng, URL_SEEDS[..]);
+            let which = rng.below(9);
+            let _ = match (which) {
+                0 => w.setProtocol(value.view()),
+                1 => w.setUsername(value.view()),
+                2 => w.setPassword(value.view()),
+                3 => w.setHost(value.view()),
+                4 => w.setHostname(value.view()),
+                5 => w.setPort(value.view()),
+                6 => w.setPathname(value.view()),
+                7 => w.setQuery(value.view()),
+                _ => w.setFragment(value.view()),
+            };
+            var what = String.from("url: a setter's result does not reparse to itself, setter ")!;
+            what.appendNumber(which)!;
+            what.append(" on ")!;
+            what.append(before.view())!;
+            // The protocol setter keeps a host `localhost` when it makes a file URL, which a parse then empties: the
+            // standard's own exception to the property, as browsers have it.
+            if (!(which == 0 && w.protocol() == "file" && w.host() == "localhost")) {
+                reparses(what.view(), value.view(), borrow w, findings);
+            }
+            let _ = w.path();
+        }
+        Err(_) => {}
+    }
+    let params = UrlSearchParams.parse(input.view())!;
+    let _ = params.serialize();
+}
+
+fn fuzzValidate(rng: borrow mut Rng, findings: borrow mut Findings) {
+    let input = mutate(rng, TEXT_SEEDS[..]);
+    let t = input.view();
+    let _ = Email.isValid(t);
+    let _ = IpAddress.parse(t);
+    let _ = IpNetwork.parse(t);
+    let _ = MacAddress.parse(t);
+    let _ = HexColor.isValid(t);
+    let _ = Uuid.parse(t);
+    let _ = Uuid.isValid(t, Some(7));
+    let _ = Ulid.parse(t);
+    let _ = MimeTypes.forPath(t);
+    let _ = MimeTypes.forExtension(t);
+    let _ = FileType.sniff(t.bytes());
+    if (findings.count > 1000000) {
+        findings.broke("unreachable", t, "");
+    }
+}
+
+static MAGIC: [Slice<u8>; 8] = [
+    "\u{89}PNG\r\n\u{1A}\n".bytes(), "%PDF-1.7".bytes(), "PK\u{3}\u{4}".bytes(), "GIF89a".bytes(),
+    "\u{7F}ELF".bytes(), "<?xml version=\"1.0\"?>".bytes(), "RIFF\u{0}\u{0}\u{0}\u{0}WEBPVP8 ".bytes(),
+    "ftypisom".bytes(),
+];
+
+fn fuzzSniff(rng: borrow mut Rng, findings: borrow mut Findings) {
+    var bytes = Vector<u8>.create();
+    // Sometimes a compound file's header, so that its directory and FAT walks run on random sectors.
+    if (rng.below(3) == 0) {
+        bytes.extend([0xD0u8, 0xCF, 0x11, 0xE0, 0xA1, 0xB1, 0x1A, 0xE1][..]);
+    } else {
+        bytes.extend(MAGIC[rng.below(MAGIC.length)]);
+    }
+    let n = rng.below(if (rng.below(8) == 0) 9000 else 600);
+    for (k in 0..n) {
+        let r = rng.next();
+        bytes.push(
+            if ((r & 3) == 0) truncate<u8>(
+                r >> 8,
+            ) else if ((r & 3) == 1) 0 else if ((r & 3) == 2) 0xFF else truncate<u8>(k),
+        )!;
+    }
+    let _ = FileType.sniff(bytes[..]);
+    if (findings.count > 1000000) {
+        findings.broke("unreachable", "", "");
+    }
+}
+
+fn main() -> i32 {
+    let target = Process.argument(1) ?? "";
+    let seed = NumberParsing.parseI64((Process.argument(2) ?? "1").bytes()) ?? 1;
+    let count = NumberParsing.parseI64((Process.argument(3) ?? "10000").bytes()) ?? 10000;
+    var rng = Rng { state: (truncate<u64>(seed) << 1) | 1 };
+    var findings = Findings { count: 0 };
+    for (k in 0..count) {
+        if (target == "idna") {
+            fuzzIdna(mut rng, mut findings);
+        } else if (target == "url") {
+            fuzzUrl(mut rng, mut findings);
+        } else if (target == "validate") {
+            fuzzValidate(mut rng, mut findings);
+        } else if (target == "sniff") {
+            fuzzSniff(mut rng, mut findings);
+        } else {
+            Console.writeErrorLine("usage: fuzz idna|url|validate|sniff SEED COUNT");
+            return 2;
+        }
+    }
+    let broken = findings.count;
+    Console.writeLine($"{target} seed {seed}: {count} cases, {broken} broken properties");
+    return if (broken == 0) 0 else 1;
+}

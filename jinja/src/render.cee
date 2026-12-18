@@ -1,0 +1,1241 @@
+// The renderer: walks a program's statements and evaluates its expressions. Variables live in `State.scopes`, a
+// stack of bindings: a `for`, `with`, block, include or macro call marks where its own begin and takes them away when
+// it ends, and a lookup searches from the top, then the render's context, then the environment's globals.
+
+const MAX_DEPTH: u32 = 500;
+
+struct Binding {
+    name: String;
+    value: Value;
+}
+
+/// What a host's filter, test or function can see of the render.
+public struct State {
+    scopes: Vector<Binding>;
+    /// Where the innermost frame's bindings begin.
+    frame: usize;
+    context: Value;
+    name: String;
+    autoEscape: bool;
+    undefined: Undefined;
+
+    /// The value a template would see by `name`.
+    public fn lookup(borrow this, name: StringView) -> Value {
+        var i = this.scopes.length;
+        while (i > 0) {
+            i -= 1;
+            if (this.scopes[i].name.view() == name) {
+                return this.scopes[i].value.clone();
+            }
+        }
+        match (borrow this.context) {
+            Value.Map(m) => {
+                match (m.get().get(name)) {
+                    Some(v) => { return v.clone(); }
+                    null => {}
+                }
+            }
+            _ => {}
+        }
+        return Value.Undefined;
+    }
+
+    /// The name of the template being rendered.
+    public fn templateName(borrow this) -> StringView => this.name.view();
+
+    /// Whether `{{ }}` escapes HTML here.
+    public fn autoEscapes(borrow this) -> bool => this.autoEscape;
+
+    /// What undefined values may do.
+    public fn undefinedBehavior(borrow this) -> Undefined => this.undefined;
+}
+
+/// A macro or a `call` block's body, with the bindings it saw where it was made.
+public struct MacroValue {
+    name: String;
+    program: Arc<Program>;
+    stmt: usize;
+    closure: Vector<Binding>;
+}
+
+/// A `for` loop's `loop` variable.
+public struct LoopValue {
+    index: usize;
+    length: usize;
+    depth: usize;
+    items: Arc<Vector<Value>>;
+    program: Arc<Program>;
+    stmt: usize;
+    changed: Arc<Mutex<Vector<Value>>>;
+}
+
+struct BlockRef {
+    program: Arc<Program>;
+    stmt: usize;
+}
+
+struct BlockLevels {
+    name: String;
+    /// The most derived template's block first.
+    levels: Vector<BlockRef>;
+}
+
+struct BlockFrame {
+    entry: usize;
+    level: usize;
+}
+
+enum Flow {
+    Normal,
+    Break,
+    Continue,
+}
+
+struct Renderer<region r> {
+    env: borrow(r) Environment;
+    st: State;
+    current: (Arc<Program>)?;
+    loaded: Vector<Arc<Program>>;
+    blocks: Vector<BlockLevels>;
+    blockStack: Vector<BlockFrame>;
+    /// The template an `extends` named, while the rest of the child runs.
+    parent: String?;
+    depth: u32;
+    steps: u64;
+}
+
+/// A string of `text`, marked safe when escaping is on.
+fn markup(text: String, safe: bool) -> Result<Value, Fail> => Ok(Value.fromString(text, safe)?);
+
+fn escapesByName(name: StringView) -> bool =>
+    name.endsWith(".html") || name.endsWith(".htm") || name.endsWith(".xml");
+
+fn undefinedError(detail: StringView) -> Fail => fail(ErrorKind.UndefinedError, detail);
+
+fn invalid(detail: StringView) -> Fail => fail(ErrorKind.InvalidOperation, detail);
+
+impl<region r> Renderer<r> {
+    fn create(env: borrow(r) Environment, context: Value) -> Renderer<r> => Renderer {
+        env: env,
+        st: State {
+            scopes: Vector<Binding>.create(),
+            frame: 0,
+            context: context,
+            name: String.create(),
+            autoEscape: false,
+            undefined: env.undefined,
+        },
+        current: null,
+        loaded: Vector<Arc<Program>>.create(),
+        blocks: Vector<BlockLevels>.create(),
+        blockStack: Vector<BlockFrame>.create(),
+        parent: null,
+        depth: 0,
+        steps: 0,
+    };
+
+    fn escapeFor(borrow this, name: StringView) -> bool => match (this.env.autoEscape) {
+        AutoEscape.ByName => escapesByName(name),
+        AutoEscape.Html => true,
+        AutoEscape.Off => false,
+    };
+
+    fn setName(borrow mut this, name: StringView) -> Result<void, Fail> {
+        this.st.name.clear();
+        this.st.name.append(name)?;
+        return Ok();
+    }
+
+    fn renderRoot(borrow mut this, program: Arc<Program>, out: borrow mut String) -> Result<void, Fail> {
+        this.st.autoEscape = this.escapeFor(program.get().templateName());
+        return this.runTemplate(program, out);
+    }
+
+    /// Renders a template, then the templates it extends.
+    fn runTemplate(borrow mut this, first: Arc<Program>, out: borrow mut String) -> Result<void, Fail> {
+        var program = first;
+        loop {
+            this.parent = null;
+            this.register(program.clone())?;
+            this.current = Some(program.clone());
+            let p = program.get();
+            this.setName(p.templateName())?;
+            var buffer = String.create();
+            let _ = this.execBody(p, p.body, mut buffer)?;
+            out.append(buffer.view())?;
+            match (replace(mut this.parent, null)) {
+                null => { return Ok(); }
+                Some(name) => {
+                    let next = this.load(name.view())? ?? {
+                        return Err(fail2(ErrorKind.TemplateNotFound, "template does not exist: ", name.view()));
+                    };
+                    program = next;
+                }
+            }
+        }
+    }
+
+    fn register(borrow mut this, program: Arc<Program>) -> Result<void, Fail> {
+        let p = program.get();
+        for (i in 0..p.blocks.length) {
+            let s = p.blocks[i];
+            let name = p.str(p.stmts[s].name);
+            var found = false;
+            for (k in 0..this.blocks.length) {
+                if (this.blocks[k].name.view() == name) {
+                    this.blocks[k].levels.push(BlockRef { program: program.clone(), stmt: s })?;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                var levels = Vector<BlockRef>.create();
+                levels.push(BlockRef { program: program.clone(), stmt: s })?;
+                this.blocks.push(BlockLevels { name: String.from(name)?, levels: levels })?;
+            }
+        }
+        return Ok();
+    }
+
+    /// The template `name`: added to the environment, loaded before in this render, or from the loader.
+    fn load(borrow mut this, name: StringView) -> Result<(Arc<Program>)?, Fail> {
+        match (this.env.added(name)) {
+            Some(p) => { return Ok(Some(p)); }
+            null => {}
+        }
+        for (i in 0..this.loaded.length) {
+            if (this.loaded[i].get().templateName() == name) {
+                return Ok(Some(this.loaded[i].clone()));
+            }
+        }
+        match (borrow this.env.loader) {
+            Some(l) => {
+                match (l.load(name)?) {
+                    Some(source) => {
+                        let program = Arc.create(parse(name, source, this.env.syntax)?)?;
+                        this.loaded.push(program.clone())?;
+                        return Ok(Some(program));
+                    }
+                    null => {}
+                }
+            }
+            null => {}
+        }
+        return Ok(null);
+    }
+
+    fn enter(borrow mut this) -> Result<void, Fail> {
+        this.depth += 1;
+        if (this.depth > MAX_DEPTH) {
+            return Err(invalid("recursion limit exceeded"));
+        }
+        return Ok();
+    }
+
+    // ---- scopes ----
+
+    fn pushFrame(borrow mut this) -> usize {
+        let saved = this.st.frame;
+        this.st.frame = this.st.scopes.length;
+        return saved;
+    }
+
+    fn popFrame(borrow mut this, saved: usize) {
+        this.st.scopes.truncate(this.st.frame);
+        this.st.frame = saved;
+    }
+
+    /// Binds `name` in the innermost frame, replacing a binding of it there.
+    fn bind(borrow mut this, name: StringView, value: Value) -> Result<void, Fail> {
+        var i = this.st.scopes.length;
+        while (i > this.st.frame) {
+            i -= 1;
+            if (this.st.scopes[i].name.view() == name) {
+                this.st.scopes[i].value = value;
+                return Ok();
+            }
+        }
+        this.st.scopes.push(Binding { name: String.from(name)?, value: value })?;
+        return Ok();
+    }
+
+    fn lookup(borrow this, name: StringView) -> Value {
+        let v = this.st.lookup(name);
+        if (!v.isUndefined()) {
+            return v;
+        }
+        match (this.env.globals.get(name)) {
+            Some(g) => { return g.clone(); }
+            null => {}
+        }
+        var known = name == "range" || name == "dict" || name == "namespace" || name == "debug";
+        for (k in 0..this.env.functions.length) {
+            known = known || this.env.functions[k].name.view() == name;
+        }
+        if (known) {
+            match (String.from(name)) {
+                Ok(s) => {
+                    match (Arc.create(s)) {
+                        Ok(a) => { return Value.Function(a); }
+                        Err(e) => {}
+                    }
+                }
+                Err(e) => {}
+            }
+        }
+        return Value.Undefined;
+    }
+
+    // ---- statements ----
+
+    fn execBody(borrow mut this, p: borrow Program, span: Span, out: borrow mut String) -> Result<Flow, Fail> {
+        for (k in 0..span.count) {
+            let flow = this.exec(p, p.bodies[span.start + k], out)?;
+            match (flow) {
+                Flow.Normal => {}
+                _ => { return Ok(flow); }
+            }
+        }
+        return Ok(Flow.Normal);
+    }
+
+    fn exec(borrow mut this, p: borrow Program, i: usize, out: borrow mut String) -> Result<Flow, Fail> {
+        this.steps += 1;
+        if (this.env.fuel != 0 && this.steps > this.env.fuel) {
+            return Err(fail(ErrorKind.OutOfFuel, ""));
+        }
+        match (this.execInner(p, i, out)) {
+            Ok(flow) => { return Ok(flow); }
+            Err(f) => {
+                match (f) {
+                    Fail.Error(e) => {
+                        var x = e;
+                        if (x.line == 0) {
+                            x.line = p.stmts[i].line;
+                            x.name.clear();
+                            let _ = x.name.append(p.templateName());
+                        }
+                        return Err(Fail.Error(x));
+                    }
+                    Fail.Memory(m) => { return Err(Fail.Memory(m)); }
+                }
+            }
+        }
+    }
+
+    fn execInner(borrow mut this, p: borrow Program, i: usize, out: borrow mut String) -> Result<Flow, Fail> {
+        let s = p.stmts[i];
+        let extending = this.parent.isSome();
+        match (s.kind) {
+            StmtKind.Text => {
+                if (!extending) {
+                    out.append(p.text(s))?;
+                }
+            }
+            StmtKind.Emit => {
+                if (!extending) {
+                    let v = this.eval(p, s.x)?;
+                    this.write(v, out)?;
+                }
+            }
+            StmtKind.If => {
+                let c = this.eval(p, s.x)?;
+                if (this.truthy(c)?) {
+                    return this.execBody(p, s.body, out);
+                }
+                return this.execBody(p, s.other, out);
+            }
+            StmtKind.For => {
+                let iterable = this.eval(p, s.y)?;
+                var items = this.iterate(iterable)?;
+                if (s.z != NONE) {
+                    let saved = this.pushFrame();
+                    var kept = Vector<Value>.create();
+                    let all = items.get();
+                    for (k in 0..all.length) {
+                        this.assign(p, s.x, all[k].clone())?;
+                        let c = this.eval(p, s.z)?;
+                        if (this.truthy(c)?) {
+                            kept.push(all[k].clone())?;
+                        }
+                    }
+                    this.popFrame(saved);
+                    items = Arc.create(kept)?;
+                }
+                this.runFor(p, i, items, 1, out)?;
+            }
+            StmtKind.Set => {
+                let v = this.eval(p, s.y)?;
+                this.assign(p, s.x, v)?;
+            }
+            StmtKind.SetBlock => {
+                var buffer = String.create();
+                let _ = this.execBody(p, s.body, mut buffer)?;
+                var v = markup(buffer, this.st.autoEscape)?;
+                if (s.z != NONE) {
+                    v = this.filterChain(p, s.z, v)?;
+                }
+                this.assign(p, s.x, v)?;
+            }
+            StmtKind.With => {
+                let saved = this.pushFrame();
+                var k: usize = 0;
+                while (k + 1 < s.other.count) {
+                    let v = this.eval(p, p.bodies[s.other.start + k + 1])?;
+                    this.assign(p, p.bodies[s.other.start + k], v)?;
+                    k += 2;
+                }
+                let flow = this.execBody(p, s.body, out);
+                this.popFrame(saved);
+                return flow;
+            }
+            StmtKind.Block => {
+                if (!extending) {
+                    this.renderBlock(p.str(s.name), out)?;
+                }
+            }
+            StmtKind.Extends => {
+                let v = this.eval(p, s.x)?;
+                let name = v.text() ?? { return Err(invalid("template name was not a string")); };
+                if (extending) {
+                    return Err(fail(ErrorKind.InvalidOperation, "tried to extend a second time in a template"));
+                }
+                this.parent = Some(String.from(name)?);
+            }
+            StmtKind.Include => {
+                if (!extending) {
+                    let v = this.eval(p, s.x)?;
+                    this.include(v, s.flag, out)?;
+                }
+            }
+            StmtKind.Import => {
+                let v = this.eval(p, s.x)?;
+                let module = this.module(v)?;
+                this.bind(p.str(s.name), module)?;
+            }
+            StmtKind.FromImport => {
+                let v = this.eval(p, s.x)?;
+                let module = this.module(v)?;
+                var k: usize = 0;
+                while (k + 1 < s.other.count) {
+                    let name = p.str(p.bodies[s.other.start + k]);
+                    let alias = p.str(p.bodies[s.other.start + k + 1]);
+                    let item = this.attr(borrow module, name)?;
+                    this.bind(alias, item)?;
+                    k += 2;
+                }
+            }
+            StmtKind.Macro => {
+                let m = this.makeMacro(p, i, p.str(s.name))?;
+                this.bind(p.str(s.name), m)?;
+            }
+            StmtKind.CallBlock => {
+                if (!extending) {
+                    let caller = this.makeMacro(p, i, "caller")?;
+                    let v = this.call(p, s.x, Some(caller))?;
+                    this.write(v, out)?;
+                }
+            }
+            StmtKind.FilterBlock => {
+                if (!extending) {
+                    var buffer = String.create();
+                    let _ = this.execBody(p, s.body, mut buffer)?;
+                    let v = this.filterChain(p, s.x, markup(buffer, this.st.autoEscape)?)?;
+                    this.write(v, out)?;
+                }
+            }
+            StmtKind.AutoEscape => {
+                let v = this.eval(p, s.x)?;
+                let saved = this.st.autoEscape;
+                match (borrow v) {
+                    Value.Bool(b) => { this.st.autoEscape = *b; }
+                    Value.Str(t) => { this.st.autoEscape = t.view() == "html"; }
+                    Value.None => { this.st.autoEscape = false; }
+                    _ => { return Err(invalid("invalid value to autoescape tag")); }
+                }
+                let flow = this.execBody(p, s.body, out);
+                this.st.autoEscape = saved;
+                return flow;
+            }
+            StmtKind.Do => {
+                let _ = this.eval(p, s.x)?;
+            }
+            StmtKind.Break => { return Ok(Flow.Break); }
+            StmtKind.Continue => { return Ok(Flow.Continue); }
+        }
+        return Ok(Flow.Normal);
+    }
+
+    /// Runs the `for` statement `i` over `items` at `depth`.
+    fn runFor(
+        borrow mut this,
+        p: borrow Program,
+        i: usize,
+        items: Arc<Vector<Value>>,
+        depth: usize,
+        out: borrow mut String,
+    ) -> Result<void, Fail> {
+        let s = p.stmts[i];
+        let count = items.get().length;
+        if (count == 0) {
+            let _ = this.execBody(p, s.other, out)?;
+            return Ok();
+        }
+        let program = this.programOf(p)?;
+        let saved = this.pushFrame();
+        let changed = Arc.create(Mutex.create(Vector<Value>.create())?)?;
+        for (k in 0..count) {
+            this.steps += 1;
+            if (this.env.fuel != 0 && this.steps > this.env.fuel) {
+                this.popFrame(saved);
+                return Err(fail(ErrorKind.OutOfFuel, ""));
+            }
+            let info = LoopValue {
+                index: k,
+                length: count,
+                depth: depth,
+                items: items.clone(),
+                program: program.clone(),
+                stmt: i,
+                changed: changed.clone(),
+            };
+            this.bind("loop", Value.Loop(Arc.create(info)?))?;
+            this.assign(p, s.x, items.get()[k].clone())?;
+            let flow = this.execBody(p, s.body, out);
+            match (flow) {
+                Ok(f) => {
+                    match (f) {
+                        Flow.Break => { break; }
+                        _ => {}
+                    }
+                }
+                Err(e) => {
+                    this.popFrame(saved);
+                    return Err(e);
+                }
+            }
+        }
+        this.popFrame(saved);
+        return Ok();
+    }
+
+    /// The shared owner of `p`: the current program, or one of the templates loaded, whichever `p` is.
+    fn programOf(borrow this, p: borrow Program) -> Result<Arc<Program>, Fail> {
+        // Every program the renderer reaches is held by an Arc that the environment, `loaded`, `blocks`, a macro or
+        // `current` keeps; find the one whose name and source are `p`'s.
+        match (borrow this.current) {
+            Some(c) => {
+                if (c.get().templateName() == p.templateName() && c.get().stmts.length == p.stmts.length) {
+                    return Ok(c.clone());
+                }
+            }
+            null => {}
+        }
+        for (k in 0..this.blocks.length) {
+            let levels = borrow this.blocks[k].levels;
+            for (j in 0..levels.length) {
+                let q = levels[j].program.get();
+                if (q.templateName() == p.templateName() && q.stmts.length == p.stmts.length) {
+                    return Ok(levels[j].program.clone());
+                }
+            }
+        }
+        match (this.env.added(p.templateName())) {
+            Some(a) => { return Ok(a); }
+            null => {}
+        }
+        for (k in 0..this.loaded.length) {
+            if (this.loaded[k].get().templateName() == p.templateName()) {
+                return Ok(this.loaded[k].clone());
+            }
+        }
+        return Err(invalid("template is gone"));
+    }
+
+    fn makeMacro(borrow mut this, p: borrow Program, i: usize, name: StringView) -> Result<Value, Fail> {
+        var closure = Vector<Binding>.withCapacity(this.st.scopes.length)?;
+        for (k in 0..this.st.scopes.length) {
+            let b = borrow this.st.scopes[k];
+            closure.push(Binding { name: String.from(b.name.view())?, value: b.value.clone() })?;
+        }
+        let m = MacroValue { name: String.from(name)?, program: this.programOf(p)?, stmt: i, closure: closure };
+        return Ok(Value.Macro(Arc.create(m)?));
+    }
+
+    /// Binds `value` to the target `t`: a name, `ns.attr`, or a tuple of names that `value` is unpacked into.
+    fn assign(borrow mut this, p: borrow Program, t: usize, value: Value) -> Result<void, Fail> {
+        let e = p.exprs[t];
+        match (e.kind) {
+            ExprKind.Var => { return this.bind(p.str(e.name), value); }
+            ExprKind.Attr => {
+                let target = this.eval(p, e.a)?;
+                match (borrow target) {
+                    Value.Namespace(n) => {
+                        var guard = n.get().lock();
+                        guard.data().set(p.str(e.name), value)?;
+                        return Ok();
+                    }
+                    _ => { return Err(invalid("can only assign to namespaces")); }
+                }
+            }
+            ExprKind.Tuple => {
+                let items = this.iterate(value)?;
+                if (items.get().length != e.c) {
+                    return Err(fail(ErrorKind.CannotUnpack, "sequence of wrong length"));
+                }
+                for (k in 0..e.c) {
+                    this.assign(p, p.items[e.b + k], items.get()[k].clone())?;
+                }
+                return Ok();
+            }
+            _ => { return Err(fail(ErrorKind.SyntaxError, "cannot assign to this")); }
+        }
+    }
+
+    fn renderBlock(borrow mut this, name: StringView, out: borrow mut String) -> Result<void, Fail> {
+        for (k in 0..this.blocks.length) {
+            if (this.blocks[k].name.view() == name) {
+                let first = borrow this.blocks[k].levels[0];
+                if (first.program.get().stmts[first.stmt].flag) {
+                    return Err(fail2(ErrorKind.InvalidOperation, "required block was not overridden: ", name));
+                }
+                return this.renderLevel(k, 0, out);
+            }
+        }
+        return Err(fail2(ErrorKind.UnknownBlock, "block not found: ", name));
+    }
+
+    fn renderLevel(borrow mut this, entry: usize, level: usize, out: borrow mut String) -> Result<void, Fail> {
+        this.enter()?;
+        let program = this.blocks[entry].levels[level].program.clone();
+        let stmt = this.blocks[entry].levels[level].stmt;
+        this.blockStack.push(BlockFrame { entry: entry, level: level })?;
+        let saved = this.pushFrame();
+        let p = program.get();
+        let r = this.execBody(p, p.stmts[stmt].body, out);
+        this.popFrame(saved);
+        let _ = this.blockStack.pop();
+        this.depth -= 1;
+        let _ = r?;
+        return Ok();
+    }
+
+    fn superBlock(borrow mut this) -> Result<Value, Fail> {
+        if (this.blockStack.length == 0) {
+            return Err(invalid("super() called outside of block"));
+        }
+        let top = this.blockStack[this.blockStack.length - 1];
+        if (top.level + 1 >= this.blocks[top.entry].levels.length) {
+            return Err(invalid("no parent block exists"));
+        }
+        var buffer = String.create();
+        this.renderLevel(top.entry, top.level + 1, mut buffer)?;
+        return markup(buffer, this.st.autoEscape);
+    }
+
+    /// Renders an included template, or the first that exists of a list of names.
+    fn include(borrow mut this, names: Value, ignoreMissing: bool, out: borrow mut String) -> Result<void, Fail> {
+        var program: (Arc<Program>)? = null;
+        match (borrow names) {
+            Value.Str(t) => { program = this.load(t.view())?; }
+            Value.List(l) => {
+                let all = l.get();
+                for (k in 0..all.length) {
+                    let n = all[k].text() ?? { return Err(fail(ErrorKind.BadInclude, "include requires a string")); };
+                    program = this.load(n)?;
+                    if (program.isSome()) {
+                        break;
+                    }
+                }
+            }
+            Value.Undefined => {
+                if (ignoreMissing) {
+                    return Ok();
+                }
+                return Err(undefinedError(""));
+            }
+            _ => { return Err(fail(ErrorKind.BadInclude, "include requires a string or a list of strings")); }
+        }
+        let found = program ?? {
+            if (ignoreMissing) {
+                return Ok();
+            }
+            var n = String.create();
+            names.writeTo(mut n)?;
+            return Err(fail2(ErrorKind.TemplateNotFound, "template does not exist: ", n.view()));
+        };
+        this.enter()?;
+        let savedBlocks = replace(mut this.blocks, Vector<BlockLevels>.create());
+        let savedStack = replace(mut this.blockStack, Vector<BlockFrame>.create());
+        let savedCurrent = replace(mut this.current, null);
+        let savedName = String.from(this.st.name.view())?;
+        let savedEscape = this.st.autoEscape;
+        this.st.autoEscape = this.escapeFor(found.get().templateName());
+        let r = this.runTemplate(found, out);
+        this.blocks = savedBlocks;
+        this.blockStack = savedStack;
+        this.current = savedCurrent;
+        this.st.name = savedName;
+        this.st.autoEscape = savedEscape;
+        this.depth -= 1;
+        return r;
+    }
+
+    /// The template `name` run for its names: a map of its top-level variables and macros.
+    fn module(borrow mut this, name: Value) -> Result<Value, Fail> {
+        let n = name.text() ?? { return Err(invalid("template name was not a string")); };
+        let program = this.load(n)? ?? {
+            return Err(fail2(ErrorKind.TemplateNotFound, "template does not exist: ", n));
+        };
+        this.enter()?;
+        let savedScopes = replace(mut this.st.scopes, Vector<Binding>.create());
+        let savedFrame = this.st.frame;
+        this.st.frame = 0;
+        let savedBlocks = replace(mut this.blocks, Vector<BlockLevels>.create());
+        let savedStack = replace(mut this.blockStack, Vector<BlockFrame>.create());
+        let savedCurrent = replace(mut this.current, null);
+        let savedName = String.from(this.st.name.view())?;
+        var sink = String.create();
+        let r = this.runTemplate(program, mut sink);
+        let scopes = replace(mut this.st.scopes, savedScopes);
+        this.st.frame = savedFrame;
+        this.blocks = savedBlocks;
+        this.blockStack = savedStack;
+        this.current = savedCurrent;
+        this.st.name = savedName;
+        this.depth -= 1;
+        r?;
+        var m = ValueMap.create();
+        for (k in 0..scopes.length) {
+            m.set(scopes[k].name.view(), scopes[k].value.clone())?;
+        }
+        return Ok(Value.map(m)?);
+    }
+
+    // ---- output ----
+
+    fn write(borrow mut this, v: Value, out: borrow mut String) -> Result<void, Fail> {
+        match (borrow v) {
+            Value.Undefined => {
+                match (this.st.undefined) {
+                    Undefined.Lenient => { return Ok(); }
+                    _ => { return Err(undefinedError("")); }
+                }
+            }
+            Value.Str(t) => {
+                if (this.st.autoEscape && !t.safe) {
+                    Values.escapeHtml(t.view(), out)?;
+                } else {
+                    out.append(t.view())?;
+                }
+                return Ok();
+            }
+            Value.Int(n) => {
+                out.appendNumber(*n)?;
+                return Ok();
+            }
+            _ => {}
+        }
+        if (this.st.autoEscape) {
+            var text = String.create();
+            v.writeTo(mut text)?;
+            Values.escapeHtml(text.view(), out)?;
+        } else {
+            v.writeTo(out)?;
+        }
+        return Ok();
+    }
+
+    /// Whether `v` is true in an `if`; an undefined value is an error under `Strict`.
+    fn truthy(borrow this, v: Value) -> Result<bool, Fail> {
+        if (v.isUndefined()) {
+            match (this.st.undefined) {
+                Undefined.Strict => { return Err(undefinedError("")); }
+                _ => { return Ok(false); }
+            }
+        }
+        return Ok(v.isTrue());
+    }
+
+    /// The items a `for` loop or a filter goes over: a list's items, a map's keys, a string's characters.
+    fn iterate(borrow this, v: Value) -> Result<Arc<Vector<Value>>, Fail> {
+        match (borrow v) {
+            Value.List(l) => { return Ok(l.clone()); }
+            Value.Group(g) => { return Ok(g.clone()); }
+            Value.Map(m) => {
+                let map = m.get();
+                var keys = Vector<Value>.withCapacity(map.length())?;
+                for (k in 0..map.length()) {
+                    keys.push(map.keyAt(k).clone())?;
+                }
+                return Ok(Arc.create(keys)?);
+            }
+            Value.Namespace(n) => {
+                var guard = n.get().lock();
+                let map = guard.data();
+                var keys = Vector<Value>.withCapacity(map.length())?;
+                for (k in 0..map.length()) {
+                    keys.push(map.keyAt(k).clone())?;
+                }
+                return Ok(Arc.create(keys)?);
+            }
+            Value.Str(t) => {
+                var chars = Vector<Value>.create();
+                let text = t.view();
+                for (c in text.chars()) {
+                    chars.push(Value.string(text[c.offset..c.offset + c.length])?)?;
+                }
+                return Ok(Arc.create(chars)?);
+            }
+            Value.Undefined => {
+                match (this.st.undefined) {
+                    Undefined.Lenient => { return Ok(Arc.create(Vector<Value>.create())?); }
+                    _ => { return Err(undefinedError("")); }
+                }
+            }
+            Value.None => { return Ok(Arc.create(Vector<Value>.create())?); }
+            _ => {
+                var e = TemplateError.create(ErrorKind.InvalidOperation, v.kindName());
+                e.detail.append(" is not iterable")?;
+                return Err(Fail.Error(e));
+            }
+        }
+    }
+
+    // ---- expressions ----
+
+    fn eval(borrow mut this, p: borrow Program, i: usize) -> Result<Value, Fail> {
+        let e = p.exprs[i];
+        match (e.kind) {
+            ExprKind.Const => { return Ok(p.consts[e.a].clone()); }
+            ExprKind.Var => { return Ok(this.lookup(p.str(e.name))); }
+            ExprKind.Attr => {
+                let v = this.eval(p, e.a)?;
+                return this.attr(borrow v, p.str(e.name));
+            }
+            ExprKind.Item => {
+                let v = this.eval(p, e.a)?;
+                let k = this.eval(p, e.b)?;
+                return this.item(borrow v, borrow k);
+            }
+            ExprKind.Slice => {
+                let v = this.eval(p, e.a)?;
+                let start = if (e.b == NONE) Value.None else this.eval(p, e.b)?;
+                let stop = if (e.c == NONE) Value.None else this.eval(p, e.c)?;
+                let step = if (e.d == NONE) Value.None else this.eval(p, e.d)?;
+                return Builtins.slice(borrow v, borrow start, borrow stop, borrow step);
+            }
+            ExprKind.Call => { return this.call(p, i, null); }
+            ExprKind.Filter => {
+                if (e.a == NONE) {
+                    return Err(invalid("filter without a value"));
+                }
+                let v = this.eval(p, e.a)?;
+                let args = this.arguments(p, e.b, e.c)?;
+                return this.applyFilter(p.str(e.name), v, borrow args);
+            }
+            ExprKind.Test => {
+                let v = this.eval(p, e.a)?;
+                let args = this.arguments(p, e.b, e.c)?;
+                return Ok(Value.Bool(this.applyTest(p.str(e.name), borrow v, borrow args)?));
+            }
+            ExprKind.NotTest => {
+                let v = this.eval(p, e.a)?;
+                let args = this.arguments(p, e.b, e.c)?;
+                return Ok(Value.Bool(!this.applyTest(p.str(e.name), borrow v, borrow args)?));
+            }
+            ExprKind.Neg => {
+                let v = this.eval(p, e.a)?;
+                match (borrow v) {
+                    Value.Int(n) => {
+                        let m = (0i64).checkedSub(*n) ?? { return Err(invalid("unable to calculate -value")); };
+                        return Ok(Value.Int(m));
+                    }
+                    Value.Float(f) => { return Ok(Value.Float(-*f)); }
+                    _ => { return Err(invalid("unable to negate a value that is not a number")); }
+                }
+            }
+            ExprKind.Pos => {
+                let v = this.eval(p, e.a)?;
+                if (!v.isNumber()) {
+                    return Err(invalid("unary + needs a number"));
+                }
+                return Ok(v);
+            }
+            ExprKind.Not => {
+                let v = this.eval(p, e.a)?;
+                return Ok(Value.Bool(!this.truthy(v)?));
+            }
+            ExprKind.Binary => {
+                let a = this.eval(p, e.a)?;
+                let b = this.eval(p, e.b)?;
+                return this.binary(e.op, borrow a, borrow b);
+            }
+            ExprKind.And => {
+                let a = this.eval(p, e.a)?;
+                if (!this.truthy(a.clone())?) {
+                    return Ok(a);
+                }
+                return this.eval(p, e.b);
+            }
+            ExprKind.Or => {
+                let a = this.eval(p, e.a)?;
+                if (this.truthy(a.clone())?) {
+                    return Ok(a);
+                }
+                return this.eval(p, e.b);
+            }
+            ExprKind.Cond => {
+                let c = this.eval(p, e.a)?;
+                if (this.truthy(c)?) {
+                    return this.eval(p, e.b);
+                }
+                if (e.c == NONE) {
+                    return Ok(Value.Undefined);
+                }
+                return this.eval(p, e.c);
+            }
+            ExprKind.List => { return this.list(p, e.b, e.c); }
+            ExprKind.Tuple => { return this.list(p, e.b, e.c); }
+            ExprKind.Map => {
+                var m = ValueMap.create();
+                for (k in 0..e.c) {
+                    let key = this.eval(p, p.items[e.b + 2 * k])?;
+                    let value = this.eval(p, p.items[e.b + 2 * k + 1])?;
+                    m.put(key, value)?;
+                }
+                return Ok(Value.map(m)?);
+            }
+        }
+    }
+
+    fn list(borrow mut this, p: borrow Program, start: usize, count: usize) -> Result<Value, Fail> {
+        var items = Vector<Value>.withCapacity(count)?;
+        for (k in 0..count) {
+            items.push(this.eval(p, p.items[start + k])?)?;
+        }
+        return Ok(Value.list(items)?);
+    }
+
+    fn arguments(borrow mut this, p: borrow Program, start: usize, count: usize) -> Result<Arguments, Fail> {
+        var args = Arguments.create();
+        for (k in 0..count) {
+            let a = p.args[start + k];
+            let v = this.eval(p, a.value)?;
+            if (a.name == NONE) {
+                if (args.namedCount() > 0) {
+                    return Err(fail(ErrorKind.SyntaxError, "non-keyword argument after keyword argument"));
+                }
+                args.push(v)?;
+            } else {
+                args.pushNamed(p.str(a.name), v)?;
+            }
+        }
+        return Ok(args);
+    }
+
+    /// Applies a filter chain parsed with no input (a `filter` block's, or a `set` block's) to `input`.
+    fn filterChain(borrow mut this, p: borrow Program, i: usize, input: Value) -> Result<Value, Fail> {
+        let e = p.exprs[i];
+        let v = if (e.a == NONE) input else this.filterChain(p, e.a, input)?;
+        let args = this.arguments(p, e.b, e.c)?;
+        return this.applyFilter(p.str(e.name), v, borrow args);
+    }
+
+    fn attr(borrow mut this, v: borrow Value, name: StringView) -> Result<Value, Fail> {
+        match (v) {
+            Value.Map(m) => {
+                match (m.get().get(name)) {
+                    Some(x) => { return Ok(x.clone()); }
+                    null => { return Ok(Value.Undefined); }
+                }
+            }
+            Value.Namespace(n) => {
+                var guard = n.get().lock();
+                match (guard.data().get(name)) {
+                    Some(x) => { return Ok(x.clone()); }
+                    null => { return Ok(Value.Undefined); }
+                }
+            }
+            Value.Loop(l) => { return Builtins.loopAttr(l.get(), name); }
+            Value.Group(g) => {
+                if (name == "grouper") {
+                    return Ok(g.get()[0].clone());
+                }
+                if (name == "list") {
+                    return Ok(g.get()[1].clone());
+                }
+                return Ok(Value.Undefined);
+            }
+            Value.Undefined => { return Err(undefinedError("")); }
+            _ => { return Ok(Value.Undefined); }
+        }
+    }
+
+    fn item(borrow mut this, v: borrow Value, key: borrow Value) -> Result<Value, Fail> {
+        match (v) {
+            Value.List(l) => {
+                let items = l.get();
+                let i = key.asInt() ?? { return Ok(Value.Undefined); };
+                let n = truncate<i64>(items.length);
+                let k = if (i < 0) i + n else i;
+                if (k < 0 || k >= n) {
+                    return Ok(Value.Undefined);
+                }
+                return Ok(items[truncate<usize>(k)].clone());
+            }
+            Value.Map(m) => {
+                let map = m.get();
+                match (map.find(key)) {
+                    Some(i) => { return Ok(map.valueAt(i).clone()); }
+                    null => { return Ok(Value.Undefined); }
+                }
+            }
+            Value.Str(t) => {
+                let i = key.asInt() ?? { return Ok(Value.Undefined); };
+                var chars = Vector<StringView>.create();
+                let text = t.view();
+                for (c in text.chars()) {
+                    chars.push(text[c.offset..c.offset + c.length])?;
+                }
+                let n = truncate<i64>(chars.length);
+                let k = if (i < 0) i + n else i;
+                if (k < 0 || k >= n) {
+                    return Ok(Value.Undefined);
+                }
+                return Ok(Value.string(chars[truncate<usize>(k)])?);
+            }
+            Value.Group(g) => {
+                let i = key.asInt() ?? { return this.attr(v, key.text() ?? ""); };
+                if (i == 0 || i == 1) {
+                    return Ok(g.get()[truncate<usize>(i)].clone());
+                }
+                return Ok(Value.Undefined);
+            }
+            Value.Undefined => { return Err(undefinedError("")); }
+            _ => {
+                match (key.text()) {
+                    Some(name) => { return this.attr(v, name); }
+                    null => { return Ok(Value.Undefined); }
+                }
+            }
+        }
+    }
+
+    fn binary(borrow mut this, op: BinOp, a: borrow Value, b: borrow Value) -> Result<Value, Fail> {
+        match (op) {
+            BinOp.Eq => { return Ok(Value.Bool(Values.equal(a, b))); }
+            BinOp.Ne => { return Ok(Value.Bool(!Values.equal(a, b))); }
+            BinOp.Lt => { return Ok(Value.Bool(this.order(a, b)? < 0)); }
+            BinOp.Le => { return Ok(Value.Bool(this.order(a, b)? <= 0)); }
+            BinOp.Gt => { return Ok(Value.Bool(this.order(a, b)? > 0)); }
+            BinOp.Ge => { return Ok(Value.Bool(this.order(a, b)? >= 0)); }
+            BinOp.In => { return Ok(Value.Bool(Builtins.contains(b, a)?)); }
+            BinOp.NotIn => { return Ok(Value.Bool(!Builtins.contains(b, a)?)); }
+            BinOp.Concat => {
+                var text = String.create();
+                a.writeTo(mut text)?;
+                b.writeTo(mut text)?;
+                return Ok(Value.fromString(text, false)?);
+            }
+            _ => { return Builtins.arithmetic(op, a, b); }
+        }
+    }
+
+    fn order(borrow this, a: borrow Value, b: borrow Value) -> Result<i32, Fail> {
+        match (Values.compare(a, b)) {
+            Some(c) => { return Ok(c); }
+            null => {
+                var e = TemplateError.create(ErrorKind.InvalidOperation, "tried to compare ");
+                e.detail.append(a.kindName())?;
+                e.detail.append(" and ")?;
+                e.detail.append(b.kindName())?;
+                return Err(Fail.Error(e));
+            }
+        }
+    }
+
+    // ---- calls ----
+
+    fn call(borrow mut this, p: borrow Program, i: usize, caller: Value?) -> Result<Value, Fail> {
+        let e = p.exprs[i];
+        var args = this.arguments(p, e.b, e.c)?;
+        match (caller) {
+            Some(c) => { args.pushNamed("caller", c)?; }
+            null => {}
+        }
+        let callee = p.exprs[e.a];
+        if (callee.kind == ExprKind.Var) {
+            let name = p.str(callee.name);
+            let v = this.lookup(name);
+            match (borrow v) {
+                Value.Undefined => {
+                    if (name == "super") {
+                        return this.superBlock();
+                    }
+                    return this.callFunction(name, borrow args);
+                }
+                _ => { return this.callValue(borrow v, borrow args); }
+            }
+        }
+        if (callee.kind == ExprKind.Attr) {
+            let target = this.eval(p, callee.a)?;
+            let name = p.str(callee.name);
+            match (borrow target) {
+                Value.Loop(l) => { return Builtins.loopMethod(l.get(), name, borrow args); }
+                _ => {}
+            }
+            let v = this.attr(borrow target, name)?;
+            match (borrow v) {
+                Value.Macro(m) => { return this.callMacro(m.clone(), borrow args); }
+                _ => {}
+            }
+            return Builtins.method(borrow target, name, borrow args);
+        }
+        let v = this.eval(p, e.a)?;
+        return this.callValue(borrow v, borrow args);
+    }
+
+    fn callValue(borrow mut this, v: borrow Value, args: borrow Arguments) -> Result<Value, Fail> {
+        match (v) {
+            Value.Macro(m) => { return this.callMacro(m.clone(), args); }
+            Value.Function(f) => { return this.callFunction(f.get().view(), args); }
+            Value.Loop(l) => {
+                let items = args.at(0) ?? { return Err(fail(ErrorKind.MissingArgument, "")); };
+                let list = this.iterate(items.clone())?;
+                let info = l.get();
+                let program = info.program.clone();
+                this.enter()?;
+                var buffer = String.create();
+                let r = this.runFor(program.get(), info.stmt, list, info.depth + 1, mut buffer);
+                this.depth -= 1;
+                r?;
+                return markup(buffer, this.st.autoEscape);
+            }
+            _ => {
+                var e = TemplateError.create(ErrorKind.InvalidOperation, v.kindName());
+                e.detail.append(" is not callable")?;
+                return Err(Fail.Error(e));
+            }
+        }
+    }
+
+    fn callMacro(borrow mut this, m: Arc<MacroValue>, args: borrow Arguments) -> Result<Value, Fail> {
+        this.enter()?;
+        let mv = m.get();
+        let program = mv.program.clone();
+        let p = program.get();
+        let s = p.stmts[mv.stmt];
+        let savedScopes = replace(mut this.st.scopes, Vector<Binding>.create());
+        let savedFrame = this.st.frame;
+        this.st.frame = 0;
+        let r = this.runMacro(m.clone(), p, s, args);
+        this.st.scopes = savedScopes;
+        this.st.frame = savedFrame;
+        this.depth -= 1;
+        return r;
+    }
+
+    fn runMacro(
+        borrow mut this,
+        m: Arc<MacroValue>,
+        p: borrow Program,
+        s: Stmt,
+        args: borrow Arguments,
+    ) -> Result<Value, Fail> {
+        let mv = m.get();
+        for (k in 0..mv.closure.length) {
+            this.st.scopes.push(
+                Binding { name: String.from(mv.closure[k].name.view())?, value: mv.closure[k].value.clone() },
+            )?;
+        }
+        if (s.kind == StmtKind.Macro) {
+            this.bind(mv.name.view(), Value.Macro(m.clone()))?;
+        }
+        this.st.frame = this.st.scopes.length;
+        let params = s.other;
+        if (args.count() > params.count) {
+            return Err(fail(ErrorKind.TooManyArguments, ""));
+        }
+        for (k in 0..args.namedCount()) {
+            let name = args.nameAt(k);
+            var known = name == "caller";
+            for (j in 0..params.count) {
+                if (p.str(p.params[p.bodies[params.start + j]].name) == name) {
+                    known = true;
+                    if (j < args.count()) {
+                        return Err(fail2(ErrorKind.TooManyArguments, "duplicate argument ", name));
+                    }
+                }
+            }
+            if (!known) {
+                return Err(fail2(ErrorKind.TooManyArguments, "unknown keyword argument ", name));
+            }
+        }
+        var values = Vector<Value>.withCapacity(params.count)?;
+        for (j in 0..params.count) {
+            let param = p.params[p.bodies[params.start + j]];
+            let name = p.str(param.name);
+            var value = Value.Undefined;
+            match (args.get(j, name)) {
+                Some(v) => { value = v.clone(); }
+                null => {
+                    if (param.default != NONE) {
+                        value = this.eval(p, param.default)?;
+                    }
+                }
+            }
+            values.push(value)?;
+        }
+        for (j in 0..params.count) {
+            let param = p.params[p.bodies[params.start + j]];
+            this.bind(p.str(param.name), values[j].clone())?;
+        }
+        match (args.named("caller")) {
+            Some(c) => { this.bind("caller", c.clone())?; }
+            null => {}
+        }
+        var buffer = String.create();
+        let _ = this.execBody(p, s.body, mut buffer)?;
+        return markup(buffer, this.st.autoEscape);
+    }
+
+    fn callFunction(borrow mut this, name: StringView, args: borrow Arguments) -> Result<Value, Fail> {
+        for (k in 0..this.env.functions.length) {
+            let f = borrow this.env.functions[k];
+            if (f.name.view() == name) {
+                return Ok(f.function.call(borrow this.st, args)?);
+            }
+        }
+        match (Builtins.function(borrow this.st, name, args)?) {
+            Some(v) => { return Ok(v); }
+            null => { return Err(fail2(ErrorKind.UnknownFunction, name, " is unknown")); }
+        }
+    }
+
+    fn applyFilter(borrow mut this, name: StringView, v: Value, args: borrow Arguments) -> Result<Value, Fail> {
+        for (k in 0..this.env.filters.length) {
+            let f = borrow this.env.filters[k];
+            if (f.name.view() == name) {
+                return Ok(f.filter.apply(borrow this.st, borrow v, args)?);
+            }
+        }
+        match (Builtins.filter(this, name, v, args)?) {
+            Some(r) => { return Ok(r); }
+            null => { return Err(fail2(ErrorKind.UnknownFilter, "filter ", name)); }
+        }
+    }
+
+    fn applyTest(borrow mut this, name: StringView, v: borrow Value, args: borrow Arguments) -> Result<bool, Fail> {
+        for (k in 0..this.env.tests.length) {
+            let t = borrow this.env.tests[k];
+            if (t.name.view() == name) {
+                return Ok(t.test.check(borrow this.st, v, args)?);
+            }
+        }
+        match (Builtins.test(this, name, v, args)?) {
+            Some(r) => { return Ok(r); }
+            null => { return Err(fail2(ErrorKind.UnknownTest, "test ", name)); }
+        }
+    }
+}

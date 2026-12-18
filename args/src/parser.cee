@@ -1,0 +1,1126 @@
+// The parser: clap 4's `Parser`, `Validator` and the errors they raise, step for step, so that a command line gives
+// the same matches, and a mistake the same message, as it does in Laravel for Rust.
+
+const STATE_DONE: u8 = 0;
+const STATE_OPT: u8 = 1;
+const STATE_POS: u8 = 2;
+
+const TAB: StringView = "  ";
+
+/// One command's parse: its arguments, what was matched, the value being read, and the subcommand's parse.
+struct Run {
+    level: Level;
+    binName: String;
+    matched: Vector<Matched>;
+    hasPending: bool;
+    pendingArg: usize;
+    pendingValues: Vector<String>;
+    state: u8;
+    stateArg: usize;
+    posCounter: usize;
+    trailing: bool;
+    subName: String;
+    hasSub: bool;
+    sub: Vector<Run>;
+
+    fn create(level: Level, binName: StringView) -> Result<Run, AllocError> => Ok(Run {
+        level: level,
+        binName: String.from(binName)?,
+        matched: Vector<Matched>.create(),
+        hasPending: false,
+        pendingArg: 0,
+        pendingValues: Vector<String>.create(),
+        state: STATE_DONE,
+        stateArg: 0,
+        posCounter: 1,
+        trailing: false,
+        subName: String.create(),
+        hasSub: false,
+        sub: Vector<Run>.create(),
+    });
+
+    // ---- The matcher ----
+
+    fn entry(borrow this, id: StringView) -> usize? {
+        for (k in 0..this.matched.length) {
+            if (this.matched[k].id.view() == id) {
+                return Some(k);
+            }
+        }
+        return null;
+    }
+
+    /// Given on the command line or by the environment (clap's `check_explicit(IsPresent)`).
+    fn present(borrow this, id: StringView) -> bool {
+        let k = this.entry(id) ?? { return false; };
+        return this.matched[k].source != FROM_DEFAULT;
+    }
+
+    /// The ids given, in the order they were first matched; without hidden ones when `skipHidden`.
+    fn presentIds(borrow this, skipHidden: bool) -> Result<Vector<String>, AllocError> {
+        var out = Vector<String>.create();
+        for (k in 0..this.matched.length) {
+            let e = borrow this.matched[k];
+            if (e.source == FROM_DEFAULT) {
+                continue;
+            }
+            if (skipHidden) {
+                let i = this.level.byId(e.id.view()) ?? { continue; };
+                if (this.level.args[i].isHidden) {
+                    continue;
+                }
+            }
+            out.push(String.from(e.id.view())?)?;
+        }
+        return Ok(out);
+    }
+
+    fn removeEntry(borrow mut this, id: StringView) -> bool {
+        let k = this.entry(id) ?? { return false; };
+        let _ = this.matched.remove(k);
+        return true;
+    }
+
+    /// clap's `start_custom_arg`: the entry, made when missing; its source is the highest seen.
+    fn startArg(borrow mut this, arg: usize, source: u8) -> Result<usize, AllocError> {
+        match (this.entry(this.level.args[arg].id.view())) {
+            Some(k) => {
+                if (source > this.matched[k].source) {
+                    this.matched[k].source = source;
+                }
+                return Ok(k);
+            }
+            null => {
+                let id = String.from(this.level.args[arg].id.view())?;
+                this.matched.push(Matched { id: id, values: Vector<String>.create(), source: source })?;
+                return Ok(this.matched.length - 1);
+            }
+        }
+    }
+
+    // ---- Usage lines and errors ----
+
+    fn requiredGraph(borrow this) -> Result<Vector<String>, AllocError> => this.level.requiredIds();
+
+    /// `Usage: …` as help shows it.
+    fn fullUsage(borrow this, cmd: borrow Command) -> Result<String, AllocError> {
+        let required = this.requiredGraph()?;
+        let none = Vector<String>.create();
+        return this.smartUsage(cmd, borrow required, borrow none);
+    }
+
+    /// `Usage: …` naming `used` (clap's smart usage), or as help shows it when `used` is empty.
+    fn smartUsage(
+        borrow this,
+        cmd: borrow Command,
+        required: borrow Vector<String>,
+        used: borrow Vector<String>,
+    ) -> Result<String, AllocError> {
+        var out = String.from("Usage: ")?;
+        writeUsage(cmd, borrow this.level, required, used, mut out)?;
+        return Ok(out);
+    }
+
+    fn display(borrow this, arg: usize) -> Result<String, AllocError> => this.level.args[arg].display();
+
+    fn choicesOf(borrow this, arg: usize) -> Result<Vector<String>, AllocError> =>
+        cloneList(borrow this.level.args[arg].choiceList);
+
+    /// "a value is required for 'X' but none was supplied", with the possible values.
+    fn emptyValue(borrow this, arg: usize) -> Result<ArgError, AllocError> {
+        var body = String.from("a value is required for '")?;
+        body.append(this.display(arg)?.view())?;
+        body.append("' but none was supplied")?;
+        writeValuesList(borrow this.level.args[arg].choiceList, mut body)?;
+        let none = Vector<String>.create();
+        return composeError(ArgErrorKind.MissingValue, body.view(), "", borrow none, borrow none, "");
+    }
+
+    /// "invalid value 'x' for 'X'", with the possible values and the most similar one.
+    fn invalidValue(borrow this, arg: usize, value: StringView) -> Result<ArgError, AllocError> {
+        if (value.length == 0) {
+            return this.emptyValue(arg);
+        }
+        var body = String.from("invalid value '")?;
+        body.append(value)?;
+        body.append("' for '")?;
+        body.append(this.display(arg)?.view())?;
+        body.append("'")?;
+        let choices = this.choicesOf(arg)?;
+        writeValuesList(borrow choices, mut body)?;
+        var found = Vector<usize>.create();
+        similar(value, borrow choices, mut found)?;
+        var suggestion = Vector<String>.create();
+        if (found.length > 0) {
+            suggestion.push(String.from(choices[found[found.length - 1]].view())?)?;
+        }
+        let none = Vector<String>.create();
+        return composeError(ArgErrorKind.NotAChoice, body.view(), "value", borrow suggestion, borrow none, "");
+    }
+
+    fn usedTwice(borrow this, cmd: borrow Command, arg: usize) -> Result<ArgError, AllocError> {
+        var body = String.from("the argument '")?;
+        body.append(this.display(arg)?.view())?;
+        body.append("' cannot be used multiple times")?;
+        let usage = this.fullUsage(cmd)?;
+        let none = Vector<String>.create();
+        return composeError(ArgErrorKind.Conflict, body.view(), "", borrow none, borrow none, usage.view());
+    }
+
+    /// "unexpected argument 'x' found", with the tip to put it after `--` when `suggestTrailing`.
+    fn unknownArgument(
+        borrow this,
+        cmd: borrow Command,
+        word: StringView,
+        suggestTrailing: bool,
+    ) -> Result<ArgError, AllocError> {
+        var body = String.from("unexpected argument '")?;
+        body.append(word)?;
+        body.append("' found")?;
+        var tips = Vector<String>.create();
+        if (suggestTrailing) {
+            tips.push(trailingTip(word, "")?)?;
+        }
+        let usage = this.fullUsage(cmd)?;
+        let none = Vector<String>.create();
+        return composeError(ArgErrorKind.Unknown, body.view(), "", borrow none, borrow tips, usage.view());
+    }
+
+    // ---- Reacting to an argument ----
+
+    fn resolvePending(borrow mut this, cmd: borrow Command, ctx: borrow Context) -> Result<void, ArgError> {
+        if (!this.hasPending) {
+            return Ok();
+        }
+        this.hasPending = false;
+        let values = replace(mut this.pendingValues, Vector<String>.create());
+        return this.react(cmd, ctx, this.pendingArg, FROM_COMMAND_LINE, values);
+    }
+
+    /// Starts reading values for `arg`, after what was being read.
+    fn startPending(borrow mut this, cmd: borrow Command, ctx: borrow Context, arg: usize) -> Result<void, ArgError> {
+        this.resolvePending(cmd, ctx)?;
+        this.hasPending = true;
+        this.pendingArg = arg;
+        this.pendingValues.clear();
+        return Ok();
+    }
+
+    /// clap's `react`: what an argument's action does with its values.
+    fn react(
+        borrow mut this,
+        cmd: borrow Command,
+        ctx: borrow Context,
+        arg: usize,
+        source: u8,
+        values: Vector<String>,
+    ) -> Result<void, ArgError> {
+        this.resolvePending(cmd, ctx)?;
+        let action = this.level.args[arg].action;
+        let takesValue = this.level.args[arg].takesValue();
+        if (source == FROM_COMMAND_LINE && takesValue && values.length == 0) {
+            return Err(fail(this.emptyValue(arg)));
+        }
+        let id = alloc(String.from(this.level.args[arg].id.view()))?;
+        var vals = values;
+        match (action) {
+            ArgAction.Set => {
+                if (this.removeEntry(id.view())) {
+                    return Err(fail(this.usedTwice(cmd, arg)));
+                }
+            }
+            ArgAction.Append => {}
+            ArgAction.SetTrue => {
+                if (vals.length == 0) {
+                    alloc(vals.push(alloc(String.from("true"))?))?;
+                }
+                if (this.removeEntry(id.view())) {
+                    return Err(fail(this.usedTwice(cmd, arg)));
+                }
+            }
+            ArgAction.Count => {
+                if (vals.length == 0) {
+                    var n: u64 = 0;
+                    match (this.entry(id.view())) {
+                        Some(k) => {
+                            let e = borrow this.matched[k];
+                            if (e.values.length > 0) {
+                                n = e.values[e.values.length - 1].view().parseInt<u64>() ?? 0;
+                            }
+                        }
+                        null => {}
+                    }
+                    var text = String.create();
+                    alloc(text.appendNumber(if (n < 255) n + 1 else 255))?;
+                    alloc(vals.push(text))?;
+                }
+                let _ = this.removeEntry(id.view());
+            }
+            ArgAction.Help => {
+                let text = alloc(renderHelp(cmd, borrow this.level, ctx))?;
+                return Err(ArgError.of(ArgErrorKind.Help, text));
+            }
+            ArgAction.Version => {
+                var text = alloc(String.from(cmd.name.view()))?;
+                alloc(text.append(" "))?;
+                alloc(text.append(cmd.versionText.view()))?;
+                alloc(text.append("\n"))?;
+                return Err(ArgError.of(ArgErrorKind.Version, text));
+            }
+        }
+        let k = alloc(this.startArg(arg, source))?;
+        for (j in 0..vals.length) {
+            let v = vals[j].view();
+            let choices = borrow this.level.args[arg].choiceList;
+            if (choices.length > 0 && !contains(choices, v)) {
+                return Err(fail(this.invalidValue(arg, v)));
+            }
+            alloc(this.matched[k].values.push(alloc(String.from(v))?))?;
+        }
+        return Ok();
+    }
+
+    // ---- The command line ----
+
+    /// clap's `Parser::parse` and `get_matches_with` from `arguments[start]` on.
+    fn parseFrom(
+        borrow mut this,
+        cmd: borrow Command,
+        ctx: borrow Context,
+        arguments: Slice<StringView>,
+        start: usize,
+    ) -> Result<void, ArgError> {
+        var k = start;
+        var subIndex: usize? = null;
+        while (k < arguments.length) {
+            let word = arguments[k];
+            k += 1;
+            if (!this.trailing) {
+                if (this.state == STATE_DONE) {
+                    match (cmd.findSub(word)) {
+                        Some(s) => {
+                            subIndex = Some(s);
+                            break;
+                        }
+                        null => {}
+                    }
+                }
+                if (word == "--") {
+                    if (!this.inHyphenState()) {
+                        this.trailing = true;
+                        continue;
+                    }
+                } else if (word.startsWith("--")) {
+                    if (this.parseLong(cmd, ctx, word[2..], arguments[k..])?) {
+                        continue;
+                    }
+                } else if (word.startsWith("-") && word.length > 1) {
+                    if (this.parseShort(cmd, ctx, word[1..])?) {
+                        continue;
+                    }
+                }
+                if (this.state == STATE_OPT) {
+                    alloc(this.pendingValues.push(alloc(String.from(word))?))?;
+                    this.state = STATE_DONE;
+                    continue;
+                }
+            }
+            match (this.level.byIndex(this.posCounter)) {
+                Some(p) => {
+                    let many = this.level.args[p].manyValues;
+                    if (this.level.args[p].hyphenValues) {
+                        this.trailing = true;
+                    }
+                    if (!this.hasPending || this.pendingArg != p || !many) {
+                        this.startPending(cmd, ctx, p)?;
+                    }
+                    alloc(this.pendingValues.push(alloc(String.from(word))?))?;
+                    if (many) {
+                        this.state = STATE_POS;
+                        this.stateArg = p;
+                    } else {
+                        this.posCounter += 1;
+                        this.state = STATE_DONE;
+                    }
+                }
+                null => {
+                    let _ = this.resolvePending(cmd, ctx);
+                    return Err(fail(this.matchArgError(cmd, word)));
+                }
+            }
+        }
+        match (subIndex) {
+            Some(s) => { this.parseSub(cmd, ctx, s, arguments, k)?; }
+            null => {}
+        }
+        this.resolvePending(cmd, ctx)?;
+        this.addEnv(cmd, ctx)?;
+        this.addDefaults(cmd, ctx)?;
+        return this.validate(cmd);
+    }
+
+    /// Whether the value being read takes words that start with a hyphen (`trailing`).
+    fn inHyphenState(borrow this) -> bool =>
+        (this.state == STATE_OPT || this.state == STATE_POS) && this.level.args[this.stateArg].hyphenValues;
+
+    fn parseSub(
+        borrow mut this,
+        cmd: borrow Command,
+        ctx: borrow Context,
+        s: usize,
+        arguments: Slice<StringView>,
+        start: usize,
+    ) -> Result<void, ArgError> {
+        let sc = borrow cmd.subs[s];
+        let globals = alloc(globalsOf(borrow this.level))?;
+        let required = alloc(this.requiredGraph())?;
+        let none = Vector<String>.create();
+        let items = alloc(requiredUsageFrom(borrow this.level, borrow required, borrow none, borrow none))?;
+        var usageName = alloc(String.from(this.binName.view()))?;
+        alloc(usageName.append(" "))?;
+        for (j in 0..items.length) {
+            alloc(usageName.append(items[j].view()))?;
+            alloc(usageName.append(" "))?;
+        }
+        alloc(usageName.append(sc.name.view()))?;
+        var binName = alloc(String.from(this.binName.view()))?;
+        alloc(binName.append(" "))?;
+        alloc(binName.append(sc.name.view()))?;
+        let level = alloc(buildLevel(sc, borrow globals, usageName.view()))?;
+        var run = alloc(Run.create(level, binName.view()))?;
+        run.parseFrom(sc, ctx, arguments, start)?;
+        alloc(this.subName.append(sc.name.view()))?;
+        this.hasSub = true;
+        return alloc(this.sub.push(run));
+    }
+
+    /// `--name` or `--name=value`, `text` without the dashes. False when the word is a value after all.
+    fn parseLong(
+        borrow mut this,
+        cmd: borrow Command,
+        ctx: borrow Context,
+        text: StringView,
+        rest: Slice<StringView>,
+    ) -> Result<bool, ArgError> {
+        if (this.inHyphenState()) {
+            return Ok(false);
+        }
+        var name = text;
+        var value: StringView? = null;
+        match (text.indexOf("=")) {
+            Some(n) => {
+                name = text[..n];
+                value = Some(text[n + 1..]);
+            }
+            null => {}
+        }
+        match (this.level.byLong(name)) {
+            Some(a) => {
+                if (this.level.args[a].takesValue()) {
+                    match (value) {
+                        Some(v) => {
+                            var vals = Vector<String>.create();
+                            alloc(vals.push(alloc(String.from(v))?))?;
+                            this.react(cmd, ctx, a, FROM_COMMAND_LINE, vals)?;
+                            this.state = STATE_DONE;
+                        }
+                        null => {
+                            this.startPending(cmd, ctx, a)?;
+                            this.state = STATE_OPT;
+                            this.stateArg = a;
+                        }
+                    }
+                    return Ok(true);
+                }
+                match (value) {
+                    Some(v) => {
+                        // A value given to a flag: the usage names what was given that is not required.
+                        let required = alloc(this.requiredGraph())?;
+                        var used = Vector<String>.create();
+                        let given = alloc(this.presentIds(false))?;
+                        for (j in 0..given.length) {
+                            let i = this.level.byId(given[j].view()) ?? { continue; };
+                            if (!this.level.args[i].isHidden && !contains(borrow required, given[j].view())) {
+                                alloc(used.push(alloc(String.from(given[j].view()))?))?;
+                            }
+                        }
+                        alloc(used.push(alloc(String.from(this.level.args[a].id.view()))?))?;
+                        let _ = this.resolvePending(cmd, ctx);
+                        return Err(fail(this.tooManyValues(cmd, a, v, borrow used)));
+                    }
+                    null => {
+                        this.react(cmd, ctx, a, FROM_COMMAND_LINE, Vector<String>.create())?;
+                        this.state = STATE_DONE;
+                        return Ok(true);
+                    }
+                }
+            }
+            null => {}
+        }
+        match (this.level.byIndex(this.posCounter)) {
+            Some(p) => {
+                if (this.level.args[p].hyphenValues) {
+                    return Ok(false);
+                }
+            }
+            null => {}
+        }
+        let _ = this.resolvePending(cmd, ctx);
+        return Err(fail(this.didYouMean(cmd, name, rest)));
+    }
+
+    fn tooManyValues(
+        borrow this,
+        cmd: borrow Command,
+        arg: usize,
+        value: StringView,
+        used: borrow Vector<String>,
+    ) -> Result<ArgError, AllocError> {
+        var body = String.from("unexpected value '")?;
+        body.append(value)?;
+        body.append("' for '")?;
+        body.append(this.display(arg)?.view())?;
+        body.append("' found; no more were expected")?;
+        let required = this.requiredGraph()?;
+        let usage = this.smartUsage(cmd, borrow required, used)?;
+        let none = Vector<String>.create();
+        return composeError(ArgErrorKind.UnexpectedValue, body.view(), "", borrow none, borrow none, usage.view());
+    }
+
+    /// clap's `did_you_mean_error` for an unknown `--name`.
+    fn didYouMean(
+        borrow mut this,
+        cmd: borrow Command,
+        name: StringView,
+        rest: Slice<StringView>,
+    ) -> Result<ArgError, AllocError> {
+        var longs = Vector<String>.create();
+        longsOf(borrow this.level.args, mut longs)?;
+        var found = Vector<usize>.create();
+        similar(name, borrow longs, mut found)?;
+        var suggestion = Vector<String>.create();
+        var tips = Vector<String>.create();
+        var subTip = String.create();
+        if (found.length > 0) {
+            let long = longs[found[found.length - 1]].view();
+            var s = String.from("--")?;
+            s.append(long)?;
+            suggestion.push(s)?;
+            match (this.level.byLong(long)) {
+                Some(a) => { let _ = this.startArg(a, FROM_COMMAND_LINE)?; }
+                null => {}
+            }
+        } else {
+            // A long option of a subcommand named later on the line: "'sub --flag' exists".
+            var best: usize? = null;
+            for (s in 0..cmd.subs.length) {
+                let sc = borrow cmd.subs[s];
+                var position: usize? = null;
+                for (j in 0..rest.length) {
+                    if (position.isNull() && rest[j] == sc.name.view()) {
+                        position = Some(j);
+                    }
+                }
+                let at = position ?? { continue; };
+                let globals = globalsOf(borrow this.level)?;
+                let level = buildLevel(sc, borrow globals, "")?;
+                var subLongs = Vector<String>.create();
+                longsOf(borrow level.args, mut subLongs)?;
+                var hits = Vector<usize>.create();
+                similar(name, borrow subLongs, mut hits)?;
+                if (hits.length == 0) {
+                    continue;
+                }
+                let better = match (best) {
+                    Some(b) => at < b,
+                    null => true,
+                };
+                if (better) {
+                    best = Some(at);
+                    subTip.clear();
+                    subTip.append("'")?;
+                    subTip.append(sc.name.view())?;
+                    subTip.append(" --")?;
+                    subTip.append(subLongs[hits[hits.length - 1]].view())?;
+                    subTip.append("' exists")?;
+                }
+            }
+        }
+        var anyTrailing = false;
+        for (k in 0..this.level.args.length) {
+            if (this.level.args[k].positional && this.level.args[k].hyphenValues) {
+                anyTrailing = true;
+            }
+        }
+        var word = String.from("--")?;
+        word.append(name)?;
+        let suggestTrailing = (suggestion.length == 0 || anyTrailing) && !this.trailing && this.level.hasPositionals();
+        if (suggestTrailing) {
+            tips.push(trailingTip(word.view(), "")?)?;
+        }
+        if (subTip.length > 0) {
+            tips.push(subTip)?;
+        }
+        var body = String.from("unexpected argument '")?;
+        body.append(word.view())?;
+        body.append("' found")?;
+        let required = this.requiredGraph()?;
+        let used = this.presentIds(true)?;
+        let usage = this.smartUsage(cmd, borrow required, borrow used)?;
+        return composeError(
+            ArgErrorKind.Unknown,
+            body.view(),
+            "argument",
+            borrow suggestion,
+            borrow tips,
+            usage.view(),
+        );
+    }
+
+    /// `-abc`, `-ovalue`, `-o=value`, `text` without the dash. False when the word is a value after all.
+    fn parseShort(
+        borrow mut this,
+        cmd: borrow Command,
+        ctx: borrow Context,
+        text: StringView,
+    ) -> Result<bool, ArgError> {
+        let negative = isNumber(text);
+        if (this.state == STATE_OPT || this.state == STATE_POS) {
+            let a = borrow this.level.args[this.stateArg];
+            if (a.hyphenValues || (negative && a.takesValue())) {
+                return Ok(false);
+            }
+        }
+        match (this.level.byIndex(this.posCounter)) {
+            Some(p) => {
+                if (negative) {
+                    return Ok(false);
+                }
+                if (this.level.args[p].hyphenValues) {
+                    for (c in text.chars()) {
+                        if (this.level.byShort(c.value).isNull()) {
+                            return Ok(false);
+                        }
+                    }
+                }
+            }
+            null => {}
+        }
+        var offset: usize = 0;
+        for (c in text.chars()) {
+            let width = c.length;
+            offset += width;
+            match (this.level.byShort(c.value)) {
+                Some(a) => {
+                    if (!this.level.args[a].takesValue()) {
+                        this.react(cmd, ctx, a, FROM_COMMAND_LINE, Vector<String>.create())?;
+                        this.state = STATE_DONE;
+                        continue;
+                    }
+                    var attached = text[offset..];
+                    if (attached.startsWith("=")) {
+                        attached = attached[1..];
+                    } else if (attached.length == 0) {
+                        this.startPending(cmd, ctx, a)?;
+                        this.state = STATE_OPT;
+                        this.stateArg = a;
+                        return Ok(true);
+                    }
+                    var vals = Vector<String>.create();
+                    alloc(vals.push(alloc(String.from(attached))?))?;
+                    this.react(cmd, ctx, a, FROM_COMMAND_LINE, vals)?;
+                    this.state = STATE_DONE;
+                    return Ok(true);
+                }
+                null => {
+                    let _ = this.resolvePending(cmd, ctx);
+                    var word = alloc(String.from("-"))?;
+                    alloc(word.append(text[offset - width..offset]))?;
+                    let suggestTrailing = !this.trailing && this.level.hasPositionals();
+                    return Err(fail(this.unknownArgument(cmd, word.view(), suggestTrailing)));
+                }
+            }
+        }
+        return Ok(true);
+    }
+
+    /// clap's `match_arg_error`: a word that is no argument here.
+    fn matchArgError(borrow this, cmd: borrow Command, word: StringView) -> Result<ArgError, AllocError> {
+        let none = Vector<String>.create();
+        if (this.trailing && cmd.findSub(word).isSome()) {
+            var body = String.from("unexpected argument '")?;
+            body.append(word)?;
+            body.append("' found")?;
+            var tips = Vector<String>.create();
+            var tip = String.from("subcommand '")?;
+            tip.append(word)?;
+            tip.append("' exists; to use it, remove the '--' before it")?;
+            tips.push(tip)?;
+            let usage = this.fullUsage(cmd)?;
+            return composeError(ArgErrorKind.Unknown, body.view(), "", borrow none, borrow tips, usage.view());
+        }
+        let looksLikeOption = word.startsWith("-") && word != "-" && word != "--";
+        let suggestTrailing = !this.trailing && this.level.hasPositionals() && looksLikeOption;
+        if (cmd.subs.length > 0) {
+            var names = Vector<String>.create();
+            for (s in 0..cmd.subs.length) {
+                names.push(String.from(cmd.subs[s].name.view())?)?;
+            }
+            var found = Vector<usize>.create();
+            similar(word, borrow names, mut found)?;
+            var body = String.from("unrecognized subcommand '")?;
+            body.append(word)?;
+            body.append("'")?;
+            let usage = this.fullUsage(cmd)?;
+            if (found.length > 0) {
+                var suggestion = Vector<String>.create();
+                for (j in 0..found.length) {
+                    suggestion.push(String.from(names[found[j]].view())?)?;
+                }
+                var tips = Vector<String>.create();
+                if (suggestTrailing) {
+                    tips.push(trailingTip(word, this.binName.view())?)?;
+                }
+                return composeError(
+                    ArgErrorKind.Unknown,
+                    body.view(),
+                    "subcommand",
+                    borrow suggestion,
+                    borrow tips,
+                    usage.view(),
+                );
+            }
+            if (!this.level.hasPositionals()) {
+                return composeError(ArgErrorKind.Unknown, body.view(), "", borrow none, borrow none, usage.view());
+            }
+        }
+        return this.unknownArgument(cmd, word, suggestTrailing);
+    }
+
+    // ---- After the command line ----
+
+    fn addEnv(borrow mut this, cmd: borrow Command, ctx: borrow Context) -> Result<void, ArgError> {
+        for (k in 0..this.level.args.length) {
+            if (this.level.args[k].envName.length == 0 || this.entry(this.level.args[k].id.view()).isSome()) {
+                continue;
+            }
+            let value = ctx.variable(this.level.args[k].envName.view()) ?? { continue; };
+            var vals = Vector<String>.create();
+            alloc(vals.push(alloc(String.from(value))?))?;
+            this.react(cmd, ctx, k, FROM_ENV, vals)?;
+        }
+        return Ok();
+    }
+
+    fn addDefaults(borrow mut this, cmd: borrow Command, ctx: borrow Context) -> Result<void, ArgError> {
+        for (k in 0..this.level.args.length) {
+            if (this.entry(this.level.args[k].id.view()).isSome()) {
+                continue;
+            }
+            let a = borrow this.level.args[k];
+            let text = match (a.action) {
+                ArgAction.SetTrue => "false",
+                ArgAction.Count => "0",
+                ArgAction.Help => { continue; },
+                ArgAction.Version => { continue; },
+                _ => if (a.hasDefault) a.defaultText.view() else { continue; },
+            };
+            var vals = Vector<String>.create();
+            alloc(vals.push(alloc(String.from(text))?))?;
+            this.react(cmd, ctx, k, FROM_DEFAULT, vals)?;
+        }
+        return Ok();
+    }
+
+    /// The arguments `id` conflicts with among those given: its own `conflictsWith`, and those that name it.
+    fn conflictsOf(borrow this, id: StringView) -> Result<Vector<String>, AllocError> {
+        var out = Vector<String>.create();
+        let i = this.level.byId(id) ?? { return Ok(out); };
+        let mine = borrow this.level.args[i].conflictsList;
+        for (k in 0..this.matched.length) {
+            let other = this.matched[k].id.view();
+            if (this.matched[k].source == FROM_DEFAULT || other == id) {
+                continue;
+            }
+            if (contains(mine, other)) {
+                insertUnique(mut out, String.from(other)?)?;
+            }
+            match (this.level.byId(other)) {
+                Some(o) => {
+                    if (contains(borrow this.level.args[o].conflictsList, id)) {
+                        insertUnique(mut out, String.from(other)?)?;
+                    }
+                }
+                null => {}
+            }
+        }
+        return Ok(out);
+    }
+
+    /// clap's `Validator`: conflicts first, then required arguments.
+    fn validate(borrow this, cmd: borrow Command) -> Result<void, ArgError> {
+        let given = alloc(this.presentIds(false))?;
+        for (k in 0..given.length) {
+            let conflicts = alloc(this.conflictsOf(given[k].view()))?;
+            if (conflicts.length > 0) {
+                return Err(fail(this.conflictError(cmd, given[k].view(), borrow conflicts)));
+            }
+        }
+        var required = alloc(this.requiredGraph())?;
+        for (k in 0..given.length) {
+            var reqs = Vector<String>.create();
+            alloc(this.level.unrollRequires(given[k].view(), mut reqs))?;
+            for (j in 0..reqs.length) {
+                alloc(insertUnique(mut required, alloc(String.from(reqs[j].view()))?))?;
+            }
+        }
+        var missing = Vector<String>.create();
+        var highest: usize = 0;
+        for (k in 0..required.length) {
+            let r = required[k].view();
+            if (this.present(r)) {
+                continue;
+            }
+            let i = this.level.byId(r) ?? { continue; };
+            if (alloc(this.conflictsOf(r))?.length > 0) {
+                continue;
+            }
+            alloc(missing.push(alloc(String.from(r))?))?;
+            highest = if (this.level.args[i].index > highest) this.level.args[i].index else highest;
+        }
+        for (k in 0..this.level.args.length) {
+            let a = borrow this.level.args[k];
+            if (a.positional && !this.present(a.id.view()) && a.index < highest) {
+                alloc(missing.push(alloc(String.from(a.id.view()))?))?;
+            }
+        }
+        if (missing.length > 0) {
+            return Err(fail(this.missingError(cmd, borrow required, borrow missing)));
+        }
+        return Ok();
+    }
+
+    fn conflictError(
+        borrow this,
+        cmd: borrow Command,
+        id: StringView,
+        conflicts: borrow Vector<String>,
+    ) -> Result<ArgError, AllocError> {
+        var body = String.from("the argument '")?;
+        let i = this.level.byId(id) ?? { return Ok(ArgError.alloc()); };
+        body.append(this.display(i)?.view())?;
+        body.append("' cannot be used with")?;
+        if (conflicts.length == 1) {
+            body.append(" '")?;
+        } else {
+            body.append(":")?;
+        }
+        for (k in 0..conflicts.length) {
+            let c = this.level.byId(conflicts[k].view()) ?? { continue; };
+            if (conflicts.length > 1) {
+                body.append("\n")?;
+                body.append(TAB)?;
+            }
+            body.append(this.display(c)?.view())?;
+        }
+        if (conflicts.length == 1) {
+            body.append("'")?;
+        }
+        // The usage names what was given that does not conflict, and what that requires.
+        var filtered = Vector<String>.create();
+        let given = this.presentIds(true)?;
+        for (k in 0..given.length) {
+            if (!contains(conflicts, given[k].view())) {
+                filtered.push(String.from(given[k].view())?)?;
+            }
+        }
+        var used = Vector<String>.create();
+        for (k in 0..filtered.length) {
+            let a = this.level.byId(filtered[k].view()) ?? { continue; };
+            let reqs = borrow this.level.args[a].requiresList;
+            for (j in 0..reqs.length) {
+                if (!contains(borrow filtered, reqs[j].view()) && !contains(conflicts, reqs[j].view())) {
+                    used.push(String.from(reqs[j].view())?)?;
+                }
+            }
+        }
+        for (k in 0..filtered.length) {
+            used.push(String.from(filtered[k].view())?)?;
+        }
+        let required = this.requiredGraph()?;
+        let usage = this.smartUsage(cmd, borrow required, borrow used)?;
+        let none = Vector<String>.create();
+        return composeError(ArgErrorKind.Conflict, body.view(), "", borrow none, borrow none, usage.view());
+    }
+
+    fn missingError(
+        borrow this,
+        cmd: borrow Command,
+        required: borrow Vector<String>,
+        missing: borrow Vector<String>,
+    ) -> Result<ArgError, AllocError> {
+        let given = this.presentIds(false)?;
+        let lines = requiredUsageFrom(borrow this.level, required, missing, borrow given)?;
+        var body = String.from("the following required arguments were not provided:")?;
+        for (k in 0..lines.length) {
+            body.append("\n")?;
+            body.append(TAB)?;
+            body.append(lines[k].view())?;
+        }
+        var used = this.presentIds(true)?;
+        for (k in 0..missing.length) {
+            used.push(String.from(missing[k].view())?)?;
+        }
+        let usage = this.smartUsage(cmd, required, borrow used)?;
+        let none = Vector<String>.create();
+        return composeError(ArgErrorKind.MissingRequired, body.view(), "", borrow none, borrow none, usage.view());
+    }
+
+    // ---- The result ----
+
+    fn globalIds(borrow this, out: borrow mut Vector<String>) -> Result<void, AllocError> {
+        for (k in 0..this.level.args.length) {
+            if (this.level.args[k].isGlobal) {
+                insertUnique(out, String.from(this.level.args[k].id.view())?)?;
+            }
+        }
+        if (this.hasSub) {
+            this.sub[0].globalIds(out)?;
+        }
+        return Ok();
+    }
+
+    /// clap's `fill_in_global_values`: every level gets a global argument's value from the deepest level that
+    /// had it, unless a level above had it from a stronger source.
+    fn fillGlobals(
+        borrow mut this,
+        globals: borrow Vector<String>,
+        values: borrow mut Vector<Matched>,
+    ) -> Result<void, AllocError> {
+        for (g in 0..globals.length) {
+            let e = this.entry(globals[g].view()) ?? { continue; };
+            var at: usize? = null;
+            for (j in 0..values.length) {
+                if (values[j].id.view() == globals[g].view()) {
+                    at = Some(j);
+                }
+            }
+            match (at) {
+                Some(j) => {
+                    if (!(values[j].source > this.matched[e].source)) {
+                        values[j] = this.matched[e].clone()?;
+                    }
+                }
+                null => { values.push(this.matched[e].clone()?)?; }
+            }
+        }
+        if (this.hasSub) {
+            this.sub[0].fillGlobals(globals, values)?;
+        }
+        for (j in 0..values.length) {
+            let copy = values[j].clone()?;
+            match (this.entry(values[j].id.view())) {
+                Some(e) => { this.matched[e] = copy; }
+                null => { this.matched.push(copy)?; }
+            }
+        }
+        return Ok();
+    }
+
+    fn toMatches(borrow this) -> Result<Matches, AllocError> {
+        var m = Matches.create();
+        for (k in 0..this.level.args.length) {
+            let a = borrow this.level.args[k];
+            let kind: u8 = match (a.action) {
+                ArgAction.Help => { continue; },
+                ArgAction.Version => { continue; },
+                ArgAction.SetTrue => 1,
+                ArgAction.Count => 2,
+                _ => 0,
+            };
+            m.ids.push(String.from(a.id.view())?)?;
+            m.kinds.push(kind)?;
+            m.displays.push(a.display()?)?;
+        }
+        for (k in 0..this.matched.length) {
+            m.entries.push(this.matched[k].clone()?)?;
+        }
+        if (this.hasSub) {
+            m.subName.append(this.subName.view())?;
+            m.hasSub = true;
+            m.sub.push(this.sub[0].toMatches()?)?;
+        }
+        return Ok(m);
+    }
+}
+
+fn fail(r: Result<ArgError, AllocError>) -> ArgError => match (r) {
+    Ok(e) => e,
+    Err(_) => ArgError.alloc(),
+};
+
+/// The long names and aliases, in declaration order (clap's key map).
+fn longsOf(args: borrow Vector<Arg>, out: borrow mut Vector<String>) -> Result<void, AllocError> {
+    for (k in 0..args.length) {
+        if (args[k].hasLong) {
+            out.push(String.from(args[k].longName.view())?)?;
+        }
+        for (j in 0..args[k].aliasList.length) {
+            out.push(String.from(args[k].aliasList[j].view())?)?;
+        }
+    }
+    return Ok();
+}
+
+/// "to pass 'x' as a value, use '-- x'" (or `'bin -- x'`).
+fn trailingTip(word: StringView, bin: StringView) -> Result<String, AllocError> {
+    var tip = String.from("to pass '")?;
+    tip.append(word)?;
+    tip.append("' as a value, use '")?;
+    if (bin.length > 0) {
+        tip.append(bin)?;
+        tip.append(" ")?;
+    }
+    tip.append("-- ")?;
+    tip.append(word)?;
+    tip.append("'")?;
+    return Ok(tip);
+}
+
+fn writeValuesList(values: borrow Vector<String>, out: borrow mut String) -> Result<void, AllocError> {
+    if (values.length == 0) {
+        return Ok();
+    }
+    out.append("\n")?;
+    out.append(TAB)?;
+    out.append("[possible values: ")?;
+    for (k in 0..values.length) {
+        if (k > 0) {
+            out.append(", ")?;
+        }
+        out.append(values[k].view())?;
+    }
+    out.append("]")?;
+    return Ok();
+}
+
+/// clap's `RichFormatter`: `error: ` and the message, the similar names, the tips, the usage and the pointer to
+/// `--help`.
+fn composeError(
+    kind: ArgErrorKind,
+    body: StringView,
+    similarKind: StringView,
+    similarNames: borrow Vector<String>,
+    tips: borrow Vector<String>,
+    usage: StringView,
+) -> Result<ArgError, AllocError> {
+    var m = String.from("error: ")?;
+    m.append(body)?;
+    var suggested = false;
+    if (similarNames.length > 0) {
+        m.append("\n\n")?;
+        suggested = true;
+        m.append(TAB)?;
+        m.append("tip:")?;
+        if (similarNames.length == 1) {
+            m.append(" a similar ")?;
+            m.append(similarKind)?;
+            m.append(" exists: ")?;
+        } else {
+            m.append(" some similar ")?;
+            m.append(similarKind)?;
+            m.append("s exist: ")?;
+        }
+        for (k in 0..similarNames.length) {
+            if (k > 0) {
+                m.append(", ")?;
+            }
+            m.append("'")?;
+            m.append(similarNames[k].view())?;
+            m.append("'")?;
+        }
+    }
+    if (tips.length > 0) {
+        if (!suggested) {
+            m.append("\n")?;
+        }
+        for (k in 0..tips.length) {
+            m.append("\n")?;
+            m.append(TAB)?;
+            m.append("tip: ")?;
+            m.append(tips[k].view())?;
+        }
+    }
+    if (usage.length > 0) {
+        m.append("\n\n")?;
+        m.append(usage)?;
+    }
+    m.append("\n\nFor more information, try '--help'.\n")?;
+    return Ok(ArgError.of(kind, m));
+}
+
+/// clap's `get_required_usage_from`: the required arguments (and `incls`) not among `present`, options first.
+fn requiredUsageFrom(
+    level: borrow Level,
+    required: borrow Vector<String>,
+    incls: borrow Vector<String>,
+    present: borrow Vector<String>,
+) -> Result<Vector<String>, AllocError> {
+    var unrolled = Vector<String>.create();
+    for (k in 0..required.length) {
+        level.unrollRequires(required[k].view(), mut unrolled)?;
+        unrolled.push(String.from(required[k].view())?)?;
+    }
+    for (k in 0..incls.length) {
+        unrolled.push(String.from(incls[k].view())?)?;
+    }
+    var opts = Vector<String>.create();
+    var slots = Vector<String?>.create();
+    for (k in 0..unrolled.length) {
+        if (contains(present, unrolled[k].view())) {
+            continue;
+        }
+        let i = level.byId(unrolled[k].view()) ?? { continue; };
+        let a = borrow level.args[i];
+        var s = String.create();
+        a.writeDisplay(Some(true), mut s)?;
+        if (a.positional) {
+            while (slots.length < a.index + 1) {
+                slots.push(null)?;
+            }
+            slots[a.index] = Some(s);
+        } else {
+            insertUnique(mut opts, s)?;
+        }
+    }
+    for (k in 0..slots.length) {
+        match (borrow slots[k]) {
+            Some(s) => { opts.push(String.from(s.view())?)?; }
+            null => {}
+        }
+    }
+    return Ok(opts);
+}
+
+/// clap_lex's `is_number`: digits, at most one dot (not first) and one exponent (not first or last).
+fn isNumber(text: StringView) -> bool {
+    var seenDot = false;
+    var exponent: usize? = null;
+    var i: usize = 0;
+    for (b in text.bytes()) {
+        if (b >= '0' && b <= '9') {
+            // a digit
+        } else if (b == '.' && !seenDot && exponent.isNull() && i > 0) {
+            seenDot = true;
+        } else if ((b == 'e' || b == 'E') && exponent.isNull() && i > 0) {
+            exponent = Some(i);
+        } else {
+            return false;
+        }
+        i += 1;
+    }
+    return match (exponent) {
+        Some(at) => at + 1 != text.length,
+        null => true,
+    };
+}

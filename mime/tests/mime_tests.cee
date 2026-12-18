@@ -1,0 +1,345 @@
+// The samples in samples.txt, which tools/oracle/check.py parses with Python's `email` package and compares with
+// what each was made from; and the checks of what a message may not hold.
+
+struct Sample {
+    name: String;
+    message: MailMessage;
+    json: String;
+}
+
+/// Appends `text` as a JSON string.
+fn jsonText(text: StringView, out: borrow mut String) {
+    out.append("\"")!;
+    for (c in text.chars()) {
+        let v = c.value;
+        if (v == '"' || v == '\\') {
+            out.append("\\")!;
+            let _ = out.appendChar(v)!;
+        } else if (v < 0x20) {
+            out.append("\\u")!;
+            out.appendHex(v as u64, 4, false)!;
+        } else {
+            let _ = out.appendChar(v)!;
+        }
+    }
+    out.append("\"")!;
+}
+
+fn hex(data: Slice<u8>, out: borrow mut String) {
+    for (b in data) {
+        out.appendHex(b as u64, 2, false)!;
+    }
+}
+
+/// Builds a message and the JSON of what it was made of, field by field.
+struct Builder {
+    m: MailMessage;
+    json: String;
+    first: bool;
+
+    fn create() -> Builder {
+        var m = MailMessage.create();
+        m.seed(42);
+        return Builder { m: m, json: String.from("{")!, first: true };
+    }
+
+    fn key(borrow mut this, k: StringView) {
+        if (!this.first) {
+            this.json.append(", ")!;
+        }
+        this.first = false;
+        jsonText(k, mut this.json);
+        this.json.append(": ")!;
+    }
+
+    fn boxes(borrow mut this, field: StringView, list: Slice<StringView>) {
+        this.key(field);
+        this.json.append("[")!;
+        var k: usize = 0;
+        while (k + 1 < list.length) {
+            if (k > 0) {
+                this.json.append(", ")!;
+            }
+            this.json.append("[")!;
+            jsonText(list[k], mut this.json);
+            this.json.append(", ")!;
+            jsonText(list[k + 1], mut this.json);
+            this.json.append("]")!;
+            let b = Mailbox.named(list[k], list[k + 1])!;
+            if (field == "from") {
+                this.m.from(b)!;
+            } else if (field == "to") {
+                this.m.to(b)!;
+            } else if (field == "cc") {
+                this.m.cc(b)!;
+            } else if (field == "bcc") {
+                this.m.bcc(b)!;
+            } else if (field == "reply-to") {
+                this.m.replyTo(b)!;
+            }
+            k += 2;
+        }
+        this.json.append("]")!;
+    }
+
+    fn subject(borrow mut this, s: StringView) {
+        this.key("subject");
+        jsonText(s, mut this.json);
+        this.m.subject(s)!;
+    }
+
+    fn text(borrow mut this, s: StringView) {
+        this.key("text");
+        jsonText(s, mut this.json);
+        this.m.text(s)!;
+    }
+
+    fn html(borrow mut this, s: StringView) {
+        this.key("html");
+        jsonText(s, mut this.json);
+        this.m.html(s)!;
+    }
+
+    fn part(borrow mut this, inline: bool, name: StringView, contentType: StringView, data: Slice<u8>) {
+        this.key(if (inline) "inline" else "attachment");
+        this.json.append("[")!;
+        jsonText(name, mut this.json);
+        this.json.append(", ")!;
+        jsonText(contentType, mut this.json);
+        this.json.append(", \"")!;
+        hex(data, mut this.json);
+        this.json.append("\"]")!;
+        if (inline) {
+            this.m.inline(name, contentType, data)!;
+        } else {
+            this.m.attach(name, contentType, data)!;
+        }
+    }
+
+    fn header(borrow mut this, name: StringView, value: StringView) {
+        this.key("header");
+        this.json.append("[")!;
+        jsonText(name, mut this.json);
+        this.json.append(", ")!;
+        jsonText(value, mut this.json);
+        this.json.append("]")!;
+        this.m.header(name, value)!;
+    }
+
+    fn done(this, name: StringView) -> Sample {
+        var b = this;
+        b.json.append("}")!;
+        return Sample { name: String.from(name)!, message: b.m, json: b.json };
+    }
+}
+
+fn samples() -> Vector<Sample> {
+    var all = Vector<Sample>.create();
+    var b = Builder.create();
+    b.boxes("from", ["", "app@example.com"][..]);
+    b.boxes("to", ["", "ana@example.org"][..]);
+    b.subject("Hello");
+    b.text("Hello Ana,\n\nYour order has shipped.\n");
+    all.push(b.done("plain text"))!;
+
+    b = Builder.create();
+    b.boxes("from", ["Acme Shop", "hello@acme.test"][..]);
+    b.boxes("to", ["Ana Müller", "ana@example.org", "Smith, John", "john@example.org", "", "x@example.net"][..]);
+    b.subject("Your order has shipped — № 42");
+    b.text("Grüße!\nTotal: 10 €\n");
+    b.html("<p>Grüße!</p>\n<p>Total: <b>10 €</b></p>\n");
+    all.push(b.done("alternative with non-ASCII"))!;
+
+    b = Builder.create();
+    b.boxes("from", ["Billing \"Dept\"", "billing@acme.test"][..]);
+    b.boxes("to", ["", "ana@example.org"][..]);
+    b.subject("Invoice");
+    b.text("See the invoice.");
+    b.html("<p><img src=\"cid:logo\"> See the invoice.</p>");
+    b.part(true, "logo", "image/png", [0x89u8, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0, 0xFF][..]);
+    b.part(false, "invoice.pdf", "application/pdf", "%PDF-1.4 fake\n%%EOF\n".bytes());
+    b.part(false, "Rechnung für März.txt", "text/plain", "plain attachment\n".bytes());
+    b.part(false, "a very long attachment name that goes past the sixty characters of one line.csv",
+        "text/csv", "a,b\n1,2\n".bytes());
+    all.push(b.done("related and mixed"))!;
+
+    b = Builder.create();
+    b.boxes("from", ["", "app@example.com"][..]);
+    b.boxes("to", ["Person One", "one@example.org", "Person Two", "two@example.org", "Person Three",
+        "three@example.org", "Person Four", "four@example.org", "Person Five", "five@example.org"][..]);
+    b.boxes("cc", ["Ünïcödé Ñame That Is Quite Long Indeed And Goes On", "cc@example.org"][..]);
+    b.subject("A subject that is long enough that it has to be folded across more than one line of the header");
+    b.text("short");
+    all.push(b.done("folding"))!;
+
+    b = Builder.create();
+    b.boxes("from", ["", "app@example.com"][..]);
+    b.boxes("to", ["", "ana@example.org"][..]);
+    b.subject("Zażółć gęślą jaźń — a long subject in Polish that needs several encoded words to fit 75 each");
+    b.text("A line that is much longer than seventy-six characters, so it is written as quoted-printable with soft breaks.\r\nx = 1, y == 2 \nTrailing space \n-- not a boundary\n.\nÄÖÜ\tand tabs\t\n\n");
+    all.push(b.done("quoted-printable"))!;
+
+    b = Builder.create();
+    b.boxes("from", ["", "app@example.com"][..]);
+    b.boxes("to", ["", "ana@example.org"][..]);
+    b.subject("=?not-encoded?= but looks it");
+    b.html("<h1>Only HTML</h1>");
+    all.push(b.done("html only"))!;
+
+    b = Builder.create();
+    b.boxes("from", ["", "app@example.com"][..]);
+    b.boxes("to", ["", "ana@example.org"][..]);
+    b.boxes("reply-to", ["Support", "support@example.com"][..]);
+    b.boxes("bcc", ["", "audit@example.com"][..]);
+    b.header("X-Mailer-Tag", "orders");
+    b.header("List-Unsubscribe", "<https://example.com/unsubscribe?u=1>");
+    b.subject("Headers");
+    b.text("");
+    all.push(b.done("headers and empty body"))!;
+
+    b = Builder.create();
+    b.boxes("from", ["", "app@example.com"][..]);
+    b.boxes("to", ["", "ana@example.org"][..]);
+    b.part(false, "data.bin", "application/octet-stream", [0u8, 1, 2, 3, 0xFE, 0xFF][..]);
+    all.push(b.done("attachment only"))!;
+    return all;
+}
+
+/// The samples as samples.txt holds them: a header line, the input as JSON, and the message with LF for CRLF.
+fn written() -> String {
+    var out = String.create();
+    let all = samples();
+    for (k in 0..all.length) {
+        let s = borrow all[k];
+        out.append("### ")!;
+        out.append(s.name.view())!;
+        out.append("\n@@ input ")!;
+        out.append(s.json.view())!;
+        out.append("\n")!;
+        let bytes = s.message.write(MailDate.at(1797500000, 60))!;
+        let text = StringView.fromUtf8(bytes.view())!;
+        for (line in text.split("\r\n")) {
+            out.append(line)!;
+            out.append("\n")!;
+        }
+    }
+    return out;
+}
+
+@test
+fn samplesAsWritten() -> Result<void, TestFailure> {
+    let got = written();
+    if (got.view() != embedText("samples.txt")) {
+        Console.writeLine("=====BEGIN");
+        Console.write(got.view());
+        Console.writeLine("=====END");
+        return Check.isTrue(false, "the samples changed: check them with tools/oracle/check.py");
+    }
+    return Ok();
+}
+
+@test
+fn linesAreShortCrlfAndSevenBit() -> Result<void, TestFailure> {
+    let all = samples();
+    for (k in 0..all.length) {
+        let bytes = all[k].message.write(MailDate.at(0, 0))!;
+        let b = bytes.view();
+        Check.isTrue(b.endsWith("\r\n".bytes()) || !b.endsWith("\n".bytes()), "ends")?;
+        var column: usize = 0;
+        for (i in 0..b.length) {
+            Check.isTrue(b[i] < 0x80, "7-bit")?;
+            if (b[i] == '\n') {
+                Check.isTrue(i > 0 && b[i - 1] == '\r', "LF after CR")?;
+                column = 0;
+            } else if (b[i] == '\r') {
+                Check.isTrue(i + 1 < b.length && b[i + 1] == '\n', "CR before LF")?;
+            } else {
+                column += 1;
+                Check.isTrue(column <= 78, "line of at most 78")?;
+            }
+        }
+    }
+    return Ok();
+}
+
+@test
+fn refusesLineBreaksInHeaders() -> Result<void, TestFailure> {
+    var m = MailMessage.create();
+    Check.isTrue(failsWith(m.subject("a\r\nBcc: x@example.com"), MimeError.HeaderInjection), "subject")?;
+    Check.isTrue(failsWith(m.header("X-A", "b\nc"), MimeError.HeaderInjection), "value")?;
+    Check.isTrue(failsWith(m.header("X-A\r\nB", "c"), MimeError.InvalidHeaderName), "name")?;
+    Check.isTrue(failsWith(m.header("Bcc", "x@example.com"), MimeError.ReservedHeader), "bcc")?;
+    Check.isTrue(failsWith(m.header("content-type", "text/html"), MimeError.ReservedHeader), "content")?;
+    Check.isTrue(Mailbox.named("A\nB", "a@example.com").isErr(), "name")?;
+    Check.isTrue(failsWith(m.attach("a\r\n.txt", "text/plain", "x".bytes()), MimeError.HeaderInjection), "file")?;
+    return Check.isTrue(failsWith(m.attach("a.txt", "text/plain\r\nX: y", "x".bytes()), MimeError.HeaderInjection), "type");
+}
+
+@test
+fn checksAddresses() -> Result<void, TestFailure> {
+    Check.isTrue(Mailbox.address("ana@example.org").isOk(), "plain")?;
+    Check.isTrue(Mailbox.address("first.last+tag@sub.example.org").isOk(), "dots")?;
+    Check.isTrue(Mailbox.address("a@[192.0.2.1]").isOk(), "literal")?;
+    Check.isTrue(Mailbox.address("no-at-sign").isErr(), "no @")?;
+    Check.isTrue(Mailbox.address("a..b@example.org").isErr(), "double dot")?;
+    Check.isTrue(Mailbox.address(".a@example.org").isErr(), "leading dot")?;
+    Check.isTrue(Mailbox.address("a b@example.org").isErr(), "space")?;
+    Check.isTrue(Mailbox.address("a@exa mple.org").isErr(), "space in domain")?;
+    Check.isTrue(Mailbox.address("<a@example.org>").isErr(), "brackets")?;
+    return Check.isTrue(Mailbox.address("ä@example.org").isErr(), "non-ASCII");
+}
+
+@test
+fn envelopeHasEveryRecipientOnce() -> Result<void, TestFailure> {
+    var m = MailMessage.create();
+    Check.isTrue(m.envelope().isErr(), "no from")?;
+    Check.isTrue(m.write(MailDate.at(0, 0)).isErr(), "no from")?;
+    m.from(Mailbox.named("A", "a@example.com")!)!;
+    m.to(Mailbox.address("b@example.com")!)!;
+    m.cc(Mailbox.address("B@EXAMPLE.COM")!)!;
+    m.bcc(Mailbox.address("c@example.com")!)!;
+    var e = m.envelope()!;
+    Check.equalText("a@example.com", e.senderAddress())?;
+    Check.equalU64(2, e.recipientCount() as u64)?;
+    Check.equalText("c@example.com", e.recipient(1))?;
+    m.sender(Mailbox.address("bounces@example.com")!);
+    e = m.envelope()!;
+    Check.equalText("bounces@example.com", e.senderAddress())?;
+    let bytes = m.write(MailDate.at(0, 0))!;
+    let text = StringView.fromUtf8(bytes.view())!;
+    Check.isTrue(!text.contains("c@example.com"), "bcc is not in the headers")?;
+    return Check.isTrue(text.contains("Sender: bounces@example.com\r\n"), "sender");
+}
+
+@test
+fn writesDates() -> Result<void, TestFailure> {
+    var m = MailMessage.create();
+    m.from(Mailbox.address("a@example.com")!)!;
+    m.messageId("fixed@example.com")!;
+    let zero = m.write(MailDate.at(0, 0))!;
+    let first = StringView.fromUtf8(zero.view())!.split("\r\n").next()!;
+    Check.equalText("Date: Thu, 1 Jan 1970 00:00:00 +0000", first)?;
+    let a = m.write(MailDate.at(1797500000, -330))!;
+    Check.isTrue(StringView.fromUtf8(a.view())!.startsWith("Date: Thu, 17 Dec 2026 04:03:20 -0530\r\n"), "offset")?;
+    let b = m.write(MailDate.at(951782400, 0))!;
+    Check.isTrue(StringView.fromUtf8(b.view())!.startsWith("Date: Tue, 29 Feb 2000 00:00:00 +0000\r\n"), "leap")?;
+    let c = m.write(MailDate.at(-1, 0))!;
+    Check.isTrue(StringView.fromUtf8(c.view())!.startsWith("Date: Wed, 31 Dec 1969 23:59:59 +0000\r\n"), "before 1970")?;
+    return Check.isTrue(StringView.fromUtf8(c.view())!.contains("Message-ID: <fixed@example.com>\r\n"), "id");
+}
+
+@test
+fn boundariesDiffer() -> Result<void, TestFailure> {
+    var m = MailMessage.create();
+    m.from(Mailbox.address("a@example.com")!)!;
+    m.text("t")!;
+    m.html("h")!;
+    let x = m.write(MailDate.at(0, 0))!;
+    let y = m.write(MailDate.at(0, 0))!;
+    return Check.isTrue(x.view() != y.view(), "random boundaries and ids");
+}
+
+fn failsWith(r: Result<void, MimeError>, e: MimeError) -> bool => match (r) {
+    Err(x) => x == e,
+    _ => false,
+};

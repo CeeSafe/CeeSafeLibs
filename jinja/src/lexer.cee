@@ -1,0 +1,444 @@
+// The lexer: a template's text cut into tokens. Text between tags becomes `Text` tokens, with the whitespace that
+// `-`, `trim_blocks` and `lstrip_blocks` remove already left out; comments and `raw` blocks are handled here.
+
+enum TokenKind {
+    /// Template text: `start..end` of the source.
+    Text,
+    VarStart,
+    VarEnd,
+    BlockStart,
+    BlockEnd,
+    Name,
+    Int,
+    Float,
+    /// A string literal; its value is `value` in the strings.
+    Str,
+    /// An operator or punctuation: `start..end` of the source.
+    Op,
+    End,
+}
+
+struct Token {
+    kind: TokenKind;
+    start: usize;
+    end: usize;
+    line: u32;
+    value: usize;
+}
+
+/// How the lexer treats whitespace.
+public struct Syntax {
+    /// Remove the first newline after a block tag.
+    public trimBlocks: bool;
+    /// Remove spaces and tabs before a block tag at the start of a line.
+    public lstripBlocks: bool;
+    /// Keep a template's last newline.
+    public keepTrailingNewline: bool;
+
+    /// MiniJinja's defaults: all off.
+    public fn defaults() -> Syntax => Syntax { trimBlocks: false, lstripBlocks: false, keepTrailingNewline: false };
+}
+
+const NONE: usize = 0xFFFF_FFFF_FFFF_FFFF;
+
+struct Lexer<region r> {
+    src: StringView<r>;
+    pos: usize;
+    line: u32;
+    syntax: Syntax;
+    tokens: Vector<Token>;
+    strings: borrow mut(r) Vector<String>;
+    /// Strip the next text's leading whitespace (a `-` before the last tag's end).
+    stripNext: bool;
+    /// Drop the next text's first newline (`trim_blocks` after a block tag).
+    newlineNext: bool;
+}
+
+fn isSpace(b: u8) -> bool => b == ' ' || b == '\t' || b == '\n' || b == '\r';
+
+fn isNameStart(b: u8) -> bool => (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b >= 0x80;
+
+fn isNameByte(b: u8) -> bool => isNameStart(b) || (b >= '0' && b <= '9');
+
+fn isDigit(b: u8) -> bool => b >= '0' && b <= '9';
+
+fn countLines(text: StringView) -> u32 {
+    var n: u32 = 0;
+    for (b in text.bytes()) {
+        if (b == '\n') {
+            n += 1;
+        }
+    }
+    return n;
+}
+
+fn syntaxError(line: u32, detail: StringView) -> Fail {
+    var e = TemplateError.create(ErrorKind.SyntaxError, detail);
+    e.line = line;
+    return Fail.Error(e);
+}
+
+/// The tokens of `source`.
+fn lex(source: StringView, syntax: Syntax, strings: borrow mut Vector<String>) -> Result<Vector<Token>, Fail> {
+    var src = source;
+    if (!syntax.keepTrailingNewline) {
+        if (src.endsWith("\r\n")) {
+            src = src[..src.length - 2];
+        } else if (src.endsWith("\n")) {
+            src = src[..src.length - 1];
+        }
+    }
+    var lx = Lexer {
+        src: src,
+        pos: 0,
+        line: 1,
+        syntax: syntax,
+        tokens: Vector<Token>.create(),
+        strings: strings,
+        stripNext: false,
+        newlineNext: false,
+    };
+    lx.run()?;
+    return Ok(lx.tokens);
+}
+
+impl<region r> Lexer<r> {
+    fn byteAt(borrow this, i: usize) -> u8 => if (i < this.src.length) this.src.bytes()[i] else 0;
+
+    fn startsAt(borrow this, i: usize, text: StringView) -> bool => this.src[i..].startsWith(text);
+
+    fn push(borrow mut this, kind: TokenKind, start: usize, end: usize, value: usize) -> Result<void, Fail> {
+        this.tokens.push(Token { kind: kind, start: start, end: end, line: this.line, value: value })?;
+        return Ok();
+    }
+
+    /// The next `{{`, `{%` or `{#` at or after `from`.
+    fn nextTag(borrow this, from: usize) -> usize? {
+        var i = from;
+        let b = this.src.bytes();
+        while (i + 1 < b.length) {
+            if (b[i] == '{' && (b[i + 1] == '{' || b[i + 1] == '%' || b[i + 1] == '#')) {
+                return Some(i);
+            }
+            i += 1;
+        }
+        return null;
+    }
+
+    /// Emits the text `start..end`, after the whitespace rules.
+    fn text(borrow mut this, start: usize, endAt: usize, tagAt: usize?) -> Result<void, Fail> {
+        var s = start;
+        var e = endAt;
+        let b = this.src.bytes();
+        if (this.stripNext) {
+            while (s < e && isSpace(b[s])) {
+                s += 1;
+            }
+        } else if (this.newlineNext) {
+            if (s < e && b[s] == '\n') {
+                s += 1;
+            } else if (s + 1 < e && b[s] == '\r' && b[s + 1] == '\n') {
+                s += 2;
+            }
+        }
+        this.stripNext = false;
+        this.newlineNext = false;
+        match (tagAt) {
+            Some(t) => {
+                let marker = this.byteAt(t + 2);
+                let kind = this.byteAt(t + 1);
+                if (marker == '-') {
+                    while (e > s && isSpace(b[e - 1])) {
+                        e -= 1;
+                    }
+                } else if (marker != '+' && this.syntax.lstripBlocks && (kind == '%' || kind == '#')) {
+                    var k = e;
+                    while (k > s && (b[k - 1] == ' ' || b[k - 1] == '\t')) {
+                        k -= 1;
+                    }
+                    if (k == 0 || b[k - 1] == '\n') {
+                        e = k;
+                    }
+                }
+            }
+            null => {}
+        }
+        if (e > s) {
+            this.push(TokenKind.Text, s, e, NONE)?;
+        }
+        return Ok();
+    }
+
+    fn run(borrow mut this) -> Result<void, Fail> {
+        while (this.pos < this.src.length) {
+            let found = this.nextTag(this.pos);
+            match (found) {
+                null => {
+                    this.text(this.pos, this.src.length, null)?;
+                    this.line += countLines(this.src[this.pos..]);
+                    this.pos = this.src.length;
+                }
+                Some(t) => {
+                    this.text(this.pos, t, Some(t))?;
+                    this.line += countLines(this.src[this.pos..t]);
+                    this.pos = t + 2;
+                    let kind = this.byteAt(t + 1);
+                    if (this.byteAt(this.pos) == '-' || this.byteAt(this.pos) == '+') {
+                        this.pos += 1;
+                    }
+                    if (kind == '#') {
+                        this.comment()?;
+                    } else if (kind == '{') {
+                        this.push(TokenKind.VarStart, t, this.pos, NONE)?;
+                        this.inside(false)?;
+                    } else {
+                        let first = this.tokens.length;
+                        this.push(TokenKind.BlockStart, t, this.pos, NONE)?;
+                        this.inside(true)?;
+                        // `{% raw %}`: the text up to `{% endraw %}` as it is.
+                        if (this.tokens.length == first + 3 && this.tokens[first + 1].kind == TokenKind.Name &&
+                            this.src[this.tokens[first + 1].start..this.tokens[first + 1].end] == "raw") {
+                            let closer = this.tokens[first + 2];
+                            this.tokens.truncate(first);
+                            this.raw(closer)?;
+                        }
+                    }
+                }
+            }
+        }
+        return this.push(TokenKind.End, this.pos, this.pos, NONE);
+    }
+
+    fn comment(borrow mut this) -> Result<void, Fail> {
+        let start = this.line;
+        let at = this.src[this.pos..].indexOf("#}") ?? { return Err(syntaxError(start, "unexpected end of comment")); };
+        let end = this.pos + at;
+        this.line += countLines(this.src[this.pos..end]);
+        let marker = if (end > this.pos) this.byteAt(end - 1) else 0;
+        this.pos = end + 2;
+        if (marker == '-') {
+            this.stripNext = true;
+        } else if (marker != '+' && this.syntax.trimBlocks) {
+            this.newlineNext = true;
+        }
+        return Ok();
+    }
+
+    /// After `{% raw %}`: the text to `{% endraw %}`.
+    fn raw(borrow mut this, closer: Token) -> Result<void, Fail> {
+        let startLine = this.line;
+        var i = this.pos;
+        loop {
+            let t = this.nextTag(i) ?? { return Err(syntaxError(startLine, "unexpected end of raw block")); };
+            if (this.byteAt(t + 1) == '%') {
+                var k = t + 2;
+                if (this.byteAt(k) == '-' || this.byteAt(k) == '+') {
+                    k += 1;
+                }
+                while (isSpace(this.byteAt(k))) {
+                    k += 1;
+                }
+                if (this.startsAt(k, "endraw")) {
+                    k += 6;
+                    while (isSpace(this.byteAt(k))) {
+                        k += 1;
+                    }
+                    var marker: u8 = 0;
+                    if (this.byteAt(k) == '-' || this.byteAt(k) == '+') {
+                        marker = this.byteAt(k);
+                        k += 1;
+                    }
+                    if (this.startsAt(k, "%}")) {
+                        // The raw text: `-` on `{% raw -%}` strips its start, `{%- endraw %}` its end.
+                        let closerMarker = if (closer.end - closer.start == 3) this.byteAt(closer.start) else 0;
+                        this.stripNext = closerMarker == '-';
+                        this.newlineNext = closerMarker != '+' && closerMarker != '-' && this.syntax.trimBlocks;
+                        this.text(this.pos, t, Some(t))?;
+                        this.line += countLines(this.src[this.pos..k]);
+                        this.pos = k + 2;
+                        if (marker == '-') {
+                            this.stripNext = true;
+                        } else if (marker != '+' && this.syntax.trimBlocks) {
+                            this.newlineNext = true;
+                        }
+                        return Ok();
+                    }
+                }
+            }
+            i = t + 2;
+        }
+    }
+
+    /// The tokens of a tag, through its end.
+    fn inside(borrow mut this, block: bool) -> Result<void, Fail> {
+        var depth: u32 = 0;
+        let b = this.src.bytes();
+        loop {
+            while (this.pos < b.length && isSpace(b[this.pos])) {
+                if (b[this.pos] == '\n') {
+                    this.line += 1;
+                }
+                this.pos += 1;
+            }
+            if (this.pos >= b.length) {
+                return Err(syntaxError(this.line, "unexpected end of input"));
+            }
+            let c = b[this.pos];
+            let closer: StringView = if (block) "%}" else "}}";
+            if (depth == 0) {
+                var marker: u8 = 0;
+                var at = this.pos;
+                if ((c == '-' || c == '+') && this.startsAt(at + 1, closer)) {
+                    marker = c;
+                    at += 1;
+                }
+                if (this.startsAt(at, closer)) {
+                    let start = this.pos;
+                    this.pos = at + 2;
+                    this.push(if (block) TokenKind.BlockEnd else TokenKind.VarEnd, start, this.pos, NONE)?;
+                    if (marker == '-') {
+                        this.stripNext = true;
+                    } else if (block && marker != '+' && this.syntax.trimBlocks) {
+                        this.newlineNext = true;
+                    }
+                    return Ok();
+                }
+            }
+            let start = this.pos;
+            if (isNameStart(c)) {
+                while (this.pos < b.length && isNameByte(b[this.pos])) {
+                    this.pos += 1;
+                }
+                this.push(TokenKind.Name, start, this.pos, NONE)?;
+            } else if (isDigit(c)) {
+                this.number()?;
+            } else if (c == '"' || c == '\'') {
+                this.string(c)?;
+            } else {
+                var n: usize = 1;
+                let two = if (this.pos + 1 < b.length) this.src[this.pos..this.pos + 2] else "";
+                if (two == "**" || two == "//" || two == "==" || two == "!=" || two == "<=" || two == ">=") {
+                    n = 2;
+                } else if (c == '(' || c == '[' || c == '{') {
+                    depth += 1;
+                } else if (c == ')' || c == ']' || c == '}') {
+                    if (depth > 0) {
+                        depth -= 1;
+                    }
+                } else if (!(c == '+' || c == '-' || c == '*' || c == '/' || c == '%' || c == '~' || c == ',' ||
+                    c == '.' || c == ':' || c == '|' || c == '=' || c == '<' || c == '>')) {
+                    return Err(syntaxError(this.line, "unexpected character"));
+                }
+                this.pos += n;
+                this.push(TokenKind.Op, start, this.pos, NONE)?;
+            }
+        }
+    }
+
+    fn number(borrow mut this) -> Result<void, Fail> {
+        let b = this.src.bytes();
+        let start = this.pos;
+        var float = false;
+        while (this.pos < b.length && (isDigit(b[this.pos]) || b[this.pos] == '_')) {
+            this.pos += 1;
+        }
+        if (this.pos + 1 < b.length && b[this.pos] == '.' && isDigit(b[this.pos + 1])) {
+            float = true;
+            this.pos += 1;
+            while (this.pos < b.length && (isDigit(b[this.pos]) || b[this.pos] == '_')) {
+                this.pos += 1;
+            }
+        }
+        if (this.pos < b.length && (b[this.pos] == 'e' || b[this.pos] == 'E')) {
+            var k = this.pos + 1;
+            if (k < b.length && (b[k] == '+' || b[k] == '-')) {
+                k += 1;
+            }
+            if (k < b.length && isDigit(b[k])) {
+                float = true;
+                this.pos = k;
+                while (this.pos < b.length && isDigit(b[this.pos])) {
+                    this.pos += 1;
+                }
+            }
+        }
+        return this.push(if (float) TokenKind.Float else TokenKind.Int, start, this.pos, NONE);
+    }
+
+    fn string(borrow mut this, quote: u8) -> Result<void, Fail> {
+        let b = this.src.bytes();
+        let start = this.pos;
+        let line = this.line;
+        this.pos += 1;
+        var value = String.create();
+        loop {
+            if (this.pos >= b.length) {
+                return Err(syntaxError(line, "unexpected end of string"));
+            }
+            let c = b[this.pos];
+            if (c == quote) {
+                this.pos += 1;
+                break;
+            }
+            if (c == '\\' && this.pos + 1 < b.length) {
+                let e = b[this.pos + 1];
+                this.pos += 2;
+                if (e == 'n') {
+                    value.append("\n")?;
+                } else if (e == 't') {
+                    value.append("\t")?;
+                } else if (e == 'r') {
+                    value.append("\r")?;
+                } else if (e == 'b') {
+                    value.append("\u{8}")?;
+                } else if (e == 'f') {
+                    value.append("\u{c}")?;
+                } else if (e == 'u') {
+                    var code: u32 = 0;
+                    var k: usize = 0;
+                    while (k < 4) {
+                        let h = this.byteAt(this.pos + k);
+                        let d: u32 = if (isDigit(
+                            h,
+                        )) (h - '0') as u32
+                            else if (h >= 'a' && h <= 'f') (h - 'a' + 10) as u32
+                            else if (h >= 'A' && h <= 'F') (h - 'A' + 10) as u32
+                            else {
+                                return Err(syntaxError(line, "bad string escape"));
+                            };
+                        code = code * 16 + d;
+                        k += 1;
+                    }
+                    this.pos += 4;
+                    if (!value.appendChar(code)?) {
+                        return Err(syntaxError(line, "bad string escape"));
+                    }
+                } else if (e == '\\' || e == '"' || e == '\'' || e == '/') {
+                    let _ = value.appendChar(e as u32)?;
+                } else {
+                    return Err(syntaxError(line, "bad string escape"));
+                }
+                continue;
+            }
+            if (c == '\n') {
+                this.line += 1;
+            }
+            // Copy the run of plain bytes.
+            var k = this.pos;
+            while (k < b.length && b[k] != quote && b[k] != '\\') {
+                if (b[k] == '\n' && k != this.pos) {
+                    break;
+                }
+                k += 1;
+            }
+            if (k == this.pos) {
+                k += 1;
+            }
+            value.append(this.src[this.pos..k])?;
+            this.pos = k;
+        }
+        let index = this.strings.length;
+        this.strings.push(value)?;
+        return this.push(TokenKind.Str, start, this.pos, index);
+    }
+}

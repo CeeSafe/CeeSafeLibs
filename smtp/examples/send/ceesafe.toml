@@ -1,0 +1,8 @@
+[package]
+name = "send"
+kind = "executable"
+
+[dependencies]
+smtp = { path = "../.." }
+mime = { path = "../../../mime" }
+tls = { path = "../../../tls" }

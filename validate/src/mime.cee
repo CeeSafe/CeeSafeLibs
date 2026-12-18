@@ -1,0 +1,131 @@
+// MIME types for extensions and back, from mime-db 1.54.0 (src/mime_db.cee, by tools/gen_mime_db.py), answering
+// as the npm package mime-types 3.0.2 does.
+
+/// The ASCII lower case of `c`.
+fn lower(c: u8) -> u8 => if (c >= 'A' && c <= 'Z') c + 32 else c;
+
+/// `a` against `b` (lower case already) with `a` read in lower case: less than 0, 0 or more than 0.
+fn compareFolded(a: StringView, b: StringView) -> i32 {
+    let x = a.bytes();
+    let y = b.bytes();
+    let n = if (x.length < y.length) x.length else y.length;
+    for (i in 0..n) {
+        let c = lower(x[i]);
+        if (c != y[i]) {
+            return if (c < y[i]) -1 else 1;
+        }
+    }
+    return if (x.length < y.length) -1 else if (x.length > y.length) 1 else 0;
+}
+
+/// Where `key` is in `table` (sorted, lower case), compared without case.
+fn find(table: Slice<StringView>, key: StringView) -> usize? {
+    var low: usize = 0;
+    var high = table.length;
+    while (low < high) {
+        let middle = low + (high - low) / 2;
+        let c = compareFolded(key, table[middle]);
+        if (c == 0) {
+            return Some(middle);
+        }
+        if (c < 0) {
+            high = middle;
+        } else {
+            low = middle + 1;
+        }
+    }
+    return null;
+}
+
+/// A type's name as mime-types reads it: white space before it skipped, then up to a `;` or white space.
+fn essence(text: StringView) -> StringView {
+    let b = text.bytes();
+    var start: usize = 0;
+    while (start < b.length && isWhite(b[start])) {
+        start += 1;
+    }
+    var end = start;
+    while (end < b.length && b[end] != ';' && !isWhite(b[end])) {
+        end += 1;
+    }
+    return text[start..end];
+}
+
+fn isWhite(c: u8) -> bool => c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 0x0B || c == 0x0C;
+
+/// The byte at `i` of `"x." + path`.
+fn prefixed(path: Slice<u8>, i: usize) -> u8 => if (i == 0) 'x' else if (i == 1) '.' else path[i - 2];
+
+/// The extension of a path as mime-types' `lookup` finds it: Node's `path.extname` of `"x." + path`, without its
+/// dot (the last segment's text from its last dot, trailing slashes ignored; none for a dot that begins the segment
+/// or for `..`).
+fn extensionOf(path: StringView) -> StringView? {
+    let b = path.bytes();
+    let length = b.length + 2;
+    var startDot: usize? = null;
+    var startPart: usize = 0;
+    var end: usize? = null;
+    var matchedSlash = true;
+    var preDot: i32 = 0;
+    var i = length;
+    while (i > 0) {
+        i -= 1;
+        let c = prefixed(b, i);
+        if (c == '/') {
+            if (!matchedSlash) {
+                startPart = i + 1;
+                break;
+            }
+            continue;
+        }
+        if (end.isNull()) {
+            matchedSlash = false;
+            end = Some(i + 1);
+        }
+        if (c == '.') {
+            if (startDot.isNull()) {
+                startDot = Some(i);
+            } else if (preDot != 1) {
+                preDot = 1;
+            }
+        } else if (startDot.isSome()) {
+            preDot = -1;
+        }
+    }
+    let dot = startDot ?? { return null; };
+    let last = end ?? { return null; };
+    if (preDot == 0 || (preDot == 1 && dot + 1 == last && dot == startPart + 1)) {
+        return null;
+    }
+    // The dot is at least at 1 of the virtual text, so the extension lies within `path`.
+    return Some(path[dot - 1..last - 2]);
+}
+
+/// MIME types for file extensions and extensions for MIME types, from the mime-db list.
+public struct MimeTypes {
+    /// The type for an extension, without its dot and in any case (`pdf`, `PNG`): `application/pdf`, or `null`.
+    public fn forExtension(extension: StringView) -> StringView<static>? {
+        let i = find(MIME_EXTENSIONS[..], extension) ?? { return null; };
+        return Some(MIME_TYPES[MIME_EXTENSION_TYPES[i] as usize]);
+    }
+
+    /// The type for a file name or path, by its extension (`report.PDF`, `a/b.tar.gz`, or a bare `pdf`), as
+    /// mime-types' `lookup`.
+    public fn forPath(path: StringView) -> StringView<static>? {
+        let e = extensionOf(path) ?? { return null; };
+        return if (e.length == 0) null else MimeTypes.forExtension(e);
+    }
+
+    /// The extensions of a type (`image/jpeg`: `jpg`, `jpeg`, `jpe`), the usual one first; parameters and case are
+    /// ignored (`Text/HTML; charset=utf-8`). Empty for a type without extensions or not in the list.
+    public fn extensions(mime: StringView) -> Slice<StringView<static>> {
+        let i = find(MIME_TYPES[..], essence(mime)) ?? { return MIME_TYPE_EXTENSIONS[..0]; };
+        return MIME_TYPE_EXTENSIONS[MIME_TYPE_STARTS[i] as usize..MIME_TYPE_STARTS[i + 1] as usize];
+    }
+
+    /// The usual extension of a type, as mime-types' `extension`: `image/png` gives `png`.
+    public fn extension(mime: StringView) -> StringView<static>? {
+        let all = MimeTypes.extensions(mime);
+        return if (all.length == 0) null else Some(all[0]);
+    }
+}

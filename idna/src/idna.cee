@@ -1,0 +1,433 @@
+// UTS #46 (Unicode IDNA Compatibility Processing), non-transitional, as the WHATWG URL Standard and the Rust crate
+// `idna` apply it: map, normalise to NFC, split into labels, decode `xn--` labels, check each, and for ToASCII
+// encode the labels that are not ASCII in Punycode.
+
+const ZWNJ: u32 = 0x200C;
+const ZWJ: u32 = 0x200D;
+
+// Bidi classes and joining types, as the tables number them.
+const B_L: u8 = 0;
+const B_R: u8 = 1;
+const B_AL: u8 = 2;
+const B_EN: u8 = 3;
+const B_ES: u8 = 4;
+const B_ET: u8 = 5;
+const B_AN: u8 = 6;
+const B_CS: u8 = 7;
+const B_NSM: u8 = 8;
+const B_BN: u8 = 9;
+const B_ON: u8 = 10;
+const J_D: u8 = 1;
+const J_R: u8 = 2;
+const J_L: u8 = 3;
+const J_T: u8 = 4;
+
+/// Why a domain name was refused: the first error found, named after UTS #46's steps.
+public enum IdnaError {
+    /// A code point the mapping table disallows (P1), or a label's code point not valid there (V6).
+    Disallowed,
+    /// With `useStd3AsciiRules`, ASCII other than letters, digits and `-` (U1).
+    Std3,
+    /// An `xn--` label that is not valid Punycode, holds non-ASCII, or decodes to nothing or to ASCII only (P4).
+    Punycode,
+    /// A label that is not in NFC after decoding (V1).
+    NotNormalized,
+    /// With `checkHyphens`, `-` first, last or third and fourth (V2, V3); without it, a label starting `xn--` (V4).
+    Hyphens,
+    /// A label starting with a combining mark (V5).
+    CombiningMark,
+    /// A zero-width joiner or non-joiner where RFC 5892 does not allow it (C1, C2).
+    Joiners,
+    /// A label of a right-to-left domain name that breaks RFC 5893's rule (B1 to B6).
+    Bidi,
+    /// With `verifyDnsLength`, an empty label (a trailing dot too), one over 63 bytes, or a name over
+    /// 253 (A4).
+    DnsLength,
+    OutOfMemory,
+}
+
+/// UTS #46's flags. Processing is never transitional.
+public struct IdnaOptions {
+    public checkHyphens: bool;
+    public checkBidi: bool;
+    public checkJoiners: bool;
+    public useStd3AsciiRules: bool;
+    public verifyDnsLength: bool;
+
+    /// Every check: the `idna` crate's `domain_to_ascii_strict`, and Laravel's `email` rule.
+    public fn strict() -> IdnaOptions => IdnaOptions {
+        checkHyphens: true,
+        checkBidi: true,
+        checkJoiners: true,
+        useStd3AsciiRules: true,
+        verifyDnsLength: true,
+    };
+
+    /// The WHATWG URL Standard's (`beStrict` false): Bidi and joiners checked, hyphens, STD3 and lengths not.
+    public fn url() -> IdnaOptions => IdnaOptions {
+        checkHyphens: false,
+        checkBidi: true,
+        checkJoiners: true,
+        useStd3AsciiRules: false,
+        verifyDnsLength: false,
+    };
+}
+
+fn floor(table: Slice<u32>, key: u32) -> usize {
+    var low: usize = 0;
+    var high = table.length;
+    while (low < high) {
+        let mid = low + (high - low) / 2;
+        if (table[mid] <= key) {
+            low = mid + 1;
+        } else {
+            high = mid;
+        }
+    }
+    return low - 1;
+}
+
+fn bidiClass(c: u32) -> u8 => BIDI_CLASSES[floor(BIDI_STARTS[..], c)];
+
+fn joiningType(c: u32) -> u8 => JOINING_TYPES[floor(JOINING_STARTS[..], c)];
+
+/// 0 valid, 1 ignored, 2 mapped, 3 disallowed.
+fn status(c: u32) -> u32 {
+    if (c > 0x10FFFF) {
+        return 3;
+    }
+    let value = IDNA_VALUES[floor(IDNA_STARTS[..], c)];
+    let s = value & 3;
+    if (s == 2 && (value >> 2 & 63) == 63 && (c - IDNA_STARTS[floor(IDNA_STARTS[..], c)]) % 2 == 1) {
+        return 0;
+    }
+    return s;
+}
+
+/// Appends what `c` maps to (UTS #46 step 1); false if it is disallowed (it is kept).
+fn mapInto(c: u32, out: borrow mut Vector<u32>) -> Result<bool, AllocError> {
+    if (c > 0x10FFFF) {
+        out.push(c)?;
+        return Ok(false);
+    }
+    let i = floor(IDNA_STARTS[..], c);
+    let value = IDNA_VALUES[i];
+    match (value & 3) {
+        0 => { out.push(c)?; }
+        1 => {}
+        2 => {
+            let length = value >> 2 & 63;
+            let offset = (value >> 8) as usize;
+            if (length == 63) {
+                out.push(if ((c - IDNA_STARTS[i]) % 2 == 0) c + 1 else c)?;
+            } else if (length == 0) {
+                out.push(IDNA_MAPPINGS[offset] + (c - IDNA_STARTS[i]))?;
+            } else {
+                for (k in 0..length as usize) {
+                    out.push(IDNA_MAPPINGS[offset + k])?;
+                }
+            }
+        }
+        _ => {
+            out.push(c)?;
+            return Ok(false);
+        }
+    }
+    return Ok(true);
+}
+
+fn isAscii(label: Slice<u32>) -> bool {
+    for (c in label) {
+        if (c >= 0x80) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn startsWithAce(label: Slice<u32>) -> bool =>
+    label.length >= 4 && label[0] == 'x' && label[1] == 'n' && label[2] == '-' && label[3] == '-';
+
+/// RFC 5892's CONTEXTJ rules (appendix A.1 and A.2).
+fn joinersOk(label: Slice<u32>) -> bool {
+    for (i in 0..label.length) {
+        let c = label[i];
+        if (c != ZWNJ && c != ZWJ) {
+            continue;
+        }
+        if (i > 0 && combiningClass(label[i - 1]) == 9) {
+            continue;
+        }
+        if (c == ZWJ) {
+            return false;
+        }
+        // (L | D) T* ZWNJ T* (R | D)
+        var before = false;
+        var j = i;
+        while (j > 0) {
+            j -= 1;
+            let t = joiningType(label[j]);
+            if (t == J_T) {
+                continue;
+            }
+            before = t == J_L || t == J_D;
+            break;
+        }
+        var after = false;
+        for (k in i + 1..label.length) {
+            let t = joiningType(label[k]);
+            if (t == J_T) {
+                continue;
+            }
+            after = t == J_R || t == J_D;
+            break;
+        }
+        if (!before || !after) {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn isRtl(label: Slice<u32>) -> bool {
+    for (c in label) {
+        let b = bidiClass(c);
+        if (b == B_R || b == B_AL || b == B_AN) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/// RFC 5893's six conditions, for a label of a domain name with a right-to-left label.
+fn bidiOk(label: Slice<u32>) -> bool {
+    if (label.length == 0) {
+        return true;
+    }
+    let first = bidiClass(label[0]);
+    var end = label.length;
+    while (end > 0 && bidiClass(label[end - 1]) == B_NSM) {
+        end -= 1;
+    }
+    if (first == B_R || first == B_AL) {
+        var en = false;
+        var an = false;
+        for (c in label) {
+            let b = bidiClass(c);
+            if (!(b == B_R || b == B_AL || b == B_AN || b == B_EN || b == B_ES || b == B_CS || b == B_ET ||
+                b == B_ON || b == B_BN || b == B_NSM)) {
+                return false;
+            }
+            en = en || b == B_EN;
+            an = an || b == B_AN;
+        }
+        if (end == 0) {
+            return false;
+        }
+        let last = bidiClass(label[end - 1]);
+        return (last == B_R || last == B_AL || last == B_EN || last == B_AN) && !(en && an);
+    }
+    if (first == B_L) {
+        for (c in label) {
+            let b = bidiClass(c);
+            if (!(b == B_L || b == B_EN || b == B_ES || b == B_CS || b == B_ET || b == B_ON || b == B_BN ||
+                b == B_NSM)) {
+                return false;
+            }
+        }
+        if (end == 0) {
+            return false;
+        }
+        let last = bidiClass(label[end - 1]);
+        return last == B_L || last == B_EN;
+    }
+    return false;
+}
+
+/// UTS #46's validity criteria (section 4.1) for one label, the Bidi rule apart.
+fn validate(label: Slice<u32>, options: borrow IdnaOptions) -> Result<IdnaError?, AllocError> {
+    if (label.length == 0) {
+        return Ok(null);
+    }
+    let normal = nfc(label)?;
+    if (normal.length != label.length) {
+        return Ok(Some(IdnaError.NotNormalized));
+    }
+    for (k in 0..label.length) {
+        if (normal[k] != label[k]) {
+            return Ok(Some(IdnaError.NotNormalized));
+        }
+    }
+    if (options.checkHyphens) {
+        if (label[0] == '-' || label[label.length - 1] == '-' ||
+            (label.length >= 4 && label[2] == '-' && label[3] == '-')) {
+            return Ok(Some(IdnaError.Hyphens));
+        }
+    } else if (startsWithAce(label)) {
+        return Ok(Some(IdnaError.Hyphens));
+    }
+    if (isMark(label[0])) {
+        return Ok(Some(IdnaError.CombiningMark));
+    }
+    for (c in label) {
+        if (c == '.' || status(c) != 0) {
+            return Ok(Some(IdnaError.Disallowed));
+        }
+        if (options.useStd3AsciiRules && c < 0x80 &&
+            !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-')) {
+            return Ok(Some(IdnaError.Std3));
+        }
+    }
+    if (options.checkJoiners && !joinersOk(label)) {
+        return Ok(Some(IdnaError.Joiners));
+    }
+    return Ok(null);
+}
+
+/// A domain name after UTS #46's processing: its labels as code points, and the first error.
+struct Processed {
+    labels: Vector<Vector<u32>>;
+    error: IdnaError?;
+}
+
+fn record(error: borrow mut (IdnaError?), e: IdnaError) {
+    if (error.isNull()) {
+        error = Some(e);
+    }
+}
+
+fn process(domain: StringView, options: borrow IdnaOptions) -> Result<Processed, AllocError> {
+    var error: IdnaError? = null;
+    var mapped = Vector<u32>.create();
+    for (ch in domain.chars()) {
+        if (!mapInto(ch.value, mut mapped)?) {
+            record(mut error, IdnaError.Disallowed);
+        }
+    }
+    let normal = nfc(mapped[..])?;
+    var labels = Vector<Vector<u32>>.create();
+    var start: usize = 0;
+    for (k in 0..normal.length + 1) {
+        if (k < normal.length && normal[k] != '.') {
+            continue;
+        }
+        var label = Vector<u32>.create();
+        for (c in normal[start..k]) {
+            label.push(c)?;
+        }
+        start = k + 1;
+        if (startsWithAce(label[..])) {
+            if (!isAscii(label[..])) {
+                record(mut error, IdnaError.Punycode);
+                labels.push(label)?;
+                continue;
+            }
+            var text = String.create();
+            for (c in label[4..]) {
+                let _ = text.appendChar(c)?;
+            }
+            match (Punycode.decode(text.view())?) {
+                Some(decoded) => {
+                    if (decoded.length == 0 || isAscii(decoded[..])) {
+                        record(mut error, IdnaError.Punycode);
+                    } else {
+                        match (validate(decoded[..], options)?) {
+                            Some(e) => { record(mut error, e); }
+                            null => {}
+                        }
+                    }
+                    labels.push(decoded)?;
+                }
+                null => {
+                    record(mut error, IdnaError.Punycode);
+                    labels.push(label)?;
+                }
+            }
+        } else {
+            match (validate(label[..], options)?) {
+                Some(e) => { record(mut error, e); }
+                null => {}
+            }
+            labels.push(label)?;
+        }
+    }
+    if (options.checkBidi) {
+        var rtl = false;
+        for (k in 0..labels.length) {
+            rtl = rtl || isRtl(labels[k][..]);
+        }
+        if (rtl) {
+            for (k in 0..labels.length) {
+                if (!bidiOk(labels[k][..])) {
+                    record(mut error, IdnaError.Bidi);
+                }
+            }
+        }
+    }
+    return Ok(Processed { labels: labels, error: error });
+}
+
+fn fail(e: AllocError) -> IdnaError => IdnaError.OutOfMemory;
+
+/// UTS #46's ToASCII and ToUnicode.
+public struct Idna {
+    /// The domain name in ASCII, its labels that are not ASCII in Punycode: `bücher.example` to
+    /// `xn--bcher-kva.example`.
+    public fn toAscii(domain: StringView, options: IdnaOptions) -> Result<String, IdnaError> {
+        let p = process(domain, borrow options).mapErr(fail)?;
+        match (p.error) {
+            Some(e) => { return Err(e); }
+            null => {}
+        }
+        var out = String.create();
+        for (k in 0..p.labels.length) {
+            if (k > 0) {
+                out.append(".").mapErr(fail)?;
+            }
+            let label = p.labels[k][..];
+            let before = out.length;
+            if (isAscii(label)) {
+                for (c in label) {
+                    let _ = out.appendChar(c).mapErr(fail)?;
+                }
+            } else {
+                out.append("xn--").mapErr(fail)?;
+                if (!Punycode.encode(label, mut out).mapErr(fail)?) {
+                    return Err(IdnaError.Punycode);
+                }
+            }
+            if (options.verifyDnsLength) {
+                let length = out.length - before;
+                if (length == 0 || length > 63) {
+                    return Err(IdnaError.DnsLength);
+                }
+            }
+        }
+        if (options.verifyDnsLength) {
+            if (out.length > 253) {
+                return Err(IdnaError.DnsLength);
+            }
+        }
+        return Ok(out);
+    }
+
+    /// The domain name in Unicode, its `xn--` labels decoded: `xn--bcher-kva.example` to `bücher.example`. The
+    /// length checks are not made.
+    public fn toUnicode(domain: StringView, options: IdnaOptions) -> Result<String, IdnaError> {
+        let p = process(domain, borrow options).mapErr(fail)?;
+        match (p.error) {
+            Some(e) => { return Err(e); }
+            null => {}
+        }
+        var out = String.create();
+        for (k in 0..p.labels.length) {
+            if (k > 0) {
+                out.append(".").mapErr(fail)?;
+            }
+            for (c in p.labels[k][..]) {
+                let _ = out.appendChar(c).mapErr(fail)?;
+            }
+        }
+        return Ok(out);
+    }
+}

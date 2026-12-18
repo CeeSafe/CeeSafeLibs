@@ -1,0 +1,115 @@
+// application/x-www-form-urlencoded (URL Standard section 5): parsing and serializing name-value pairs.
+
+/// Name-value pairs in order, as a query or a form body holds them.
+public struct UrlSearchParams {
+    names: Vector<String>;
+    values: Vector<String>;
+
+    public fn create() -> UrlSearchParams => UrlSearchParams {
+        names: Vector<String>.create(),
+        values: Vector<String>.create(),
+    };
+
+    /// The pairs of `text` (a leading `?` is skipped): split at `&`, then at the first `=`, `+` as a space, `%XX`
+    /// decoded, invalid UTF-8 as U+FFFD.
+    public fn parse(text: StringView) -> Result<UrlSearchParams, AllocError> {
+        var params = UrlSearchParams.create();
+        let body = if (text.startsWith("?")) text[1..] else text;
+        for (pair in body.split("&")) {
+            if (pair.length == 0) {
+                continue;
+            }
+            let eq = pair.indexOf("=") ?? pair.length;
+            var name = String.create();
+            decodeLossy(percentDecode(pair[..eq].bytes(), true)?[..], mut name)?;
+            var value = String.create();
+            if (eq < pair.length) {
+                decodeLossy(percentDecode(pair[eq + 1..].bytes(), true)?[..], mut value)?;
+            }
+            params.names.push(name)?;
+            params.values.push(value)?;
+        }
+        return Ok(params);
+    }
+
+    public fn append(borrow mut this, name: StringView, value: StringView) -> Result<void, AllocError> {
+        this.names.push(String.from(name)?)?;
+        return this.values.push(String.from(value)?);
+    }
+
+    /// The first value of `name`.
+    public fn get(borrow this, name: StringView) -> StringView? {
+        for (k in 0..this.names.length) {
+            if (this.names[k].view() == name) {
+                return Some(this.values[k].view());
+            }
+        }
+        return null;
+    }
+
+    public fn has(borrow this, name: StringView) -> bool => this.get(name).isSome();
+
+    /// Removes every pair named `name`.
+    public fn remove(borrow mut this, name: StringView) {
+        var k: usize = 0;
+        while (k < this.names.length) {
+            if (this.names[k].view() == name) {
+                let _ = this.names.remove(k);
+                let _ = this.values.remove(k);
+            } else {
+                k += 1;
+            }
+        }
+    }
+
+    /// Sets the first pair named `name` and removes the others, or appends one.
+    public fn set(borrow mut this, name: StringView, value: StringView) -> Result<void, AllocError> {
+        for (k in 0..this.names.length) {
+            if (this.names[k].view() == name) {
+                this.values[k] = String.from(value)?;
+                var j = k + 1;
+                while (j < this.names.length) {
+                    if (this.names[j].view() == name) {
+                        let _ = this.names.remove(j);
+                        let _ = this.values.remove(j);
+                    } else {
+                        j += 1;
+                    }
+                }
+                return Ok();
+            }
+        }
+        return this.append(name, value);
+    }
+
+    public fn length(borrow this) -> usize => this.names.length;
+
+    public fn name(borrow this, i: usize) -> StringView => this.names[i].view();
+
+    public fn value(borrow this, i: usize) -> StringView => this.values[i].view();
+
+    /// The pairs serialized: `a=1&b=x+y`, each byte outside `*-._` and alphanumerics percent-encoded, spaces as `+`.
+    public fn serialize(borrow this) -> Result<String, AllocError> {
+        var out = String.create();
+        for (k in 0..this.names.length) {
+            if (k > 0) {
+                out.append("&")?;
+            }
+            formEncode(this.names[k].view(), mut out)?;
+            out.append("=")?;
+            formEncode(this.values[k].view(), mut out)?;
+        }
+        return Ok(out);
+    }
+}
+
+fn formEncode(text: StringView, out: borrow mut String) -> Result<void, AllocError> {
+    for (ch in text.chars()) {
+        if (ch.value == ' ') {
+            out.append("+")?;
+        } else {
+            encodeInto(out, ch.value, FORM_SET)?;
+        }
+    }
+    return Ok();
+}

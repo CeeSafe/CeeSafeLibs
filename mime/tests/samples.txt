@@ -1,0 +1,199 @@
+### plain text
+@@ input {"from": [["", "app@example.com"]], "to": [["", "ana@example.org"]], "subject": "Hello", "text": "Hello Ana,\u000a\u000aYour order has shipped.\u000a"}
+Date: Thu, 17 Dec 2026 10:33:20 +0100
+From: app@example.com
+To: ana@example.org
+Subject: Hello
+Message-ID: <VXyPX40df7H4ZD4Ic0qFEUHX@example.com>
+MIME-Version: 1.0
+Content-Type: text/plain; charset=utf-8
+Content-Transfer-Encoding: 7bit
+
+Hello Ana,
+
+Your order has shipped.
+
+### alternative with non-ASCII
+@@ input {"from": [["Acme Shop", "hello@acme.test"]], "to": [["Ana Müller", "ana@example.org"], ["Smith, John", "john@example.org"], ["", "x@example.net"]], "subject": "Your order has shipped — № 42", "text": "Grüße!\u000aTotal: 10 €\u000a", "html": "<p>Grüße!</p>\u000a<p>Total: <b>10 €</b></p>\u000a"}
+Date: Thu, 17 Dec 2026 10:33:20 +0100
+From: Acme Shop <hello@acme.test>
+To: =?utf-8?q?Ana_M=C3=BCller?= <ana@example.org>, "Smith, John"
+ <john@example.org>, x@example.net
+Subject: =?utf-8?b?WW91ciBvcmRlciBoYXMgc2hpcHBlZCDigJQg4oSWIDQy?=
+Message-ID: <VXyPX40df7H4ZD4Ic0qFEUHX@acme.test>
+MIME-Version: 1.0
+Content-Type: multipart/alternative;
+ boundary="=_4oj2yitREj1xyG1tPbcvHwq0rK8wij"
+
+--=_4oj2yitREj1xyG1tPbcvHwq0rK8wij
+Content-Type: text/plain; charset=utf-8
+Content-Transfer-Encoding: quoted-printable
+
+Gr=C3=BC=C3=9Fe!
+Total: 10 =E2=82=AC
+
+--=_4oj2yitREj1xyG1tPbcvHwq0rK8wij
+Content-Type: text/html; charset=utf-8
+Content-Transfer-Encoding: quoted-printable
+
+<p>Gr=C3=BC=C3=9Fe!</p>
+<p>Total: <b>10 =E2=82=AC</b></p>
+
+--=_4oj2yitREj1xyG1tPbcvHwq0rK8wij--
+
+### related and mixed
+@@ input {"from": [["Billing \"Dept\"", "billing@acme.test"]], "to": [["", "ana@example.org"]], "subject": "Invoice", "text": "See the invoice.", "html": "<p><img src=\"cid:logo\"> See the invoice.</p>", "inline": ["logo", "image/png", "89504e470d0a1a0a00ff"], "attachment": ["invoice.pdf", "application/pdf", "255044462d312e342066616b650a2525454f460a"], "attachment": ["Rechnung für März.txt", "text/plain", "706c61696e206174746163686d656e740a"], "attachment": ["a very long attachment name that goes past the sixty characters of one line.csv", "text/csv", "612c620a312c320a"]}
+Date: Thu, 17 Dec 2026 10:33:20 +0100
+From: "Billing \"Dept\"" <billing@acme.test>
+To: ana@example.org
+Subject: Invoice
+Message-ID: <VXyPX40df7H4ZD4Ic0qFEUHX@acme.test>
+MIME-Version: 1.0
+Content-Type: multipart/mixed;
+ boundary="=_4oj2yitREj1xyG1tPbcvHwq0rK8wij"
+
+--=_4oj2yitREj1xyG1tPbcvHwq0rK8wij
+Content-Type: multipart/related;
+ boundary="=_DGmbC6upeHBbAcFtArnnc6P4BiKHSB"
+
+--=_DGmbC6upeHBbAcFtArnnc6P4BiKHSB
+Content-Type: multipart/alternative;
+ boundary="=_KHo19hnumtcErABQ0SZlEJpeiFjJPk"
+
+--=_KHo19hnumtcErABQ0SZlEJpeiFjJPk
+Content-Type: text/plain; charset=utf-8
+Content-Transfer-Encoding: 7bit
+
+See the invoice.
+--=_KHo19hnumtcErABQ0SZlEJpeiFjJPk
+Content-Type: text/html; charset=utf-8
+Content-Transfer-Encoding: quoted-printable
+
+<p><img src=3D"cid:logo"> See the invoice.</p>
+--=_KHo19hnumtcErABQ0SZlEJpeiFjJPk--
+--=_DGmbC6upeHBbAcFtArnnc6P4BiKHSB
+Content-Type: image/png
+Content-Transfer-Encoding: base64
+Content-ID: <logo>
+Content-Disposition: inline
+
+iVBORw0KGgoA/w==
+--=_DGmbC6upeHBbAcFtArnnc6P4BiKHSB--
+--=_4oj2yitREj1xyG1tPbcvHwq0rK8wij
+Content-Type: application/pdf;
+ name="invoice.pdf"
+Content-Transfer-Encoding: base64
+Content-Disposition: attachment;
+ filename="invoice.pdf"
+
+JVBERi0xLjQgZmFrZQolJUVPRgo=
+--=_4oj2yitREj1xyG1tPbcvHwq0rK8wij
+Content-Type: text/plain;
+ name*0*=utf-8''Rechnung%20f%C3%BCr%20M%C3%A4rz.txt
+Content-Transfer-Encoding: base64
+Content-Disposition: attachment;
+ filename*0*=utf-8''Rechnung%20f%C3%BCr%20M%C3%A4rz.txt
+
+cGxhaW4gYXR0YWNobWVudAo=
+--=_4oj2yitREj1xyG1tPbcvHwq0rK8wij
+Content-Type: text/csv;
+ name*0*=utf-8''a%20very%20long%20attachment%20name%20that%20goes;
+ name*1*=%20past%20the%20sixty%20characters%20of%20one%20li;
+ name*2*=ne.csv
+Content-Transfer-Encoding: base64
+Content-Disposition: attachment;
+ filename*0*=utf-8''a%20very%20long%20attachment%20name%20that%20goes;
+ filename*1*=%20past%20the%20sixty%20characters%20of%20one%20li;
+ filename*2*=ne.csv
+
+YSxiCjEsMgo=
+--=_4oj2yitREj1xyG1tPbcvHwq0rK8wij--
+
+### folding
+@@ input {"from": [["", "app@example.com"]], "to": [["Person One", "one@example.org"], ["Person Two", "two@example.org"], ["Person Three", "three@example.org"], ["Person Four", "four@example.org"], ["Person Five", "five@example.org"]], "cc": [["Ünïcödé Ñame That Is Quite Long Indeed And Goes On", "cc@example.org"]], "subject": "A subject that is long enough that it has to be folded across more than one line of the header", "text": "short"}
+Date: Thu, 17 Dec 2026 10:33:20 +0100
+From: app@example.com
+To: Person One <one@example.org>, Person Two <two@example.org>, Person Three
+ <three@example.org>, Person Four <four@example.org>, Person Five
+ <five@example.org>
+Cc: =?utf-8?q?=C3=9Cn=C3=AFc=C3=B6d=C3=A9_=C3=91ame_That_Is_Quite_?=
+ =?utf-8?q?Long_Indeed_And_Goes_On?= <cc@example.org>
+Subject: A subject that is long enough that it has to be folded across more
+ than one line of the header
+Message-ID: <VXyPX40df7H4ZD4Ic0qFEUHX@example.com>
+MIME-Version: 1.0
+Content-Type: text/plain; charset=utf-8
+Content-Transfer-Encoding: 7bit
+
+short
+
+### quoted-printable
+@@ input {"from": [["", "app@example.com"]], "to": [["", "ana@example.org"]], "subject": "Zażółć gęślą jaźń — a long subject in Polish that needs several encoded words to fit 75 each", "text": "A line that is much longer than seventy-six characters, so it is written as quoted-printable with soft breaks.\u000d\u000ax = 1, y == 2 \u000aTrailing space \u000a-- not a boundary\u000a.\u000aÄÖÜ\u0009and tabs\u0009\u000a\u000a"}
+Date: Thu, 17 Dec 2026 10:33:20 +0100
+From: app@example.com
+To: ana@example.org
+Subject: =?utf-8?b?WmHFvMOzxYLEhyBnxJnFm2zEhSBqYcW6xYQg4oCUIGEgbG9uZyBz?=
+ =?utf-8?b?dWJqZWN0IGluIFBvbGlzaCB0aGF0IG5lZWRzIHNldmVyYWwgZW5j?=
+ =?utf-8?b?b2RlZCB3b3JkcyB0byBmaXQgNzUgZWFjaA==?=
+Message-ID: <VXyPX40df7H4ZD4Ic0qFEUHX@example.com>
+MIME-Version: 1.0
+Content-Type: text/plain; charset=utf-8
+Content-Transfer-Encoding: quoted-printable
+
+A line that is much longer than seventy-six characters, so it is written as=
+ quoted-printable with soft breaks.
+x =3D 1, y =3D=3D 2=20
+Trailing space=20
+-- not a boundary
+.
+=C3=84=C3=96=C3=9C	and tabs=09
+
+
+### html only
+@@ input {"from": [["", "app@example.com"]], "to": [["", "ana@example.org"]], "subject": "=?not-encoded?= but looks it", "html": "<h1>Only HTML</h1>"}
+Date: Thu, 17 Dec 2026 10:33:20 +0100
+From: app@example.com
+To: ana@example.org
+Subject: =?utf-8?q?=3D=3Fnot-encoded=3F=3D_but_looks_it?=
+Message-ID: <VXyPX40df7H4ZD4Ic0qFEUHX@example.com>
+MIME-Version: 1.0
+Content-Type: text/html; charset=utf-8
+Content-Transfer-Encoding: 7bit
+
+<h1>Only HTML</h1>
+
+### headers and empty body
+@@ input {"from": [["", "app@example.com"]], "to": [["", "ana@example.org"]], "reply-to": [["Support", "support@example.com"]], "bcc": [["", "audit@example.com"]], "header": ["X-Mailer-Tag", "orders"], "header": ["List-Unsubscribe", "<https://example.com/unsubscribe?u=1>"], "subject": "Headers", "text": ""}
+Date: Thu, 17 Dec 2026 10:33:20 +0100
+From: app@example.com
+Reply-To: Support <support@example.com>
+To: ana@example.org
+Subject: Headers
+Message-ID: <VXyPX40df7H4ZD4Ic0qFEUHX@example.com>
+MIME-Version: 1.0
+X-Mailer-Tag: orders
+List-Unsubscribe: <https://example.com/unsubscribe?u=1>
+Content-Type: text/plain; charset=utf-8
+Content-Transfer-Encoding: 7bit
+
+
+### attachment only
+@@ input {"from": [["", "app@example.com"]], "to": [["", "ana@example.org"]], "attachment": ["data.bin", "application/octet-stream", "00010203feff"]}
+Date: Thu, 17 Dec 2026 10:33:20 +0100
+From: app@example.com
+To: ana@example.org
+Message-ID: <VXyPX40df7H4ZD4Ic0qFEUHX@example.com>
+MIME-Version: 1.0
+Content-Type: multipart/mixed;
+ boundary="=_4oj2yitREj1xyG1tPbcvHwq0rK8wij"
+
+--=_4oj2yitREj1xyG1tPbcvHwq0rK8wij
+Content-Type: application/octet-stream;
+ name="data.bin"
+Content-Transfer-Encoding: base64
+Content-Disposition: attachment;
+ filename="data.bin"
+
+AAECA/7/
+--=_4oj2yitREj1xyG1tPbcvHwq0rK8wij--
+

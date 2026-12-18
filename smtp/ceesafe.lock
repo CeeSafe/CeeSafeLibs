@@ -1,0 +1,17 @@
+# Written by ceesafec fetch (spec/tooling.md §4.3). Commit it with ceesafe.toml.
+
+[[package]]
+name = "encoding"
+source = "path+../encoding"
+
+[[package]]
+name = "mime"
+source = "path+../mime"
+
+[[package]]
+name = "pkey"
+source = "path+../pkey"
+
+[[package]]
+name = "tls"
+source = "path+../tls"

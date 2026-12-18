@@ -1,0 +1,11 @@
+[package]
+name = "time-oracle"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+jiff = "=0.2.46"
+jiff-tzdb = "=1.0.0"
+
+[workspace]

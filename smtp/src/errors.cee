@@ -1,0 +1,117 @@
+import tls.TlsError;
+
+/// What went wrong, in `SmtpError.kind`.
+public enum SmtpErrorKind {
+    /// The server refused a command; `code`, `enhanced` and `text` hold its reply.
+    Rejected,
+    /// Every recipient was refused; `code`, `enhanced` and `text` hold the first refusal.
+    AllRecipientsRefused,
+    /// The message is larger than the server's `SIZE`; `code` is 552, as the server would say.
+    TooLarge,
+    /// The options require TLS and the server does not offer STARTTLS.
+    TlsUnavailable,
+    /// The options name a user, and the server offers no mechanism this client can use, or would see the password
+    /// in the clear.
+    AuthUnavailable,
+    /// An address in the envelope holds a line break, `<` or `>`, or is not ASCII and the server lacks SMTPUTF8.
+    InvalidAddress,
+    /// The URL or the options are not usable.
+    InvalidOptions,
+    /// The socket failed.
+    Io(AsyncError),
+    /// TLS failed: the handshake, the certificate, or the session.
+    Tls(TlsError),
+    /// The server did not answer in time.
+    TimedOut,
+    /// The server closed the connection.
+    Closed,
+    /// The server's reply was not SMTP: a malformed or oversized line, too many lines, bytes after its STARTTLS
+    /// answer, or a code out of sequence.
+    Protocol,
+    /// Memory ran out.
+    OutOfMemory,
+}
+
+/// An SMTP failure: the kind, and for a reply the server's code, enhanced status (RFC 3463, empty when none) and
+/// text (its lines joined with LF, without codes).
+public struct SmtpError {
+    kind: SmtpErrorKind;
+    code: u16;
+    enhanced: String;
+    text: String;
+
+    /// An error of `kind` with no reply.
+    public fn of(kind: SmtpErrorKind) -> SmtpError =>
+        SmtpError { kind: kind, code: 0, enhanced: String.create(), text: String.create() };
+
+    public fn errorKind(borrow this) -> SmtpErrorKind => this.kind;
+
+    /// The reply code, 0 when the error is not a reply.
+    public fn replyCode(borrow this) -> u16 => this.code;
+
+    /// The enhanced status code, such as `5.1.1`, or empty.
+    public fn enhancedStatus(borrow this) -> StringView => this.enhanced.view();
+
+    /// The server's text, or empty.
+    public fn replyText(borrow this) -> StringView => this.text.view();
+
+    /// Whether trying again cannot help: a 5xx reply, or a failure of the message, the options or the server's
+    /// abilities. A 4xx reply and a failure of the network are temporary (Laravel's queue retries those).
+    public fn isPermanent(borrow this) -> bool => match (this.kind) {
+        SmtpErrorKind.Rejected => this.code >= 500,
+        SmtpErrorKind.AllRecipientsRefused => this.code >= 500,
+        SmtpErrorKind.TooLarge => true,
+        SmtpErrorKind.TlsUnavailable => true,
+        SmtpErrorKind.AuthUnavailable => true,
+        SmtpErrorKind.InvalidAddress => true,
+        SmtpErrorKind.InvalidOptions => true,
+        _ => false,
+    };
+
+    /// `!isPermanent()`.
+    public fn isTemporary(borrow this) -> bool => !this.isPermanent();
+
+    /// A line for a log: the kind, and the code, status and text when there is a reply.
+    public fn describe(borrow this, out: borrow mut String) -> Result<void, AllocError> {
+        out.append(match (this.kind) {
+            SmtpErrorKind.Rejected => "refused",
+            SmtpErrorKind.AllRecipientsRefused => "every recipient refused",
+            SmtpErrorKind.TooLarge => "message larger than the server's SIZE",
+            SmtpErrorKind.TlsUnavailable => "the server does not offer STARTTLS",
+            SmtpErrorKind.AuthUnavailable => "no usable AUTH mechanism",
+            SmtpErrorKind.InvalidAddress => "invalid envelope address",
+            SmtpErrorKind.InvalidOptions => "invalid SMTP options",
+            SmtpErrorKind.Io(_) => "connection failed",
+            SmtpErrorKind.Tls(_) => "TLS failed",
+            SmtpErrorKind.TimedOut => "timed out",
+            SmtpErrorKind.Closed => "connection closed by the server",
+            SmtpErrorKind.Protocol => "malformed reply",
+            SmtpErrorKind.OutOfMemory => "out of memory",
+        })?;
+        if (this.code != 0) {
+            out.append(": ")?;
+            out.appendNumber(this.code)?;
+            if (this.enhanced.length > 0) {
+                out.append(" ")?;
+                out.append(this.enhanced.view())?;
+            }
+            if (this.text.length > 0) {
+                out.append(" ")?;
+                out.append(this.text.view())?;
+            }
+        }
+        return Ok();
+    }
+
+    public fn clone(borrow this) -> Result<SmtpError, AllocError> => Ok(SmtpError {
+        kind: this.kind,
+        code: this.code,
+        enhanced: String.from(this.enhanced.view())?,
+        text: String.from(this.text.view())?,
+    });
+}
+
+fn oom<T>(r: Result<T, AllocError>) -> Result<T, SmtpError> => match (r) {
+    Ok(v) => Ok(v),
+    Err(_) => Err(SmtpError.of(SmtpErrorKind.OutOfMemory)),
+};
