@@ -9,8 +9,7 @@ when a program opts in with `tzdata`), `Zoned` (an instant and its zone through 
 `UnixTime`. No C, no dependency.
 
 **It needs a compiler with ADR 0390** (lib/core's `Date`, `TimeOfDay`, `DateTime`, `OffsetDateTime`, and lib/std's
-`TimeZone`). At the time of writing that is CeeSafe's branch `claude/laravel-gaps-std-adrs`; ceesafec 0.95.102 does
-not have it. `check`, `test` and `build` must use that compiler.
+`TimeZone`): ceesafec 0.95.108 or later, as the manifest asks; 0.95.107 and earlier do not have it.
 
 ```ceesafe
 import time.TzZone;
