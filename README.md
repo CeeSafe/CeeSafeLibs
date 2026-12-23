@@ -55,4 +55,7 @@ time of writing, seeds 1 to 10, about 3.9 million cases per target, found nothin
 CeeSafeLibs is licensed under the GNU General Public License, version 2 only ([COPYING](COPYING)),
 with an exception that permits linking with OpenSSL ([COPYING.OPENSSL](COPYING.OPENSSL)).
 
+`json` is available under the MIT licence as well, at your choice ([json/LICENSE-MIT](json/LICENSE-MIT)):
+`GPL-2.0-only OR MIT`. The other packages are not.
+
 The vendored libraries keep their own licence: `ngtcp2/upstream/` and `nghttp3/upstream/` are MIT (their `COPYING`).

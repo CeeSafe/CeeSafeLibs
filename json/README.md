@@ -192,3 +192,9 @@ refused, and each of the 35 `i_` files does what `tests/JSONTestSuite/i_results.
 All 48 tests pass natively and with `ceesafec test --interp` (which takes several minutes: the interpreter's float
 printing and the 100000-level text are slow there). `ceesafec test --sweep alloc` finds no failure: no panic,
 crash or leak in the library at any failed allocation (about 2000 runs; tests with many allocations are sampled).
+
+## License
+
+This package is available under either of two licences, at your choice: the GNU General Public License, version 2 only
+([COPYING](../COPYING)), as the rest of CeeSafeLibs, or the MIT licence ([LICENSE-MIT](LICENSE-MIT)). In SPDX terms,
+`GPL-2.0-only OR MIT`. `tests/JSONTestSuite/` is Nicolas Seriot's, under MIT (its `LICENSE`).
