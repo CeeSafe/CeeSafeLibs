@@ -47,18 +47,20 @@ await lease.connection().execute("…");        // borrow mut PgConnection
 ## How it works
 
 There is no lock, so async code never blocks a thread on one. The idle connections travel through a channel of
-`maxSize` places. Every place counted against `maxSize` is a connection lent, one being opened, or an item in the
-channel: an idle connection, or an empty item saying that a place came free (a connection was dropped or failed to
-open), which wakes a waiting task to open one. A lease's `drop` gives its connection back with `trySend`, which never
-waits and never finds the channel full. There is no background task: idle connections past their idle time or
-lifetime are dropped when `get` finds them.
+`maxSize` places; `open` counts the connections lent, idle and being opened, and never passes `maxSize`. There is no
+background task: idle connections past their idle time or lifetime are dropped when `get` finds them.
 
-Waiting tasks are served in the order the channel wakes its receivers; a `get` that arrives while others wait may
-take an idle connection first, which costs fairness, never progress.
+Waiting tasks are served first come, first served. Every lease holds one of `maxSize` turns; whoever has a turn takes
+an idle connection or opens one. With no turn left a task joins a line, and a `get` that arrives while others are in
+line joins its end, so a task that returns a connection and asks again at once does not pass those already waiting. A
+turn that comes back goes to the first task in line that still waits. One call at a time serves the line: another
+that finds it at work leaves it a note and goes on, so a lease's `drop` never waits. The line holds 1024 tasks; more
+wait to join it, in no strict order.
 
 ## Tests
 
 `ceesafec test` and `ceesafec test --interp`: a model driver that counts opens, checks and drops, with failures on
 demand and a clock the tests move; 60 tasks on one thread and 200 on four sharing 3 or 4 connections, never more lent
-or opened; timeouts, hand-over to a waiting task, failed connects and checks, expiry, `minIdle`, `discard`,
-`detach` and `close`. `--sweep alloc` and `--sweep cancel` find no failure.
+or opened; the waiting order, timeouts, hand-over to a waiting task, timeouts that meet a hand-over on four threads,
+failed connects and checks, expiry, `minIdle`, `discard`, `detach`, and `close`, with and without tasks in line.
+`--sweep alloc` and `--sweep cancel` find no failure.

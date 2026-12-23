@@ -1,0 +1,179 @@
+// The order in which waiting tasks are served: a semaphore that is first come, first served, and whose `giveBack`
+// never waits, so that a `drop` block may call it. It knows nothing of the connections, so a pool's type does not
+// name theirs once more.
+
+/// How a wait for a turn ended.
+enum TurnWait {
+    Given,
+    Closed,
+    TimedOut,
+    Cancelled,
+    OutOfMemory,
+}
+
+/// How many waiting tasks the line holds; more wait to join it.
+const LINE_LENGTH: usize = 1024;
+
+struct Turns {
+    /// The turns nobody has.
+    left: AtomicU32;
+    /// The waiting tasks, the first to come first: each one's own channel for its turn, closed when it stops waiting.
+    line: Channel<Channel<bool>>;
+    /// The entries of `line`, counted before they are sent, those that stopped waiting among them.
+    inLine: AtomicU32;
+    /// Calls of `settle` not yet answered; not 0 while one runs.
+    settling: AtomicU32;
+    waiting: AtomicU32;
+
+    /// `count` turns, all to be had.
+    fn create(count: u32) -> Result<Turns, AllocError> {
+        let line = Channel<Channel<bool>>.create(LINE_LENGTH)?;
+        return Ok(
+            Turns {
+                left: AtomicU32.create(count),
+                line: line,
+                inLine: AtomicU32.create(0),
+                settling: AtomicU32.create(0),
+                waiting: AtomicU32.create(0),
+            },
+        );
+    }
+
+    /// A turn at once if one is left and nobody is in line, else the first that comes after those in line have theirs,
+    /// waiting up to `ms` milliseconds. Whoever is given a turn gives it back with `giveBack`.
+    async fn take(borrow this, ms: u64) -> TurnWait {
+        if (this.inLine.load() == 0 && this.takeLeft()) {
+            return TurnWait.Given;
+        }
+        let mine = match (Channel<bool>.create(1)) {
+            Ok(c) => c,
+            Err(_) => { return TurnWait.OutOfMemory; }
+        };
+        let _ = this.waiting.fetchAdd(1);
+        let waited: Result<TurnWait, TurnWait> = await Async.timeout(
+            ms,
+            TurnWait.TimedOut,
+            async () => await this.wait(borrow mine),
+        );
+        let _ = this.waiting.fetchSub(1);
+        let outcome = match (waited) {
+            Ok(w) => w,
+            Err(w) => w,
+        };
+        // Out of line: from here on a turn goes to the next task. One may have been sent just before.
+        mine.close();
+        match (outcome) {
+            TurnWait.TimedOut => { return if (mine.tryRecv().isSome()) TurnWait.Given else TurnWait.TimedOut; }
+            TurnWait.Cancelled => {
+                if (mine.tryRecv().isSome()) {
+                    this.giveBack();
+                }
+                return TurnWait.Cancelled;
+            }
+            _ => { return outcome; }
+        }
+    }
+
+    /// Joins the line, then waits on `mine` for the turn `settle` sends there.
+    async fn wait(borrow this, mine: borrow Channel<bool>) -> Result<TurnWait, TurnWait> {
+        let _ = this.inLine.fetchAdd(1);
+        match (await this.line.sendAsync(mine.clone())) {
+            Ok() => {}
+            Err(e) => {
+                let _ = this.inLine.fetchSub(1);
+                return match (e) {
+                    SendError.Closed(_) => Ok(TurnWait.Closed),
+                    SendError.Cancelled(_) => Err(TurnWait.Cancelled),
+                };
+            }
+        }
+        this.settle();
+        return match (await mine.recvAsync()) {
+            Ok(turn) => Ok(if (turn.isSome()) TurnWait.Given else TurnWait.Closed),
+            Err(_) => Err(TurnWait.Cancelled),
+        };
+    }
+
+    /// Gives a turn back, for the first task in line if there is one.
+    @effects()
+    fn giveBack(borrow this) {
+        let _ = this.left.fetchAdd(1);
+        this.settle();
+    }
+
+    /// Ends every wait with `TurnWait.Closed`.
+    fn close(borrow this) {
+        this.line.close();
+        this.settle();
+    }
+
+    /// Takes one of the turns nobody has.
+    @effects()
+    fn takeLeft(borrow this) -> bool {
+        loop {
+            let n = this.left.load();
+            if (n == 0) {
+                return false;
+            }
+            if (this.left.compareExchange(n, n - 1).isOk()) {
+                return true;
+            }
+        }
+    }
+
+    /// Gives the turns that are left to the tasks in line. Called after each change that may let one go on: a turn
+    /// back, a task in line, the line closed. One call at a time does the work, so the line keeps its order; a call
+    /// that finds another at work leaves it to that one, which looks again. Nobody waits.
+    @effects()
+    fn settle(borrow this) {
+        if (this.settling.fetchAdd(1) != 0) {
+            return;
+        }
+        loop {
+            let seen = this.settling.load();
+            this.serve();
+            if (this.settling.compareExchange(seen, 0).isOk()) {
+                return;
+            }
+        }
+    }
+
+    /// `settle`'s work.
+    @effects()
+    fn serve(borrow this) {
+        if (this.line.isClosed()) {
+            loop {
+                match (this.next()) {
+                    Some(task) => { task.close(); }
+                    null => { return; }
+                }
+            }
+        }
+        while (this.inLine.load() > 0 && this.takeLeft()) {
+            loop {
+                match (this.next()) {
+                    Some(task) => {
+                        if (task.trySend(true).isOk()) {
+                            break;
+                        }
+                        // It stopped waiting: the next one's turn.
+                    }
+                    null => {
+                        // Nobody, or a task counted but not in line yet: it calls `settle` once it is.
+                        let _ = this.left.fetchAdd(1);
+                        return;
+                    }
+                }
+            }
+        }
+    }
+
+    @effects()
+    fn next(borrow this) -> Channel<bool>? {
+        let task = this.line.tryRecv();
+        if (task.isSome()) {
+            let _ = this.inLine.fetchSub(1);
+        }
+        return task;
+    }
+}

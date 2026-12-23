@@ -393,3 +393,209 @@ async fn manyOnThreads() -> Result<void, TestFailure> {
 
 @test
 fn tasksOnSeveralThreadsShareThePool() -> Result<void, TestFailure> => Async.runWorkers(4, manyOnThreads());
+
+/// Takes and returns a connection again and again without a pause, until `served` has every waiting task.
+async fn hog(
+    pool: borrow ConnectionPool<Conn, ModelError, Model>,
+    served: borrow AtomicU32,
+    waiting: u32,
+) -> Result<void, AsyncError> {
+    for (_ in 0..2000) {
+        if (served.load() == waiting) {
+            return Ok();
+        }
+        match (await pool.get()) {
+            Ok(_) => {
+                let _ = await Timer.sleep(1);
+            }
+            Err(_) => { return Err(AsyncError.Closed); }
+        }
+    }
+    return Err(AsyncError.TimedOut);
+}
+
+async fn hogged() -> Result<void, TestFailure> {
+    let counts = counters();
+    let pool = poolOf(borrow counts, options().withMaxSize(2).withAcquireTimeoutMs(500));
+    let served = AtomicU32.create(0);
+    let r = await Async.scope(AsyncError.Cancelled, (s) => {
+        for (_ in 0..2) {
+            s.spawn(async () => await hog(borrow pool, borrow served, 3));
+        }
+        for (_ in 0..3) {
+            s.spawn(async () => match (await pool.get()) {
+                Ok(_) => {
+                    let _ = served.fetchAdd(1);
+                    Ok()
+                },
+                Err(_) => Err(AsyncError.TimedOut),
+            });
+        }
+    });
+    Check.isTrue(r.isOk(), "the waiting tasks are served though others keep coming back")?;
+    Check.equalU64(3, served.load() as u64)?;
+    return Ok();
+}
+
+@test
+fn tasksThatComeBackDontPassThoseWaiting() -> Result<void, TestFailure> => Async.run(hogged());
+
+/// Takes the connection twice, noting each turn in `order`.
+async fn twoTurns(
+    pool: borrow ConnectionPool<Conn, ModelError, Model>,
+    order: borrow Channel<u32>,
+    task: u32,
+) -> Result<void, AsyncError> {
+    for (round in 0..2u32) {
+        match (await pool.get()) {
+            Ok(_) => {
+                let _ = order.trySend(round * 10 + task);
+                let _ = await Timer.sleep(1);
+            }
+            Err(_) => { return Err(AsyncError.TimedOut); }
+        }
+    }
+    return Ok();
+}
+
+/// Ten tasks share one connection, and each comes back once: everyone's first turn is before anyone's second.
+async fn turns() -> Result<void, TestFailure> {
+    let counts = counters();
+    let pool = poolOf(borrow counts, options().withMaxSize(1).withAcquireTimeoutMs(5000));
+    let order = Channel<u32>.create(64)!;
+    let r = await Async.scope(AsyncError.Cancelled, (s) => {
+        for (i in 0..10u32) {
+            let mine = pool.clone();
+            let notes = order.clone();
+            s.spawn(async move () => await twoTurns(borrow mine, borrow notes, i));
+        }
+    });
+    Check.isTrue(r.isOk(), "every task gets its turns")?;
+    for (expected in 0..20u32) {
+        Check.equalU64(expected as u64, (order.tryRecv() ?? 99) as u64)?;
+    }
+    Check.equalU64(1, counts.get().opened.load() as u64)?;
+    return Ok();
+}
+
+@test
+fn waitingTasksAreServedInTheOrderTheyCame() -> Result<void, TestFailure> => Async.run(turns());
+
+/// Asks again and again with a wait about as long as a turn, so that timeouts and hand-overs meet; every fifth
+/// connection comes back broken.
+async fn impatient(
+    pool: borrow ConnectionPool<Conn, ModelError, Model>,
+    counts: borrow Counters,
+) -> Result<void, AsyncError> {
+    for (round in 0..40u32) {
+        match (await pool.get()) {
+            Ok(lease) => {
+                var l = lease;
+                if (counts.inUse.fetchAdd(1) >= 3) {
+                    counts.mostInUse.store(99);
+                }
+                let _ = await Timer.sleep(1);
+                let _ = counts.inUse.fetchSub(1);
+                l.connection().broken = round % 5 == 0;
+            }
+            Err(PoolError.Timeout) => {}
+            Err(_) => { return Err(AsyncError.Closed); }
+        }
+    }
+    return Ok();
+}
+
+async fn timeoutsMeetHandOvers() -> Result<void, TestFailure> {
+    let counts = counters();
+    let pool = poolOf(borrow counts, options().withMaxSize(3).withAcquireTimeoutMs(4));
+    let r = await Async.scope(AsyncError.Cancelled, (s) => {
+        for (_ in 0..24) {
+            let mine = pool.clone();
+            let theirs = counts.clone();
+            s.spawnSend(async move () => await impatient(borrow mine, theirs.get()));
+        }
+    });
+    Check.isTrue(r.isOk(), "only timeouts")?;
+    let c = counts.get();
+    Check.equalU64(0, c.mostInUse.load() as u64)?;
+    let status = pool.status();
+    Check.equalU64(0, status.waiting as u64)?;
+    // No place and no connection was lost on the way.
+    Check.equalU64(status.idle as u64, status.open as u64)?;
+    Check.equalU64((c.opened.load() - c.closed.load()) as u64, status.open as u64)?;
+    let first = await pool.get();
+    let second = await pool.get();
+    let third = await pool.get();
+    Check.isTrue(first.isOk() && second.isOk() && third.isOk(), "all three can still be lent")?;
+    return Ok();
+}
+
+@test
+fn aTimeoutDuringAHandOverLosesNothing() -> Result<void, TestFailure> => Async.runWorkers(4, timeoutsMeetHandOvers());
+
+async fn refusedWhenClosed(
+    pool: borrow ConnectionPool<Conn, ModelError, Model>,
+    refused: borrow AtomicU32,
+) -> Result<void, AsyncError> {
+    match (await pool.get()) {
+        Err(PoolError.Closed) => { let _ = refused.fetchAdd(1); }
+        _ => {}
+    }
+    return Ok();
+}
+
+async fn closesWithALine() -> Result<void, TestFailure> {
+    let counts = counters();
+    let pool = poolOf(borrow counts, options().withMaxSize(1).withAcquireTimeoutMs(20000));
+    let refused = AtomicU32.create(0);
+    let held = await pool.get();
+    let r = await Async.scope(AsyncError.Cancelled, (s) => {
+        for (_ in 0..5) {
+            s.spawn(async () => await refusedWhenClosed(borrow pool, borrow refused));
+        }
+        s.spawn(async () => {
+            let _ = await Timer.sleep(5);
+            pool.close();
+            return Ok();
+        });
+    });
+    Check.isTrue(r.isOk() && held.isOk(), "scope")?;
+    Check.equalU64(5, refused.load() as u64)?;
+    Check.equalU64(0, pool.status().waiting as u64)?;
+    return Ok();
+}
+
+@test
+fn closingRefusesTheTasksInLine() -> Result<void, TestFailure> => Async.run(closesWithALine());
+
+/// The next idle connection is lent when the first has been idle too long, and the freed place stays usable.
+async fn skipsStale() -> Result<void, TestFailure> {
+    let counts = counters();
+    let pool = poolOf(borrow counts, options().withMaxSize(2).withIdleTimeoutMs(Some(1000u64)));
+    let c = counts.get();
+    let one = await pool.get();
+    let two = await pool.get();
+    {
+        let _ = one;
+    }
+    NOW.store(900);
+    {
+        let _ = two;
+    }
+    NOW.store(1500);
+    match (await pool.get()) {
+        Ok(lease) => {
+            var l = lease;
+            Check.equalU64(2, l.connection().id as u64)?;
+            Check.equalU64(1, pool.status().open as u64)?;
+            Check.isTrue((await pool.get()).isOk(), "a new one in the freed place")?;
+        }
+        Err(_) => { return fail("the second connection"); }
+    }
+    Check.equalU64(1, c.closed.load() as u64)?;
+    Check.equalU64(3, c.opened.load() as u64)?;
+    return Ok();
+}
+
+@test
+fn aStaleConnectionIsPassedOver() -> Result<void, TestFailure> => Async.run(skipsStale());

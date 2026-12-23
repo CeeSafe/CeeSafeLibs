@@ -1,11 +1,10 @@
 // A pool of connections, generic over the driver (CeeSafe's ADR 0401): `get` lends an idle connection or opens one,
 // up to a limit, and waits for one otherwise; a `Lease` gives its connection back when it is dropped.
 //
-// No lock: the idle connections travel through a channel whose capacity is `maxSize`. Each place counted in `open`
-// is a connection lent, one being opened, or an item in the channel: an idle connection, or an empty item that says
-// a place came free (a connection was dropped), so that a task waiting on the channel wakes and opens one. So the
-// channel never fills, a lease's `drop` returns its connection with `trySend` without waiting, and async code
-// never blocks on a lock.
+// No lock: the idle connections travel through a channel whose capacity is `maxSize`, and `open` counts those lent,
+// idle and being opened. Every lease holds one of `maxSize` turns, which waiting tasks are given first come, first
+// served (`Turns`); whoever has a turn finds an idle connection or may open one. A lease's `drop` returns the
+// connection with `trySend`, then the turn, without waiting, and async code never blocks on a lock.
 
 /// What a pool needs of a driver: how to open a connection, and how to tell whether one can be lent again.
 /// `C` is the connection's type, `E` the error `connect` gives.
@@ -122,7 +121,7 @@ public enum PoolError<E> {
 
 /// How many connections a pool has, for monitoring and tests.
 public struct PoolStatus {
-    /// Lent, idle or being opened (a place freed and not yet taken again does not count).
+    /// Lent, idle or being opened.
     public open: u32;
     /// Idle in the pool.
     public idle: u32;
@@ -130,9 +129,9 @@ public struct PoolStatus {
     public waiting: u32;
 }
 
-/// An item of the idle channel: a connection given back, or, empty, a place that came free.
+/// An idle connection.
 struct Returned<C> {
-    connection: C?;
+    connection: C;
     openedAt: u64;
     usedAt: u64;
 }
@@ -143,28 +142,17 @@ struct Shared<C: Send, E: Send, M: PoolManager<C, E> + Share> {
     idle: Channel<Returned<C>>;
     open: AtomicU32;
     idleCount: AtomicU32;
-    /// Empty items in the channel: places counted in `open` that are free.
-    freeCount: AtomicU32;
-    waiting: AtomicU32;
+    /// A turn for each connection that may be lent at once.
+    turns: Turns;
     closed: AtomicBool;
 }
 
 impl<C: Send, E: Send, M: PoolManager<C, E> + Share> Shared<C, E, M> {
-    /// Gives up one place counted in `open`, and tells a task that may be waiting that it is free.
+    /// Gives up one place counted in `open`, and the turn of the task that had it.
     @effects()
     fn free(borrow this) {
-        if (this.closed.load()) {
-            let _ = this.open.fetchSub(1);
-            return;
-        }
-        let _ = this.freeCount.fetchAdd(1);
-        match (this.idle.trySend(Returned<C> { connection: null, openedAt: 0, usedAt: 0 })) {
-            Ok() => {}
-            Err(_) => {
-                let _ = this.freeCount.fetchSub(1);
-                let _ = this.open.fetchSub(1);
-            }
-        }
+        let _ = this.open.fetchSub(1);
+        this.turns.giveBack();
     }
 
     /// Takes a place for a new connection if fewer than `maxSize` are open.
@@ -182,14 +170,6 @@ impl<C: Send, E: Send, M: PoolManager<C, E> + Share> Shared<C, E, M> {
     }
 }
 
-/// What a task waiting on the idle channel learned.
-enum Waited<C> {
-    Item(Returned<C>),
-    Closed,
-    TimedOut,
-    Cancelled,
-}
-
 /// A pool of connections of type `C` that `M` opens. `clone` gives another handle to the same pool, which may go
 /// to other tasks and threads. Nothing is opened until the first `get`.
 ///
@@ -204,14 +184,14 @@ public struct ConnectionPool<C: Send, E: Send, M: PoolManager<C, E> + Share> {
     /// A pool of the connections `manager` opens, with `options`.
     public fn create(manager: M, options: PoolOptions) -> Result<ConnectionPool<C, E, M>, AllocError> {
         let idle = Channel<Returned<C>>.create(options.maxSize as usize)?;
+        let turns = Turns.create(options.maxSize)?;
         let shared = Shared {
             manager: manager,
             options: options,
             idle: idle,
             open: AtomicU32.create(0),
             idleCount: AtomicU32.create(0),
-            freeCount: AtomicU32.create(0),
-            waiting: AtomicU32.create(0),
+            turns: turns,
             closed: AtomicBool.create(false),
         };
         return Ok(ConnectionPool { shared: Arc.create(shared)? });
@@ -226,13 +206,7 @@ public struct ConnectionPool<C: Send, E: Send, M: PoolManager<C, E> + Share> {
     /// How many connections are open and idle, and how many tasks wait.
     public fn status(borrow this) -> PoolStatus {
         let s = this.shared.get();
-        let open = s.open.load();
-        let free = s.freeCount.load();
-        return PoolStatus {
-            open: if (open > free) open - free else 0,
-            idle: s.idleCount.load(),
-            waiting: s.waiting.load(),
-        };
+        return PoolStatus { open: s.open.load(), idle: s.idleCount.load(), waiting: s.turns.waiting.load() };
     }
 
     /// Drops the idle connections and refuses later `get`s with `PoolError.Closed`; the tasks waiting get it too. A
@@ -243,61 +217,73 @@ public struct ConnectionPool<C: Send, E: Send, M: PoolManager<C, E> + Share> {
         s.idle.close();
         loop {
             match (s.idle.tryRecv()) {
-                Some(item) => { this.dropItem(item); }
+                Some(_) => {
+                    let _ = s.idleCount.fetchSub(1);
+                    let _ = s.open.fetchSub(1);
+                }
                 null => { break; }
+            }
+        }
+        s.turns.close();
+    }
+
+    /// A connection: an idle one (checked first if it sat idle `checkAfterMs`), or a new one while fewer than
+    /// `maxSize` are open, or, once the tasks already waiting have theirs, the first that comes free, waiting up to
+    /// `acquireTimeoutMs`.
+    public async fn get(borrow this) -> Result<Lease<C, E, M>, PoolError<E>> {
+        let s = this.shared.get();
+        if (s.closed.load()) {
+            return Err(PoolError.Closed);
+        }
+        match (await s.turns.take(s.options.acquireTimeoutMs)) {
+            TurnWait.Given => {}
+            TurnWait.Closed => { return Err(PoolError.Closed); }
+            TurnWait.TimedOut => { return Err(PoolError.Timeout); }
+            TurnWait.Cancelled => { return Err(PoolError.Cancelled); }
+            TurnWait.OutOfMemory => { return Err(PoolError.OutOfMemory); }
+        }
+        // With a turn: every other connection is idle or another turn's, so one is idle or there is a place for one.
+        // Another thread may take what this one just saw; then it looks again.
+        loop {
+            if (s.closed.load()) {
+                s.turns.giveBack();
+                return Err(PoolError.Closed);
+            }
+            match (s.idle.tryRecv()) {
+                Some(item) => {
+                    let _ = s.idleCount.fetchSub(1);
+                    let openedAt = item.openedAt;
+                    let usedAt = item.usedAt;
+                    var connection = item.connection;
+                    if (await this.good(mut connection, openedAt, usedAt)) {
+                        return this.lease(connection, openedAt);
+                    }
+                    let _ = s.open.fetchSub(1);
+                }
+                null => {
+                    if (s.reserve()) {
+                        return await this.open();
+                    }
+                }
             }
         }
     }
 
-    /// A connection: an idle one (checked first if it sat idle `checkAfterMs`), or a new one while fewer than
-    /// `maxSize` are open, or the first that comes free, waiting up to `acquireTimeoutMs`.
-    public async fn get(borrow this) -> Result<Lease<C, E, M>, PoolError<E>> {
+    /// Whether a connection that was idle can be lent again: neither idle nor open too long, and, if it sat idle
+    /// `checkAfterMs`, still good by the driver's check.
+    async fn good(borrow this, connection: borrow mut C, openedAt: u64, usedAt: u64) -> bool {
         let s = this.shared.get();
         let options = borrow s.options;
-        let deadline = options.clock() + options.acquireTimeoutMs;
-        loop {
-            if (s.closed.load()) {
-                return Err(PoolError.Closed);
-            }
-            let found = s.idle.tryRecv();
-            if (found.isSome()) {
-                match (await this.take(found!)) {
-                    Some(lease) => { return lease; }
-                    null => { continue; }
-                }
-            }
-            if (s.reserve()) {
-                return await this.open();
-            }
-            let now = options.clock();
-            let left = if (deadline > now) deadline - now else 0;
-            let mine = s.idle.clone();
-            let _ = s.waiting.fetchAdd(1);
-            let waited: Result<Waited<C>, Waited<C>> =
-                await Async.timeout(left, Waited<C>.TimedOut, async move () => match (await mine.recvAsync()) {
-                    Ok(item) => match (item) {
-                        Some(i) => Ok(Waited.Item(i)),
-                        null => Ok(Waited<C>.Closed),
-                    },
-                    Err(_) => Err(Waited<C>.Cancelled),
-                });
-            let _ = s.waiting.fetchSub(1);
-            let outcome = match (waited) {
-                Ok(w) => w,
-                Err(w) => w,
-            };
-            match (outcome) {
-                Waited.Item(item) => {
-                    match (await this.take(item)) {
-                        Some(lease) => { return lease; }
-                        null => {}
-                    }
-                }
-                Waited.Closed => { return Err(PoolError.Closed); }
-                Waited.TimedOut => { return Err(PoolError.Timeout); }
-                Waited.Cancelled => { return Err(PoolError.Cancelled); }
-            }
+        let now = options.clock();
+        let kept = s.open.load() <= options.minIdle;
+        let idleTooLong = match (options.idleTimeoutMs) {
+            Some(ms) => !kept && now - usedAt >= ms,
+            null => false,
+        };
+        if (idleTooLong || pastLifetime(options, openedAt, now)) {
+            return false;
         }
+        return now - usedAt < options.checkAfterMs || await s.manager.check(mut connection);
     }
 
     /// Opens a connection in a place already counted.
@@ -308,44 +294,6 @@ public struct ConnectionPool<C: Send, E: Send, M: PoolManager<C, E> + Share> {
             Err(e) => {
                 s.free();
                 return Err(PoolError.Connect(e));
-            }
-        }
-    }
-
-    /// An item taken from the idle channel: a lease of its connection if it is still good, else the result of
-    /// opening one in its place if the caller should, or null to look again.
-    async fn take(borrow this, item: Returned<C>) -> Result<Lease<C, E, M>, PoolError<E>>? {
-        let s = this.shared.get();
-        let options = borrow s.options;
-        let now = options.clock();
-        var it = item;
-        let openedAt = it.openedAt;
-        let usedAt = it.usedAt;
-        match (it.connection) {
-            Some(c) => {
-                let _ = s.idleCount.fetchSub(1);
-                var connection = c;
-                let kept = s.open.load() <= options.minIdle;
-                let idleTooLong = match (options.idleTimeoutMs) {
-                    Some(ms) => !kept && now - usedAt >= ms,
-                    null => false,
-                };
-                if (idleTooLong || pastLifetime(options, openedAt, now)) {
-                    let _ = s.open.fetchSub(1);
-                    return null;
-                }
-                if (now - usedAt >= options.checkAfterMs) {
-                    if (!await s.manager.check(mut connection)) {
-                        let _ = s.open.fetchSub(1);
-                        return null;
-                    }
-                }
-                return Some(this.lease(connection, openedAt));
-            }
-            null => {
-                // A place came free: this task opens a connection in it.
-                let _ = s.freeCount.fetchSub(1);
-                return Some(await this.open());
             }
         }
     }
@@ -361,17 +309,6 @@ public struct ConnectionPool<C: Send, E: Send, M: PoolManager<C, E> + Share> {
             }
         }
         return Ok(Lease { shared: this.shared.clone(), slot: slot, openedAt: openedAt });
-    }
-
-    /// Drops an item taken from the channel after `close`.
-    fn dropItem(borrow this, item: Returned<C>) {
-        let s = this.shared.get();
-        if (item.connection.isSome()) {
-            let _ = s.idleCount.fetchSub(1);
-        } else {
-            let _ = s.freeCount.fetchSub(1);
-        }
-        let _ = s.open.fetchSub(1);
     }
 }
 
@@ -416,7 +353,7 @@ public struct Lease<C: Send, E: Send, M: PoolManager<C, E> + Share> {
                 );
                 if (keep) {
                     let _ = s.idleCount.fetchAdd(1);
-                    match (s.idle.trySend(Returned<C> { connection: Some(c), openedAt: this.openedAt, usedAt: now })) {
+                    match (s.idle.trySend(Returned<C> { connection: c, openedAt: this.openedAt, usedAt: now })) {
                         Ok() => {}
                         Err(_) => {
                             // Closed meanwhile: the connection is dropped here.
@@ -424,6 +361,7 @@ public struct Lease<C: Send, E: Send, M: PoolManager<C, E> + Share> {
                             let _ = s.open.fetchSub(1);
                         }
                     }
+                    s.turns.giveBack();
                 } else {
                     s.free();
                 }
