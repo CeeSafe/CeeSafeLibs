@@ -13,19 +13,19 @@ impl ToJson for Server {
         w.field("host", this.host)?;
         w.field("port", this.port)?;
         w.optionalField("weight", this.weight)?;
-        w.sliceField("tags", this.tags.view())?;
+        w.field("tags", this.tags)?;
         return w.endObject();
     }
 }
 
 impl FromJson for Server {
-    public fn fromJson(value: borrow JsonValue) -> Result<Server, DecodeError> {
+    fn fromJson(value: borrow JsonValue) -> Result<Server, DecodeError> {
         Decode.expectObject(value, "a server")?;
         return Ok(Server {
             host: Decode.field<String>(value, "host")?,
             port: Decode.field<u16>(value, "port")?,
             weight: Decode.optionalField<u32>(value, "weight")?,
-            tags: Decode.vectorField<String>(value, "tags")?,
+            tags: Decode.field<Vector<String>>(value, "tags")?,
         });
     }
 }
@@ -40,21 +40,20 @@ impl ToJson for Config {
     fn toJson(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> {
         w.beginObject()?;
         w.field("name", this.name)?;
-        w.sliceField("servers", this.servers.view())?;
-        w.key("limits")?;
-        w.map(this.limits)?;
+        w.field("servers", this.servers)?;
+        w.field("limits", this.limits)?;
         return w.endObject();
     }
 }
 
 impl FromJson for Config {
-    public fn fromJson(value: borrow JsonValue) -> Result<Config, DecodeError> {
+    fn fromJson(value: borrow JsonValue) -> Result<Config, DecodeError> {
         Decode.expectObject(value, "a config")?;
         Decode.denyUnknownFields(value, ["name", "servers", "limits"][..])?;
         return Ok(Config {
             name: Decode.field<String>(value, "name")?,
-            servers: Decode.vectorField<Server>(value, "servers")?,
-            limits: Decode.mapField<u64>(value, "limits")?,
+            servers: Decode.field<Vector<Server>>(value, "servers")?,
+            limits: Decode.field<HashMap<String, u64>>(value, "limits")?,
         });
     }
 }
@@ -199,9 +198,44 @@ fn encodesScalarsAndHelpers() -> Result<void, TestFailure> {
     w.value(true)!;
     w.endArray()!;
     Check.equalText("[4,null,[1,2,3],true]", bytesText(w.finish()!))?;
-    let parsedBack = Decode.optional<u32>(parsed("null"))!;
+    let parsedBack = Decode.value<u32?>(parsed("null"))!;
     Check.isTrue(parsedBack.isNull(), "optional null")?;
-    Check.isTrue(Decode.vector<u8>(parsed("[1,2]"))!.length == 2, "vector")?;
+    Check.isTrue(Decode.value<Vector<u8>>(parsed("[1,2]"))!.length == 2, "vector")?;
     Check.isTrue(Decode.fieldOr<u32>(parsed("{}"), "n", 9)! == 9, "fieldOr")?;
+    return Ok();
+}
+
+fn containerFails<T: FromJson>(text: StringView, message: StringView) -> Result<void, TestFailure> {
+    match (Json.decode<T>(text.bytes())) {
+        Ok(_) => { return Check.fail("decoded"); }
+        Err(e) => { return Check.equalText(message, messageOf(e).view()); }
+    }
+}
+
+@test
+fn containersOfContainers() -> Result<void, TestFailure> {
+    let text = "{\"b\":[[1,null],[]],\"a\":null,\"c\":[[3]]}";
+    let value = Json.decode<HashMap<String, Vector<Vector<u8?>>?>>(text.bytes())!;
+    Check.equalText(text, bytesText(Json.encode(value)!))?;
+    Check.equalText("[]", bytesText(Json.encode(Vector<bool>.create())!))?;
+    Check.isTrue(Json.value(value)!.equals(parsed(text)), "the same tree")?;
+    containerFails<Vector<Vector<u8>>>("[[1],[2,256]]", "$[1][1]: expected u8, found 256")?;
+    containerFails<Vector<Vector<u8>>>("[[1],2]", "$[1]: expected an array, found number")?;
+    containerFails<Vector<u8?>>("[null,true]", "$[1]: expected u8, found bool")?;
+    containerFails<HashMap<String, Vector<u8>>>("{\"k\":[0,-1]}", "$.k[1]: expected u8, found -1")?;
+    containerFails<HashMap<String, u8>>("[]", "$: expected an object, found array")?;
+    return Ok();
+}
+
+@test
+fn aMissingMemberIsNotNull() -> Result<void, TestFailure> {
+    Check.isTrue(Decode.field<u32?>(parsed("{\"n\":null}"), "n")!.isNull(), "field, null")?;
+    Check.isTrue(Decode.field<u32?>(parsed("{\"n\":4}"), "n")! == Some(4), "field, a value")?;
+    Check.isTrue(
+        Decode.field<u32?>(parsed("{}"), "n").err()!.reason == DecodeReason.MissingField,
+        "field, missing",
+    )?;
+    Check.isTrue(Decode.optionalField<u32>(parsed("{}"), "n")!.isNull(), "optionalField, missing")?;
+    Check.isTrue(Decode.optionalField<u32>(parsed("{\"n\":null}"), "n")!.isNull(), "optionalField, null")?;
     return Ok();
 }

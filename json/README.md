@@ -126,40 +126,46 @@ impl ToJson for Server {
         w.field("host", this.host)?;
         w.field("port", this.port)?;
         w.optionalField("weight", this.weight)?;   // left out when null
-        w.sliceField("tags", this.tags.view())?;
+        w.field("tags", this.tags)?;
         return w.endObject();
     }
 }
 
 impl FromJson for Server {
-    public fn fromJson(value: borrow JsonValue) -> Result<Server, DecodeError> {
+    fn fromJson(value: borrow JsonValue) -> Result<Server, DecodeError> {
         Decode.expectObject(value, "a server")?;
         return Ok(Server {
             host: Decode.field<String>(value, "host")?,              // MissingField if absent
             port: Decode.field<u16>(value, "port")?,                 // range-checked: 70000 is OutOfRange
             weight: Decode.optionalField<u32>(value, "weight")?,     // missing or null: null
-            tags: Decode.vectorField<String>(value, "tags")?,
+            tags: Decode.field<Vector<String>>(value, "tags")?,
         });
     }
 }
 ```
 
-`fromJson` is written `public` here for ceesafec 0.48.2 and earlier, which refuse a static function of an impl in
-another package than the interface's when the json package's generic code calls it (`Decode.vector<Server>`). From
-0.48.3 (CeeSafe's F16 fix) it is as visible as the interface, as the specification says, and `public` changes
-nothing (repros/static-impl-visibility). `toJson` needs nothing.
-
 A decoding error names where it is: `$.servers[1].port: expected u16, found string` (`DecodeError.message()`;
 `reason` is a `DecodeReason`). The library implements both interfaces for the integer types (range-checked on
-decode; a float is never an integer), `bool`, `f64`, `f32`, `String` and `JsonValue`. `Decode.fieldOr`,
-`Decode.mapField` (to a `HashMap<String, T>` in the object's order) and `Decode.denyUnknownFields` cover serde's
-`default`, maps and `deny_unknown_fields`; `JsonWriter.map`, `slice`, `optional` and `value` are the writing side.
+decode; a float is never an integer), `bool`, `f64`, `f32`, `String` and `JsonValue`, and for `Vector<T>`, `T?` and
+`HashMap<String, T>` (in the object's order) of any type that has them, so they nest: `Json.encode(servers)` takes a
+`Vector<Server>`, and `Json.decode<HashMap<String, Vector<u8?>>>(text)` works.
 
-**What CeeSafe cannot express yet.** A generic impl may only be for a generic struct or enum of the program (ADR
-0054), so `impl<T: ToJson> ToJson for Vector<T>` and `for T?` are N0267, and so is a `HashMap` impl. That is why
-vectors, optionals and maps go through the `slice`/`optional`/`map` and `vectorField`/`optionalField`/`mapField`
-helpers rather than `field<T>`, and why `Json.encode(v)` takes a vector only as `JsonWriter.slice`. With such impls,
-every field would be one `field<T>` call.
+- **Missing and `null`.** `Decode.field<u32?>` takes `null` and refuses an object without the member (`MissingField`);
+  `Decode.optionalField<u32>` takes both. `w.field` writes a null `T?` as `null`, `w.optionalField` leaves it out.
+- **Slices.** A `Slice<T>` is a view, which a `borrow T` parameter does not take: write one with `JsonWriter.slice` or
+  `sliceField`.
+- `Decode.fieldOr` and `Decode.denyUnknownFields` are serde's `default` and `deny_unknown_fields`.
+
+**From 0.2.** The impls for containers need ceesafec 0.95.124 (CeeSafe's ADR 0449). They replace five functions of
+`Decode`, with the same values and the same errors:
+
+| 0.2 | 0.3 |
+|---|---|
+| `Decode.vectorField<T>(v, name)` | `Decode.field<Vector<T>>(v, name)` |
+| `Decode.mapField<T>(v, name)` | `Decode.field<HashMap<String, T>>(v, name)` |
+| `Decode.vector<T>(v)` | `Decode.value<Vector<T>>(v)` |
+| `Decode.optional<T>(v)` | `Decode.value<T?>(v)` |
+| `Decode.map<T>(v)` | `Decode.value<HashMap<String, T>>(v)` |
 
 ## For a program writing a config
 
@@ -177,7 +183,7 @@ and where it is reported; line and column of errors; the depth limit (128 levels
 compact and pretty output; float output against ryu's form and the round trip of 4000 random floats; escape
 options; lossy and strict byte strings; the streaming writer's checks; builders, accessors, `insert`/`remove` order
 in a 1000-member object; JSON Pointer with RFC 6901's examples; equality and copies; typed decoding of a nested
-config with every error path; integer ranges of each type; literals (`tests/literal_tests.cee`): single quotes and
+config with every error path; containers in containers; a missing member against a `null` one; integer ranges of each type; literals (`tests/literal_tests.cee`): single quotes and
 their escapes, the refusals and the panic's message, every JSONTestSuite file through `Json.literal` against
 `Json.parse` (the same trees; the same refusals, but the two single-quote files it takes and the two duplicate-key
 files it refuses), `Json.value` against `encode` then `parse` for a struct, scalars, a literal, 128 levels, NaN and
@@ -189,9 +195,9 @@ refused, and each of the 35 `i_` files does what `tests/JSONTestSuite/i_results.
 5 accepted, 30 refused). It also writes each `y_` value compact and pretty and parses it back, and does the same for
 400 generated values with every write option (`parse(write(v)) == v`).
 
-All 48 tests pass natively and with `ceesafec test --interp` (which takes several minutes: the interpreter's float
+All 50 tests pass natively and with `ceesafec test --interp` (which takes several minutes: the interpreter's float
 printing and the 100000-level text are slow there). `ceesafec test --sweep alloc` finds no failure: no panic,
-crash or leak in the library at any failed allocation (about 2000 runs; tests with many allocations are sampled).
+crash or leak in the library at any failed allocation (about 2800 runs; tests with many allocations are sampled).
 
 ## License
 

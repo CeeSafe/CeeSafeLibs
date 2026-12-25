@@ -28,7 +28,7 @@ impl ToJson for Server {
         w.field("host", this.host)?;
         w.field("listenPort", this.port)?;
         w.optionalField("weight", this.weight)?;
-        w.sliceField("tags", this.tags.view())?;
+        w.field("tags", this.tags)?;
         return w.endObject();
     }
 }
@@ -40,18 +40,16 @@ impl FromJson for Server {
             host: Decode.field<String>(value, "host")?,
             port: Decode.field<u16>(value, "listenPort")?,
             weight: Decode.optionalField<u32>(value, "weight")?,
-            tags: Decode.vectorField<String>(value, "tags")?,
+            tags: Decode.field<Vector<String>>(value, "tags")?,
         });
     }
 }
 ```
 
 - **Fields** in declaration order, as members of an object; the key is the field's name.
-- **A field's type picks the helper**: `T?` uses `optionalField` (written only when present; missing or `null`
-  decodes to null), `Vector<T>` uses `sliceField`/`vectorField`, `HashMap<String, T>` uses `key` + `map`/`mapField`,
-  anything else `field<T>`, which needs `T: ToJson` / `T: FromJson` (N0268 at the `@derive` otherwise, as for
-  `HashKey`). The helpers exist because CeeSafe has no generic impl for `Vector<T>` or `T?` (ADR 0054 allows generic
-  impls only for the program's own generic types); if that is lifted, every field becomes `field<T>`.
+- **Every field is one `field<T>`**, which needs `T: ToJson` / `T: FromJson` (N0268 at the `@derive` otherwise, as for
+  `HashKey`); vectors, optionals and maps have impls of their own (CeeSafe's ADR 0449). Only `T?` uses `optionalField`:
+  written only when present, and missing or `null` decodes to null.
 - **Enums.** A fieldless enum is a string of the variant's name (`"Active"`). An enum with payloads is serde's
   default "externally tagged" form: `{"Variant": payload}` for one payload, `{"Variant": [a, b]}` for several, and
   the bare string for a variant without one.
