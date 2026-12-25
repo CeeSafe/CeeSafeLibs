@@ -7,7 +7,7 @@ tests = ["tests"]
 [dependencies]
 stun = { path = "../stun" }
 ice = { path = "../ice" }
-ceetls_dtls = { git = "https://github.com/CeeSafe/ceetls.git", rev = "972652bc7c8bb7562f1bcc7f044b8a350507b120", dir = "dtls" }
+ceetls_dtls = { git = "https://github.com/CeeSafe/ceetls.git", rev = "a4d75a3655c705cdff4c5b067faa6db60d26e04f", dir = "dtls" }
 srtp = { path = "../srtp" }
 sdp = { path = "../sdp" }
 rtp = { path = "../rtp" }
