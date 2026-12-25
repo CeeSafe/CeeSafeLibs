@@ -1,7 +1,8 @@
 [package]
 name = "json"
-version = "0.2.0"
+version = "0.3.0"
 kind = "library"
+ceesafec = ">=0.95.124" # ADR 0449: impls for Vector<T>, T? and HashMap<String, T>
 tests = ["tests"]
 
 [dependencies]

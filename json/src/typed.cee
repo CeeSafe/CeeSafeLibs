@@ -2,9 +2,9 @@
 // JsonWriter) and FromJson (it builds itself from a JsonValue). CeeSafe's `@derive` makes neither, so a struct's impls
 // are written out (README.md has one); DERIVE-PROPOSAL.md proposes the derive.
 //
-// A generic impl may only target a generic struct or enum of the program (ADR 0054), so `impl<T: ToJson> ToJson for
-// Vector<T>` and `for T?` cannot be written: vectors, optionals and maps go through `JsonWriter.slice`, `optional`,
-// `map` and their `…Field` forms, and through `Decode.vector`, `optional` and `map`.
+// Vectors, optionals and maps of such types have impls too (CeeSafe's ADR 0449), so a member of any of them is one
+// `w.field` and one `Decode.field`; `optionalField` is for a member that may be missing. A slice is a view, which
+// `borrow T` does not take: `JsonWriter.slice` and `sliceField` write one.
 
 /// A type that writes itself as one JSON value.
 public interface ToJson {
@@ -201,8 +201,7 @@ public struct DecodeError {
     }
 }
 
-/// Decoding helpers for FromJson impls: members, vectors, optionals and maps, each adding its step to an error's
-/// path.
+/// Decoding helpers for FromJson impls: an object's members, each adding its step to an error's path.
 public struct Decode {
     /// The value `T` decodes from.
     public fn value<T: FromJson>(value: borrow JsonValue) -> Result<T, DecodeError> => T.fromJson(value);
@@ -216,7 +215,8 @@ public struct Decode {
         return Ok();
     }
 
-    /// Member `name` of the object `value`, decoded: `MissingField` if it is not there.
+    /// Member `name` of the object `value`, decoded: `MissingField` if it is not there, also for a `T?`, whose
+    /// member may be `null` (`optionalField` takes a missing one).
     public fn field<T: FromJson>(value: borrow JsonValue, name: StringView) -> Result<T, DecodeError> {
         Decode.objectCheck(value)?;
         match (value.get(name)) {
@@ -258,98 +258,6 @@ public struct Decode {
                 }
             }
             null => { return Ok(fallback); }
-        }
-    }
-
-    /// Member `name`, an array, decoded element by element: `MissingField` if it is not there.
-    public fn vectorField<T: FromJson>(value: borrow JsonValue, name: StringView) -> Result<Vector<T>, DecodeError> {
-        Decode.objectCheck(value)?;
-        match (value.get(name)) {
-            Some(v) => {
-                match (Decode.vector<T>(v)) {
-                    Ok(t) => { return Ok(t); }
-                    Err(e) => { return Err(e.atKey(name)); }
-                }
-            }
-            null => { return Err(DecodeError.missingField(name)); }
-        }
-    }
-
-    /// Member `name`, an object, decoded value by value: `MissingField` if it is not there.
-    public fn mapField<T: FromJson>(
-        value: borrow JsonValue,
-        name: StringView,
-    ) -> Result<HashMap<String, T>, DecodeError> {
-        Decode.objectCheck(value)?;
-        match (value.get(name)) {
-            Some(v) => {
-                match (Decode.map<T>(v)) {
-                    Ok(t) => { return Ok(t); }
-                    Err(e) => { return Err(e.atKey(name)); }
-                }
-            }
-            null => { return Err(DecodeError.missingField(name)); }
-        }
-    }
-
-    /// An array, decoded element by element.
-    public fn vector<T: FromJson>(value: borrow JsonValue) -> Result<Vector<T>, DecodeError> {
-        match (value) {
-            JsonValue.Array(items) => {
-                var out = Vector<T>.create();
-                match (out.reserve(items.length)) {
-                    Ok() => {}
-                    Err(_) => { return Err(DecodeError.outOfMemory()); }
-                }
-                for (i in 0..items.length) {
-                    match (T.fromJson(items[i])) {
-                        Ok(t) => {
-                            match (out.push(t)) {
-                                Ok() => {}
-                                Err(_) => { return Err(DecodeError.outOfMemory()); }
-                            }
-                        }
-                        Err(e) => { return Err(e.atIndex(i)); }
-                    }
-                }
-                return Ok(out);
-            }
-            _ => { return Err(DecodeError.wrongType("an array", value)); }
-        }
-    }
-
-    /// `null` as null, anything else decoded.
-    public fn optional<T: FromJson>(value: borrow JsonValue) -> Result<T?, DecodeError> {
-        if (value.isNull()) {
-            return Ok(null);
-        }
-        return Ok(T.fromJson(value)?);
-    }
-
-    /// An object, decoded value by value into a map in the object's order.
-    public fn map<T: FromJson>(value: borrow JsonValue) -> Result<HashMap<String, T>, DecodeError> {
-        match (value) {
-            JsonValue.Object(o) => {
-                var out = HashMap<String, T>.create();
-                for (i in 0..o.length()) {
-                    let key = o.keyAt(i);
-                    match (T.fromJson(o.valueAt(i))) {
-                        Ok(t) => {
-                            let k = match (String.from(key)) {
-                                Ok(k) => k,
-                                Err(_) => { return Err(DecodeError.outOfMemory()); }
-                            };
-                            match (out.put(k, t)) {
-                                Ok(_) => {}
-                                Err(_) => { return Err(DecodeError.outOfMemory()); }
-                            }
-                        }
-                        Err(e) => { return Err(e.atKey(key)); }
-                    }
-                }
-                return Ok(out);
-            }
-            _ => { return Err(DecodeError.wrongType("an object", value)); }
         }
     }
 
@@ -708,6 +616,90 @@ impl FromJson for isize {
         match (checkedTruncate<isize>(n)) {
             Some(v) => { return Ok(v); }
             null => { return Err(DecodeError.outOfRange("isize", value)); }
+        }
+    }
+}
+
+// The impls for the library's containers, of any type with an impl.
+
+/// An array of the items.
+impl<T: ToJson> ToJson for Vector<T> {
+    fn toJson(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> => w.slice(this.view());
+}
+
+impl<T: FromJson> FromJson for Vector<T> {
+    /// An array, decoded element by element.
+    fn fromJson(value: borrow JsonValue) -> Result<Vector<T>, DecodeError> {
+        match (value) {
+            JsonValue.Array(items) => {
+                var out = Vector<T>.create();
+                match (out.reserve(items.length)) {
+                    Ok() => {}
+                    Err(_) => { return Err(DecodeError.outOfMemory()); }
+                }
+                for (i in 0..items.length) {
+                    match (T.fromJson(items[i])) {
+                        Ok(t) => {
+                            match (out.push(t)) {
+                                Ok() => {}
+                                Err(_) => { return Err(DecodeError.outOfMemory()); }
+                            }
+                        }
+                        Err(e) => { return Err(e.atIndex(i)); }
+                    }
+                }
+                return Ok(out);
+            }
+            _ => { return Err(DecodeError.wrongType("an array", value)); }
+        }
+    }
+}
+
+/// The value, or `null`.
+impl<T: ToJson> ToJson for T? {
+    fn toJson(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> => w.optional<T>(this);
+}
+
+impl<T: FromJson> FromJson for T? {
+    /// `null` as null, anything else decoded.
+    fn fromJson(value: borrow JsonValue) -> Result<T?, DecodeError> {
+        if (value.isNull()) {
+            return Ok(null);
+        }
+        return Ok(T.fromJson(value)?);
+    }
+}
+
+/// An object of the map's entries, in the map's order.
+impl<T: ToJson> ToJson for HashMap<String, T> {
+    fn toJson(borrow this, w: borrow mut JsonWriter) -> Result<void, JsonWriteError> => w.map(this);
+}
+
+impl<T: FromJson> FromJson for HashMap<String, T> {
+    /// An object, decoded value by value into a map in the object's order.
+    fn fromJson(value: borrow JsonValue) -> Result<HashMap<String, T>, DecodeError> {
+        match (value) {
+            JsonValue.Object(o) => {
+                var out = HashMap<String, T>.create();
+                for (i in 0..o.length()) {
+                    let key = o.keyAt(i);
+                    match (T.fromJson(o.valueAt(i))) {
+                        Ok(t) => {
+                            let k = match (String.from(key)) {
+                                Ok(k) => k,
+                                Err(_) => { return Err(DecodeError.outOfMemory()); }
+                            };
+                            match (out.put(k, t)) {
+                                Ok(_) => {}
+                                Err(_) => { return Err(DecodeError.outOfMemory()); }
+                            }
+                        }
+                        Err(e) => { return Err(e.atKey(key)); }
+                    }
+                }
+                return Ok(out);
+            }
+            _ => { return Err(DecodeError.wrongType("an object", value)); }
         }
     }
 }
