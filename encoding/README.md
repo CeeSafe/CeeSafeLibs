@@ -27,3 +27,5 @@ Hex.decode(text, mut bytes)?;                  // either case, even length
 This package is available under either of two licences, at your choice: the GNU General Public License, version 2 only
 ([COPYING](../COPYING)), as the rest of CeeSafeLibs, or the MIT licence ([LICENSE-MIT](LICENSE-MIT)). In SPDX terms,
 `GPL-2.0-only OR MIT`.
+
+The MIT licence also applies to every earlier version of this package.
