@@ -521,31 +521,38 @@ public struct JsonObject {
     /// The value of member `i`, to change.
     public fn valueAtMut(borrow mut this, i: usize) -> borrow mut(this) JsonValue => borrow mut this.entries[i].value;
 
+    /// The index's slot `at`, 0 for an empty one.
+    fn slotAt(borrow this, at: usize) -> u64 {
+        let slots = this.slots.view();
+        return if (at < slots.length) slots[at] else 0;
+    }
+
     /// Where `key` is among the members.
     public fn indexOf(borrow this, key: StringView) -> usize? {
         if (this.slots.length == 0) {
-            for (i in 0..this.entries.length) {
-                if (this.entries[i].key.view() == key) {
+            let members = this.entries.view();
+            for (i in 0..members.length) {
+                if (members[i].key.view() == key) {
                     return i;
                 }
             }
             return null;
         }
         let h = this.hashOf(key) & 0xFFFF_FFFF;
-        let mask = this.slots.length - 1;
+        let mask = this.slots.length.wrappingSub(1); // a power of two less one, so every place is in range
         var at = truncate<usize>(h) & mask;
         while (true) {
-            let s = this.slots[at];
+            let s = this.slotAt(at);
             if (s == 0) {
                 return null;
             }
             if (s >> 32 == h) {
-                let i = truncate<usize>(s & 0xFFFF_FFFF) - 1;
-                if (this.entries[i].key.view() == key) {
+                let i = truncate<usize>(s & 0xFFFF_FFFF).wrappingSub(1);
+                if (this.entries.get(i) is Some(member) && member.key.view() == key) {
                     return i;
                 }
             }
-            at = (at + 1) & mask;
+            at = at.wrappingAdd(1) & mask;
         }
         return null;
     }
@@ -583,9 +590,9 @@ public struct JsonObject {
 
     /// `insert` with a key the object takes.
     public fn put(borrow mut this, key: String, value: JsonValue) -> Result<JsonValue?, AllocError> {
-        match (this.indexOf(key.view())) {
-            Some(i) => { return Ok(replace(mut this.entries[i].value, value)); }
-            null => {}
+        let known = this.indexOf(key.view()) ?? this.entries.length;
+        if (this.entries.getMut(known) is Some(member)) {
+            return Ok(replace(mut member.value, value));
         }
         this.append(key, value)?;
         return Ok(null);
@@ -598,11 +605,11 @@ public struct JsonObject {
         if (n < INDEX_FROM) {
             return Ok();
         }
-        if (this.slots.length < 2 * n) {
+        if (this.slots.length / 2 < n) {
             this.rebuild();
             return Ok();
         }
-        this.place(n - 1);
+        this.place(n.wrappingSub(1));
         return Ok();
     }
 
@@ -653,14 +660,23 @@ public struct JsonObject {
         return h.finish();
     }
 
+    /// Eight random bytes as a number, whichever end comes first.
+    fn word(bytes: Slice<u8>) -> u64 {
+        var word: u64 = 0;
+        for (b in bytes) {
+            word = (word << 8) | (b as u64);
+        }
+        return word;
+    }
+
     /// Makes the index again, for the members there are; drops it if it cannot grow.
     fn rebuild(borrow mut this) {
         if (!this.seeded) {
             var key = [0u8; 16];
             match (Random.fill(mut key[..])) {
                 Ok() => {
-                    this.k0 = key[..].readLE<u64>(0);
-                    this.k1 = key[..].readLE<u64>(8);
+                    this.k0 = JsonObject.word(key[..8]);
+                    this.k1 = JsonObject.word(key[8..]);
                 }
                 Err(_) => {
                     this.k0 = 0x736f_6d65_7073_6575;
@@ -670,8 +686,8 @@ public struct JsonObject {
             this.seeded = true;
         }
         var size: usize = 32;
-        while (size < 4 * this.entries.length) {
-            size = size * 2;
+        while (size / 4 < this.entries.length) {
+            size = size.saturatingMul(2);
         }
         this.slots.clear();
         match (this.slots.resize(size, 0)) {
@@ -688,13 +704,18 @@ public struct JsonObject {
 
     /// Enters member `i` in the index, which has room.
     fn place(borrow mut this, i: usize) {
-        let h = this.hashOf(this.entries[i].key.view()) & 0xFFFF_FFFF;
-        let mask = this.slots.length - 1;
+        let member = this.entries.get(i) ?? {
+            return;
+        };
+        let h = this.hashOf(member.key.view()) & 0xFFFF_FFFF;
+        let mask = this.slots.length.wrappingSub(1);
         var at = truncate<usize>(h) & mask;
-        while (this.slots[at] != 0) {
-            at = (at + 1) & mask;
+        while (this.slotAt(at) != 0) {
+            at = at.wrappingAdd(1) & mask;
         }
-        this.slots[at] = (h << 32) | ((i as u64) + 1);
+        if (this.slots.getMut(at) is Some(slot)) {
+            *slot = (h << 32) | (i as u64).wrappingAdd(1);
+        }
     }
 }
 

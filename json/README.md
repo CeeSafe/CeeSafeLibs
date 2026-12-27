@@ -152,6 +152,10 @@ decode; a float is never an integer), `bool`, `f64`, `f32`, `String` and `JsonVa
 
 - **Missing and `null`.** `Decode.field<u32?>` takes `null` and refuses an object without the member (`MissingField`);
   `Decode.optionalField<u32>` takes both. `w.field` writes a null `T?` as `null`, `w.optionalField` leaves it out.
+- **No panic.** `Json.parse` and `Json.parseWith` are `@neverPanics` (CeeSafe's ADR 0439): the compiler shows that
+  nothing they do or call can panic, so a server can parse untrusted text without the risk of aborting. One step is a
+  claim the compiler cannot show, cutting the text between two positions the parser stood at, and `ceesafec audit`
+  lists it.
 - **Slices.** A `Slice<T>` is a view, which a `borrow T` parameter does not take: write one with `JsonWriter.slice` or
   `sliceField`.
 - `Decode.fieldOr` and `Decode.denyUnknownFields` are serde's `default` and `deny_unknown_fields`.
