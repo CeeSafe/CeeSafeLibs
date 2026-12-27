@@ -21,3 +21,9 @@ Hex.decode(text, mut bytes)?;                  // either case, even length
 - **Errors.** A decoder that meets malformed input returns `DecodeError.Invalid` and leaves the vector as it was.
 - **Tests.** `ceesafec test` checks the RFC 4648 §10 vectors, both alphabets, round trips at every length up to 300
   bytes, and malformed input.
+
+## License
+
+This package is available under either of two licences, at your choice: the GNU General Public License, version 2 only
+([COPYING](../COPYING)), as the rest of CeeSafeLibs, or the MIT licence ([LICENSE-MIT](LICENSE-MIT)). In SPDX terms,
+`GPL-2.0-only OR MIT`.
