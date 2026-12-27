@@ -115,16 +115,18 @@ public struct ParseOptions {
 /// Parsing, encoding and decoding: static functions.
 public struct Json {
     /// Parses `text`, which must be one JSON value with optional whitespace around it, with the default options.
+    @neverPanics
     public fn parse(text: Slice<u8>) -> Result<JsonValue, JsonError> => Json.parseWith(text, ParseOptions.defaults());
 
     /// Parses `text` with `options`.
+    @neverPanics
     public fn parseWith(text: Slice<u8>, options: ParseOptions) -> Result<JsonValue, JsonError> {
         if (text.length > options.maxInputBytes) {
             return Err(JsonError { kind: JsonErrorKind.InputTooLarge, line: 1, column: 1, offset: 0 });
         }
         let view = match (StringView.fromUtf8(text)) {
             Some(v) => v,
-            null => StringView.fromUtf8(text[..Utf8.firstInvalid(text) ?? 0]) ?? "",
+            null => StringView.fromUtf8(text.range(0, Utf8.firstInvalid(text) ?? 0) ?? "".bytes()) ?? "",
         };
         var p = Parser {
             view: view,
@@ -171,26 +173,25 @@ struct Parser<region r> {
         while (true) {
             var value = JsonValue.Null;
             this.skipSpace();
-            if (this.pos >= this.end) {
+            let c = this.peek() ?? {
                 return Err(this.error(JsonErrorKind.UnexpectedEnd));
-            }
-            let c = this.view[this.pos];
+            };
             if (c == '[' || c == '{') {
                 if (stack.length >= this.options.maxDepth) {
                     return Err(this.error(JsonErrorKind.DepthLimitExceeded));
                 }
-                this.pos += 1;
+                this.advance();
                 this.skipSpace();
                 if (c == '[') {
                     if (this.peekIs(']')) {
-                        this.pos += 1;
+                        this.advance();
                         value = JsonValue.array();
                     } else {
                         this.oom(stack.push(Frame.InArray(Vector<JsonValue>.create())))?;
                         continue;
                     }
                 } else if (this.peekIs('}')) {
-                    this.pos += 1;
+                    this.advance();
                     value = JsonValue.object();
                 } else {
                     let at = this.pos;
@@ -217,19 +218,18 @@ struct Parser<region r> {
                     Frame.InArray(var items) => {
                         this.oom(items.push(value))?;
                         this.skipSpace();
-                        if (this.pos >= this.end) {
+                        let d = this.peek() ?? {
                             return Err(this.error(JsonErrorKind.UnexpectedEnd));
-                        }
-                        let d = this.view[this.pos];
+                        };
                         if (d == ']') {
-                            this.pos += 1;
+                            this.advance();
                             value = JsonValue.Array(items);
                             continue;
                         }
                         if (d != ',') {
                             return Err(this.error(JsonErrorKind.ExpectedCommaOrEnd));
                         }
-                        this.pos += 1;
+                        this.advance();
                         this.skipSpace();
                         if (this.peekIs(']')) {
                             return Err(this.error(JsonErrorKind.TrailingComma));
@@ -244,19 +244,18 @@ struct Parser<region r> {
                         }
                         let _ = this.oom(object.put(key, value))?;
                         this.skipSpace();
-                        if (this.pos >= this.end) {
+                        let d = this.peek() ?? {
                             return Err(this.error(JsonErrorKind.UnexpectedEnd));
-                        }
-                        let d = this.view[this.pos];
+                        };
                         if (d == '}') {
-                            this.pos += 1;
+                            this.advance();
                             value = JsonValue.Object(object);
                             continue;
                         }
                         if (d != ',') {
                             return Err(this.error(JsonErrorKind.ExpectedCommaOrEnd));
                         }
-                        this.pos += 1;
+                        this.advance();
                         this.skipSpace();
                         if (this.peekIs('}')) {
                             return Err(this.error(JsonErrorKind.TrailingComma));
@@ -285,10 +284,10 @@ struct Parser<region r> {
         if (this.pos >= this.end) {
             return Err(this.error(JsonErrorKind.UnexpectedEnd));
         }
-        if (this.view[this.pos] != ':') {
+        if (!this.peekIs(':')) {
             return Err(this.error(JsonErrorKind.ExpectedColon));
         }
-        this.pos += 1;
+        this.advance();
         return Ok(key);
     }
 
@@ -320,26 +319,25 @@ struct Parser<region r> {
             if (this.pos >= this.end) {
                 return Err(this.error(JsonErrorKind.UnexpectedEnd));
             }
-            if (this.view[this.pos] != b) {
+            if (!this.peekIs(b)) {
                 return Err(this.error(JsonErrorKind.InvalidLiteral));
             }
-            this.pos += 1;
+            this.advance();
         }
         return Ok();
     }
 
     fn number(borrow mut this) -> Result<JsonNumber, JsonError> {
         let start = this.pos;
-        let negative = this.view[this.pos] == '-';
+        let negative = this.peekIs('-');
         if (negative) {
-            this.pos += 1;
+            this.advance();
         }
-        if (this.pos >= this.end) {
+        let first = this.peek() ?? {
             return Err(this.error(JsonErrorKind.UnexpectedEnd));
-        }
-        let first = this.view[this.pos];
+        };
         if (first == '0') {
-            this.pos += 1;
+            this.advance();
             if (this.digitHere()) {
                 return Err(this.error(JsonErrorKind.InvalidNumber));
             }
@@ -351,24 +349,23 @@ struct Parser<region r> {
         let integerEnd = this.pos;
         var integral = true;
         if (this.peekIs('.')) {
-            this.pos += 1;
+            this.advance();
             this.requireDigit()?;
             this.skipDigits();
             integral = false;
         }
         if (this.peekIs('e') || this.peekIs('E')) {
-            this.pos += 1;
+            this.advance();
             if (this.peekIs('+') || this.peekIs('-')) {
-                this.pos += 1;
+                this.advance();
             }
             this.requireDigit()?;
             this.skipDigits();
             integral = false;
         }
-        let bytes = this.view.bytes();
         if (integral) {
-            let digitsStart = if (negative) start + 1 else start;
-            match (NumberParsing.parseU64(bytes[digitsStart..integerEnd])) {
+            let digitsStart = if (negative) start.wrappingAdd(1) else start;
+            match (NumberParsing.parseU64(this.bytesBetween(digitsStart, integerEnd))) {
                 Some(m) => {
                     if (!negative) {
                         return Ok(JsonNumber.PosInt(m));
@@ -377,13 +374,13 @@ struct Parser<region r> {
                         return Ok(JsonNumber.Float(-0.0)); // serde_json's `-0`
                     }
                     if (m <= 0x8000_0000_0000_0000) {
-                        return Ok(JsonNumber.NegInt(0 - truncate<i64>(m - 1) - 1));
+                        return Ok(JsonNumber.NegInt(0i64.wrappingSub(truncate<i64>(m))));
                     }
                 }
                 null => {} // more than a u64 holds: an f64, as serde_json makes it
             }
         }
-        match (NumberParsing.parseF64(bytes[start..this.pos])) {
+        match (NumberParsing.parseF64(this.bytesBetween(start, this.pos))) {
             Some(f) => {
                 if (!Floats.isFinite(f)) {
                     this.pos = start;
@@ -398,12 +395,14 @@ struct Parser<region r> {
         }
     }
 
-    fn digitHere(borrow this) -> bool =>
-        this.pos < this.end && this.view[this.pos] >= '0' && this.view[this.pos] <= '9';
+    fn digitHere(borrow this) -> bool {
+        let b = this.peek() ?? 0;
+        return b >= '0' && b <= '9';
+    }
 
     fn skipDigits(borrow mut this) {
         while (this.digitHere()) {
-            this.pos += 1;
+            this.advance();
         }
     }
 
@@ -422,15 +421,14 @@ struct Parser<region r> {
 
     /// A string, at its opening `"` (or `'`, in a literal: then it ends at `'`, and `"` is an ordinary character).
     fn string(borrow mut this) -> Result<String, JsonError> {
-        let quote = this.view[this.pos];
-        this.pos += 1;
+        let quote = this.peek() ?? '"';
+        this.advance();
         let start = this.pos;
         // Most strings have no escapes: find the end, and copy them once.
-        while (this.pos < this.end) {
-            let b = this.view[this.pos];
+        while (this.peek() is Some(b)) {
             if (b == quote) {
-                let s = this.oom(String.from(this.view[start..this.pos]))?;
-                this.pos += 1;
+                let s = this.oom(String.from(this.textFrom(start)))?;
+                this.advance();
                 return Ok(s);
             }
             if (b == '\\') {
@@ -439,39 +437,37 @@ struct Parser<region r> {
             if (b < 0x20) {
                 return Err(this.error(JsonErrorKind.ControlCharacter));
             }
-            this.pos += 1;
+            this.advance();
         }
         var s = String.create();
         var run = start;
         while (true) {
-            if (this.pos >= this.end) {
+            let b = this.peek() ?? {
                 return Err(this.error(JsonErrorKind.UnexpectedEnd));
-            }
-            let b = this.view[this.pos];
+            };
             if (b == quote) {
-                this.oom(s.append(this.view[run..this.pos]))?;
-                this.pos += 1;
+                this.oom(s.append(this.textFrom(run)))?;
+                this.advance();
                 return Ok(s);
             }
             if (b < 0x20) {
                 return Err(this.error(JsonErrorKind.ControlCharacter));
             }
             if (b != '\\') {
-                this.pos += 1;
+                this.advance();
                 continue;
             }
-            this.oom(s.append(this.view[run..this.pos]))?;
-            this.pos += 1;
-            if (this.pos >= this.end) {
+            this.oom(s.append(this.textFrom(run)))?;
+            this.advance();
+            let e = this.peek() ?? {
                 return Err(this.error(JsonErrorKind.UnexpectedEnd));
-            }
-            let e = this.view[this.pos];
-            this.pos += 1;
+            };
+            this.advance();
             match (e) {
                 '"' => { this.oom(s.append("\""))?; }
                 '\'' => {
                     if (!this.singleQuotes) {
-                        this.pos -= 1;
+                        this.back();
                         return Err(this.error(JsonErrorKind.InvalidEscape));
                     }
                     this.oom(s.append("'"))?;
@@ -486,14 +482,14 @@ struct Parser<region r> {
                 'u' => {
                     let cp = this.unicodeEscape()?;
                     var buffer = [0u8; 4];
-                    let n = Utf8.encode(cp, mut buffer[..]);
-                    match (StringView.fromUtf8(buffer[..n])) {
+                    let n = Utf8.encode(cp, mut buffer);
+                    match (StringView.fromUtf8(buffer[..].range(0, n) ?? "".bytes())) {
                         Some(text) => { this.oom(s.append(text))?; }
                         null => { return Err(this.error(JsonErrorKind.LoneSurrogate)); }
                     }
                 }
                 _ => {
-                    this.pos -= 1;
+                    this.back();
                     return Err(this.error(JsonErrorKind.InvalidEscape));
                 }
             }
@@ -504,7 +500,7 @@ struct Parser<region r> {
 
     /// The scalar value of a `\u` escape, after its `u`: a pair of them for a character above U+FFFF.
     fn unicodeEscape(borrow mut this) -> Result<u32, JsonError> {
-        let escape = this.pos - 2;
+        let escape = this.pos.wrappingSub(2);
         let unit = this.hex4()?;
         if (unit >= 0xDC00 && unit <= 0xDFFF) {
             this.pos = escape;
@@ -513,30 +509,31 @@ struct Parser<region r> {
         if (unit < 0xD800 || unit > 0xDBFF) {
             return Ok(unit);
         }
-        if (this.pos < this.end && this.view[this.pos] == '\\' && this.pos + 1 >= this.end) {
+        let after = this.view.get(this.pos.wrappingAdd(1));
+        if (this.peekIs('\\') && after.isNull()) {
             this.pos = this.end;
             return Err(this.error(JsonErrorKind.UnexpectedEnd));
         }
-        if (this.pos >= this.end || this.view[this.pos] != '\\' || this.view[this.pos + 1] != 'u') {
+        if (!this.peekIs('\\') || after != Some('u')) {
             this.pos = escape;
             return Err(this.error(JsonErrorKind.LoneSurrogate));
         }
-        this.pos += 2;
+        this.advance();
+        this.advance();
         let low = this.hex4()?;
         if (low < 0xDC00 || low > 0xDFFF) {
             this.pos = escape;
             return Err(this.error(JsonErrorKind.LoneSurrogate));
         }
-        return Ok(0x10000 + ((unit - 0xD800) << 10) + (low - 0xDC00));
+        return Ok((((unit & 0x3FF) << 10) | (low & 0x3FF)).wrappingAdd(0x10000));
     }
 
     fn hex4(borrow mut this) -> Result<u32, JsonError> {
         var value: u32 = 0;
         for (k in 0..4) {
-            if (this.pos >= this.end) {
+            let c = this.peek() ?? {
                 return Err(this.error(JsonErrorKind.UnexpectedEnd));
-            }
-            let c = this.view[this.pos];
+            };
             var d: u32 = 0;
             if (c >= '0' && c <= '9') {
                 d = (c - '0') as u32;
@@ -547,23 +544,44 @@ struct Parser<region r> {
             } else {
                 return Err(this.error(JsonErrorKind.InvalidUnicodeEscape));
             }
-            value = value * 16 + d;
-            this.pos += 1;
+            value = (value << 4) | d;
+            this.advance();
         }
         return Ok(value);
     }
 
     fn skipSpace(borrow mut this) {
-        while (this.pos < this.end) {
-            let b = this.view[this.pos];
+        while (this.peek() is Some(b)) {
             if (b != ' ' && b != '\t' && b != '\n' && b != '\r') {
                 return;
             }
-            this.pos += 1;
+            this.advance();
         }
     }
 
-    fn peekIs(borrow this, b: u8) -> bool => this.pos < this.end && this.view[this.pos] == b;
+    /// The byte here, or null at the end.
+    fn peek(borrow this) -> u8? => this.view.get(this.pos);
+
+    fn peekIs(borrow this, b: u8) -> bool => this.peek() == Some(b);
+
+    /// To the next byte. A position is at most a text's length, so it does not wrap.
+    fn advance(borrow mut this) {
+        this.pos = this.pos.wrappingAdd(1);
+    }
+
+    fn back(borrow mut this) {
+        this.pos = this.pos.wrappingSub(1);
+    }
+
+    /// The bytes from `start` to `end`, positions this parser was at.
+    fn bytesBetween(borrow this, start: usize, end: usize) -> Slice<u8> =>
+        this.view.bytes().range(start, end) ?? "".bytes();
+
+    /// The text from `start`, an earlier position, to here.
+    /// Never panics: `start` is a position the parser was at, so it is at most `pos`, which is at most the text's length; and
+    /// at both there is the text's end, an ASCII byte, or the byte after one, all of them character boundaries.
+    @neverPanics(trusted)
+    fn textFrom(borrow this, start: usize) -> StringView => this.view[start..this.pos];
 
     fn oom<T>(borrow this, outcome: Result<T, AllocError>) -> Result<T, JsonError> {
         match (outcome) {
@@ -582,13 +600,14 @@ struct Parser<region r> {
         }
         var line: usize = 1;
         var lineStart: usize = 0;
-        let bytes = this.view.bytes();
-        for (i in 0..at.min(bytes.length)) {
-            if (bytes[i] == '\n') {
-                line += 1;
-                lineStart = i + 1;
+        var next: usize = 0;
+        for (b in this.bytesBetween(0, at.min(this.end))) {
+            next = next.wrappingAdd(1);
+            if (b == '\n') {
+                line = line.wrappingAdd(1);
+                lineStart = next;
             }
         }
-        return JsonError { kind: why, line: line, column: at - lineStart + 1, offset: at };
+        return JsonError { kind: why, line: line, column: at.wrappingSub(lineStart).wrappingAdd(1), offset: at };
     }
 }

@@ -4,12 +4,15 @@
 struct Utf8 {
     /// The length of the well-formed sequence at `i`, or 0 if the bytes there are not one.
     fn sequenceLength(bytes: Slice<u8>, i: usize) -> usize {
+        if (i >= bytes.length) {
+            return 0;
+        }
         let b = bytes[i];
         if (b < 0x80) {
             return 1;
         }
         let n = Utf8.expected(b);
-        if (n == 0 || i + n > bytes.length) {
+        if (n == 0) {
             return 0;
         }
         if (Utf8.validPrefix(bytes, i) != n) {
@@ -32,7 +35,7 @@ struct Utf8 {
             if (n == 0) {
                 return i;
             }
-            i += n;
+            i = i.wrappingAdd(n);
         }
         return null;
     }
@@ -54,7 +57,7 @@ struct Utf8 {
     }
 
     /// Writes the UTF-8 of the scalar value `cp` into `buffer`: how many bytes.
-    fn encode(cp: u32, buffer: SliceMut<u8>) -> usize {
+    fn encode(cp: u32, buffer: borrow mut [u8; 4]) -> usize {
         if (cp < 0x80) {
             buffer[0] = truncate<u8>(cp);
             return 1;
@@ -95,6 +98,9 @@ struct Utf8 {
     /// end): the whole sequence's length when it is well-formed, else its maximal subpart's (0 for a byte that leads
     /// nothing).
     fn validPrefix(bytes: Slice<u8>, i: usize) -> usize {
+        if (i >= bytes.length) {
+            return 0;
+        }
         let b = bytes[i];
         let n = Utf8.expected(b);
         if (n == 0) {
@@ -113,10 +119,11 @@ struct Utf8 {
         }
         var k: usize = 1;
         while (k < n) {
-            if (i + k >= bytes.length) {
+            let at = i.wrappingAdd(k);
+            if (at >= bytes.length) {
                 return k;
             }
-            let c = bytes[i + k];
+            let c = bytes[at];
             if (c < lo || c > hi) {
                 return k;
             }
