@@ -88,6 +88,9 @@ failure: every failed allocation comes back as an `Alloc` error.
 
 ## Licence
 
-GPL-2.0-only with the OpenSSL exception, as the rest of CeeSafeLibs. The parse, the messages and the help layout
-follow clap (MIT or Apache-2.0, Copyright (c) Individual contributors); `Shell.split`
-follows shlex (MIT or Apache-2.0, Copyright (c) 2015 Nicholas Allegra (comex)).
+This package is available under either of two licences, at your choice: the GNU General Public License, version 2 only
+([COPYING](../COPYING)), as the rest of CeeSafeLibs, or the MIT licence ([LICENSE-MIT](LICENSE-MIT)). In SPDX terms,
+`GPL-2.0-only OR MIT`.
+
+The parse, the messages and the help layout follow clap, `Shell.split` follows shlex, and the likeness of words follows
+strsim. Those parts keep the notices of their authors: pass on [LICENSE-THIRD-PARTY](LICENSE-THIRD-PARTY) too.
